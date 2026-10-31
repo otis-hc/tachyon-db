@@ -14,7 +14,7 @@ pub use range::Range;
 pub use write::{BlobWriter, TableMut};
 
 use crate::{
-    BlobReader, Key, ReadTxn, Result, Value, blob,
+    AsValue, BlobReader, Key, ReadTxn, Result, Value, blob,
     btree::{self, Source},
     catalog::TableMeta,
     pager::NodePtr,
@@ -40,17 +40,17 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     ///
     /// # Errors
     /// I/O failures, corruption, or a value that does not decode as `V`.
-    pub fn get(&self, key: &K) -> Result<Option<V::Owned>> {
-        get::<K, V>(self.txn, self.meta.root, key)
+    pub fn get(&self, key: impl AsValue<K>) -> Result<Option<V::Owned>> {
+        get::<V>(self.txn, self.meta.root, &encode_arg(key))
     }
 
-    /// Entries with keys in `range`, in key order.
+    /// Entries with keys in `range`, in key order; `.rev()` for descending.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'t, K, V> {
         Range::new(self.txn, Ok(self.meta.root), &range)
     }
 
-    /// Every entry, in key order.
+    /// Every entry, in key order; `.rev()` for descending.
     #[must_use]
     pub fn iter(&self) -> Range<'t, K, V> {
         Range::seek(
@@ -64,8 +64,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// Entries whose encoded key starts with the encoding of `prefix`:
     /// a prefix search for `str` and `[u8]` keys.
     #[must_use]
-    pub fn prefix(&self, prefix: &K) -> Range<'t, K, V> {
-        prefix_range(self.txn, Ok(self.meta.root), prefix)
+    pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'t, K, V> {
+        prefix_range(self.txn, Ok(self.meta.root), encode_arg(prefix))
     }
 
     /// The entry with the smallest key.
@@ -81,7 +81,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// # Errors
     /// I/O failures, corruption, or undecodable entries.
     pub fn last(&self) -> Result<Option<(K::Owned, V::Owned)>> {
-        last::<K, V>(self.txn, self.meta.root)
+        self.iter().next_back().transpose()
     }
 
     /// Number of entries.
@@ -103,8 +103,8 @@ impl<K: Key + ?Sized> Table<'_, K, [u8]> {
     ///
     /// # Errors
     /// I/O failures or corruption.
-    pub fn reader(&self, key: &K) -> Result<Option<BlobReader>> {
-        let Some(entry) = btree::get(self.txn, self.meta.root, &encode(key))? else {
+    pub fn reader(&self, key: impl AsValue<K>) -> Result<Option<BlobReader>> {
+        let Some(entry) = btree::get(self.txn, self.meta.root, &encode_arg(key))? else {
             return Ok(None);
         };
         BlobReader::new(std::sync::Arc::clone(self.txn.snapshot()), entry.value()).map(Some)
@@ -123,7 +123,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> IntoIterator for &Table<'t, K, V> {
 impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Table<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
-            .field("types", &(K::TYPE_NAME, V::TYPE_NAME))
+            .field("types", &(K::type_name(), V::type_name()))
             .field("len", &self.meta.len)
             .finish_non_exhaustive()
     }
@@ -132,6 +132,12 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Table<'_, K, V> {
 fn encode<T: Value + ?Sized>(value: &T) -> Vec<u8> {
     let mut out = Vec::new();
     value.encode(&mut out);
+    out
+}
+
+fn encode_arg<T: ?Sized>(value: impl AsValue<T>) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.encode_into(&mut out);
     out
 }
 
@@ -146,33 +152,23 @@ fn decode_entry<K: Key + ?Sized, V: Value + ?Sized>(
 
 // Shared by `Table` and `TableMut`, which differ only in their source.
 
-fn get<K: Key + ?Sized, V: Value + ?Sized>(
+fn get<V: Value + ?Sized>(
     src: &dyn Source,
     root: Option<NodePtr>,
-    key: &K,
+    key: &[u8],
 ) -> Result<Option<V::Owned>> {
-    btree::get(src, root, &encode(key))?
+    btree::get(src, root, key)?
         .map(|entry| V::decode(&blob::load(src.pager(), entry.value())?))
         .transpose()
 }
 
-fn last<K: Key + ?Sized, V: Value + ?Sized>(
+fn prefix_range<K: Key + ?Sized, V: Value + ?Sized>(
     src: &dyn Source,
-    root: Option<NodePtr>,
-) -> Result<Option<(K::Owned, V::Owned)>> {
-    btree::last(src, root)?
-        .map(|entry| decode_entry::<K, V>(src, &entry))
-        .transpose()
-}
-
-fn prefix_range<'s, K: Key + ?Sized, V: Value + ?Sized>(
-    src: &'s dyn Source,
     root: Result<Option<NodePtr>>,
-    prefix: &K,
-) -> Range<'s, K, V> {
-    let start = encode(prefix);
+    start: Vec<u8>,
+) -> Range<'_, K, V> {
     let end = prefix_end(&start);
-    Range::seek(src, root, Bound::Included(&start), end)
+    Range::seek(src, root, Bound::Included(start), end)
 }
 
 /// The smallest key after every key that starts with `prefix`: drop

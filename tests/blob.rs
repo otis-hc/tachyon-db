@@ -13,9 +13,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use tachyon_db::{Db, Options};
 
 fn write_blob(db: &Db, key: u64, data: &[u8]) {
-    let mut tx = db.begin_write().unwrap();
+    let tx = db.begin_write().unwrap();
     let mut table = tx.table::<u64, [u8]>("blobs").unwrap();
-    let mut w = table.writer(&key).unwrap();
+    let mut w = table.writer(key).unwrap();
     let mut rest = data;
     while !rest.is_empty() {
         let n = rand::random_range(1..=rest.len().min(300_000));
@@ -41,7 +41,7 @@ fn streams_and_reuses_space() {
     let mut reader = rx
         .table::<u64, [u8]>("blobs")
         .unwrap()
-        .reader(&1)
+        .reader(1)
         .unwrap()
         .unwrap();
     assert_eq!(reader.len(), u64::try_from(data.len()).unwrap());
@@ -70,21 +70,21 @@ fn streams_and_reuses_space() {
     drop((reader, rx));
 
     // An abandoned writer stores nothing and leaks nothing.
-    let mut tx = db.begin_write().unwrap();
+    let tx = db.begin_write().unwrap();
     let mut table = tx.table::<u64, [u8]>("blobs").unwrap();
     table
-        .writer(&2)
+        .writer(2)
         .unwrap()
         .write_all(&data[..1_000_000])
         .unwrap();
-    assert_eq!(table.get(&2).unwrap(), None);
+    assert_eq!(table.get(2).unwrap(), None);
     tx.commit().unwrap();
     db.check_integrity().unwrap();
 
     // A freed blob's pages are reused instead of growing the file.
     let size = std::fs::metadata(&path).unwrap().len();
-    let mut tx = db.begin_write().unwrap();
-    assert!(tx.table::<u64, [u8]>("blobs").unwrap().remove(&1).unwrap());
+    let tx = db.begin_write().unwrap();
+    assert!(tx.table::<u64, [u8]>("blobs").unwrap().remove(1).unwrap());
     tx.commit().unwrap();
     write_blob(&db, 3, &data);
     assert!(std::fs::metadata(&path).unwrap().len() < size + 1_000_000);
@@ -96,7 +96,7 @@ fn streams_and_reuses_space() {
         db.begin_read()
             .table::<u64, [u8]>("blobs")
             .unwrap()
-            .get(&3)
+            .get(3)
             .unwrap()
             .unwrap(),
         data

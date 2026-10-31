@@ -12,6 +12,8 @@ use std::{fmt, io};
 pub use memory::Memory;
 #[cfg(any(unix, windows))]
 pub use posix::Posix;
+#[cfg(unix)]
+pub(crate) use posix::sync_parent_dir;
 #[cfg(all(feature = "uring", target_os = "linux"))]
 pub use uring::Uring;
 

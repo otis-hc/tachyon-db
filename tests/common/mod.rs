@@ -26,16 +26,33 @@ pub(crate) fn random_key() -> String {
     format!("{:x}", rand::random_range(0..4096u32))
 }
 
-/// Applies a random insert or remove to both the transaction and `model`.
-pub(crate) fn random_op(tx: &mut WriteTxn, model: &mut Model) {
+/// Applies a random change to both the transaction and `model`.
+pub(crate) fn random_op(tx: &WriteTxn, model: &mut Model) {
     let mut table = tx.table::<str, [u8]>(TABLE).unwrap();
     let key = random_key();
-    if rand::random_bool(0.7) {
-        let value = random_value();
-        table.insert(&key, &value).unwrap();
-        model.insert(key, value);
-    } else {
-        assert_eq!(table.remove(&key).unwrap(), model.remove(&key).is_some());
+    match rand::random_range(0..100) {
+        0..70 => {
+            let value = random_value();
+            let replaced = table.insert(&key, &value).unwrap();
+            assert_eq!(replaced, model.insert(key, value).is_some());
+        }
+        70..94 => assert_eq!(table.remove(&key).unwrap(), model.remove(&key).is_some()),
+        94..96 => assert_eq!(table.pop_first().unwrap(), model.pop_first()),
+        96..98 => assert_eq!(table.pop_last().unwrap(), model.pop_last()),
+        98 => {
+            let end = random_key();
+            let removed = table.remove_range(key.as_str()..end.as_str()).unwrap();
+            let before = model.len();
+            model.retain(|k, _| !(key.as_str()..end.as_str()).contains(&k.as_str()));
+            assert_eq!(removed, u64::try_from(before - model.len()).unwrap());
+        }
+        _ => {
+            let keep = |k: &String, v: &Vec<u8>| (k.len() + v.len()).is_multiple_of(3);
+            let before = model.len();
+            model.retain(|k, v| keep(k, v));
+            let removed = table.retain(keep).unwrap();
+            assert_eq!(removed, u64::try_from(before - model.len()).unwrap());
+        }
     }
 }
 

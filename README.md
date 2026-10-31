@@ -12,20 +12,39 @@ use tachyon_db::{Db, Options};
 
 let db = Db::open("app.db", Options::default())?;
 
-let mut tx = db.begin_write()?;
-tx.table::<str, u64>("counters")?.insert("visits", &1)?;
+let tx = db.begin_write()?;
+tx.table::<str, u64>("counters")?.insert("visits", 1)?;
 let mut avatars = tx.table::<u64, [u8]>("avatars")?;
-let mut w = avatars.writer(&user_id)?;
+let mut w = avatars.writer(user_id)?;
 std::io::copy(&mut file, &mut w)?;
 w.finish()?;
 tx.commit()?;
 
 let rx = db.begin_read();
 let visits = rx.table::<str, u64>("counters")?.get("visits")?;
-for entry in rx.table::<u64, [u8]>("posts")?.range(100u64..200) {
+for entry in rx.table::<u64, [u8]>("posts")?.range(100u64..200).rev() {
     let (id, post) = entry?;
 }
 ```
+
+Keys are integers, `bool`, strings, byte strings, or tuples of these, such
+as `(u64, String)`; tuple keys sort element by element. Several tables can
+be open at once in a write transaction, e.g. to build an index while
+iterating its source:
+
+```rust
+let tx = db.begin_write()?;
+let users = tx.table::<u64, str>("users")?;
+let mut by_name = tx.table::<(String, u64), ()>("users_by_name")?;
+for entry in &users {
+    let (id, name) = entry?;
+    by_name.insert((name, id), ())?;
+}
+tx.commit()?;
+```
+
+Write tables also have `remove_range`, `retain`, `pop_first` and
+`pop_last`.
 
 ## Features
 
@@ -55,3 +74,11 @@ Without `uring` the crate contains no `unsafe` code.
 scripts/check.sh   # fmt, clippy (all feature sets, Android, iOS, Windows), tests
 scripts/miri.sh    # the engine under Miri
 ```
+
+## Benchmarks
+
+`cargo bench --bench compare` runs the same workloads on tachyon-db,
+SQLite (WAL, `synchronous = FULL`) and redb: point reads, 1000-entry range
+scans, 1000-row write transactions and single-row commits, over 100,000
+`u64 -> [u8; 100]` entries in the system temp directory. Every engine
+fsyncs each commit and gets a 16 MiB cache.

@@ -45,6 +45,16 @@ pub(crate) fn open_locked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Makes a newly created file's directory entry durable.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
 impl IoBackend for Posix {
     fn size(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())

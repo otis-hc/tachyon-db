@@ -16,7 +16,7 @@ fn concurrent_tasks() {
             .map(|i| {
                 let db = db.clone();
                 tokio::spawn(async move {
-                    db.write(move |tx| tx.table::<u64, u64>("n")?.insert(&i, &i.saturating_mul(i)))
+                    db.write(move |tx| tx.table::<u64, u64>("n")?.insert(i, i.saturating_mul(i)))
                         .await
                 })
             })

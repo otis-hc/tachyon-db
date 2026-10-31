@@ -13,12 +13,7 @@ use crate::{Error, Result, btree, btree::Source, pager::NodePtr};
 
 /// Table names in the catalog rooted at `catalog`.
 fn list_tables(src: &dyn Source, catalog: Option<NodePtr>) -> Result<Vec<String>> {
-    let mut cursor = btree::Cursor::seek(
-        src,
-        catalog,
-        std::ops::Bound::Unbounded,
-        std::ops::Bound::Unbounded,
-    )?;
+    let mut cursor = btree::Cursor::front(src, catalog, std::ops::Bound::Unbounded)?;
     let mut names = Vec::new();
     while let Some(entry) = cursor.next(src)? {
         let name = String::from_utf8(entry.key().to_vec())

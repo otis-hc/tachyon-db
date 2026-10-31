@@ -35,6 +35,11 @@ pub enum Error {
     },
     /// The options cannot be used, e.g. an unsupported page size.
     InvalidOptions(&'static str),
+    /// Another handle changed the table a [`Range`](crate::Range) was
+    /// iterating in the same write transaction.
+    TableModified,
+    /// A [`BlobWriter`](crate::BlobWriter) is open; finish or drop it first.
+    BlobWriterOpen,
 }
 
 impl fmt::Display for Error {
@@ -51,6 +56,8 @@ impl fmt::Display for Error {
                 requested,
             } => write!(f, "table {table:?} holds {stored}, not {requested}"),
             Self::InvalidOptions(what) => write!(f, "invalid options: {what}"),
+            Self::TableModified => f.write_str("table changed by another handle during iteration"),
+            Self::BlobWriterOpen => f.write_str("a blob writer is open in this transaction"),
         }
     }
 }

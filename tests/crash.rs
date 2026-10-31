@@ -37,10 +37,10 @@ fn recovers_a_committed_state() {
         let mut states = vec![Model::new()];
         let mut durable = 0;
         for _ in 0..rand::random_range(1..12) {
-            let mut tx = db.begin_write().unwrap();
+            let tx = db.begin_write().unwrap();
             let mut next = states.last().unwrap().clone();
             for _ in 0..rand::random_range(1..30) {
-                random_op(&mut tx, &mut next);
+                random_op(&tx, &mut next);
             }
             tx.commit().unwrap();
             states.push(next);
@@ -52,10 +52,17 @@ fn recovers_a_committed_state() {
             }
         }
 
-        let crashed = mem.crash(|len| match rand::random_range(0..3) {
-            0 => 0,
-            1 => len,
-            _ => rand::random_range(0..=len),
+        // Each write is lost, kept, or torn into a random subset of sectors.
+        let mut fate = 0;
+        let crashed = mem.crash(|sector| {
+            if sector == 0 {
+                fate = rand::random_range(0..3);
+            }
+            match fate {
+                0 => false,
+                1 => true,
+                _ => rand::random_bool(0.5),
+            }
         });
         drop(db);
         let db = Db::open_with(crashed, options).unwrap();
@@ -74,9 +81,9 @@ fn recovers_a_committed_state() {
         }
 
         // The recovered database keeps working.
-        let mut tx = db.begin_write().unwrap();
+        let tx = db.begin_write().unwrap();
         let mut next = recovered;
-        random_op(&mut tx, &mut next);
+        random_op(&tx, &mut next);
         tx.commit().unwrap();
         assert_eq!(contents(&db), next);
         db.check_integrity().unwrap();

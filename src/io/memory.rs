@@ -8,6 +8,9 @@ use std::{
 use super::{IoBackend, PageWrite};
 use crate::num::lock;
 
+/// Unit a crash keeps or loses whole, as disks guarantee for sectors.
+const SECTOR: usize = 512;
+
 /// Storage in a `Vec<u8>`. Clones share the same storage.
 ///
 /// With [`with_crash_simulation`](Self::with_crash_simulation) it also
@@ -63,10 +66,11 @@ impl Memory {
     }
 
     /// New storage holding what survives a power loss now: the synced
-    /// contents, plus the first `keep(len)` bytes of each unsynced write.
+    /// contents, plus each 512-byte sector of the unsynced writes for which
+    /// `keep(i)` is true, `i` counting sectors from 0 within each write.
     /// Without crash simulation, everything survives.
     #[must_use]
-    pub fn crash(&self, mut keep: impl FnMut(usize) -> usize) -> Self {
+    pub fn crash(&self, mut keep: impl FnMut(usize) -> bool) -> Self {
         let state = lock(&self.state);
         let Some(mut image) = state.durable.clone() else {
             let data = state.data.clone();
@@ -74,9 +78,14 @@ impl Memory {
             return Self::from_state(data, false);
         };
         for w in &state.unsynced {
-            let kept = w.data.get(..keep(w.data.len())).unwrap_or(&w.data);
-            // Cannot fail: the same write succeeded on `data`.
-            drop(write_into(&mut image, w.offset, kept));
+            let mut offset = w.offset;
+            for (i, sector) in w.data.chunks(SECTOR).enumerate() {
+                if keep(i) {
+                    // Cannot fail: the same write succeeded on `data`.
+                    drop(write_into(&mut image, offset, sector));
+                }
+                offset = offset.saturating_add(crate::num::to_u64(sector.len()));
+            }
         }
         drop(state);
         Self::from_state(image, true)

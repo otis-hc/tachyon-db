@@ -7,7 +7,7 @@ pub trait Value {
     /// What reads return, e.g. `String` for `str`.
     type Owned;
     /// Recorded with each table so reopening it with another type fails.
-    const TYPE_NAME: &'static str;
+    fn type_name() -> String;
     /// Appends the encoding of `self` to `out`.
     fn encode(&self, out: &mut Vec<u8>);
     /// Decodes bytes produced by [`encode`](Self::encode).
@@ -17,18 +17,119 @@ pub trait Value {
     fn decode(bytes: &[u8]) -> Result<Self::Owned>;
 }
 
-/// A value whose encodings sort, as bytes, in the same order as the values.
+/// A value usable as a key.
+///
+/// Tables keep entries in the byte order of their encodings, so an
+/// implementation must encode values such that the bytes sort in the order
+/// the values should; otherwise ranges come out in byte order.
 pub trait Key: Value {}
+
+/// A key that can be one element of a tuple key, such as `(u64, String)`.
+///
+/// Its part encoding must stay order-preserving when more bytes follow it,
+/// so variable-length types escape their bytes and end with a terminator.
+pub trait KeyPart: Key + Sized {
+    /// Appends the self-delimiting encoding of `self` to `out`.
+    fn encode_part(&self, out: &mut Vec<u8>);
+    /// Decodes one part from the front of `bytes` and advances past it.
+    ///
+    /// # Errors
+    /// [`Error::Corruption`] if the bytes are not a valid encoding.
+    fn decode_part(bytes: &mut &[u8]) -> Result<Self::Owned>;
+}
+
+/// What table methods accept where a `T` is expected: a `T` itself (when
+/// sized) or a reference to one, plus `String`s for `str` and vectors or
+/// arrays for `[u8]`. So `insert("visits", 1)` and `get(&name)` both work.
+pub trait AsValue<T: ?Sized> {
+    /// Appends the encoding of the `T` this stands for to `out`.
+    fn encode_into(self, out: &mut Vec<u8>);
+}
+
+impl<T: Value> AsValue<T> for T {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+}
+
+impl<T: Value + ?Sized> AsValue<T> for &T {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+}
+
+impl<T: Value + ?Sized> AsValue<T> for &&T {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+}
+
+impl AsValue<str> for String {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_str().encode(out);
+    }
+}
+
+impl AsValue<str> for &String {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_str().encode(out);
+    }
+}
+
+impl AsValue<[u8]> for Vec<u8> {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
+
+impl AsValue<[u8]> for &Vec<u8> {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
+
+impl<const N: usize> AsValue<[u8]> for [u8; N] {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
+
+impl<const N: usize> AsValue<[u8]> for &[u8; N] {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
 
 const fn mismatch() -> Error {
     Error::Corruption("stored bytes do not decode as the table's type")
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (head, rest) = bytes.split_at_checked(n).ok_or_else(mismatch)?;
+    *bytes = rest;
+    Ok(head)
+}
+
+macro_rules! fixed_width_part {
+    ($($t:ty),*) => {$(
+        impl KeyPart for $t {
+            fn encode_part(&self, out: &mut Vec<u8>) {
+                self.encode(out);
+            }
+            fn decode_part(bytes: &mut &[u8]) -> Result<Self> {
+                Self::decode(take(bytes, size_of::<Self>())?)
+            }
+        }
+    )*};
 }
 
 macro_rules! unsigned {
     ($($t:ty),*) => {$(
         impl Value for $t {
             type Owned = Self;
-            const TYPE_NAME: &'static str = stringify!($t);
+            fn type_name() -> String {
+                stringify!($t).to_owned()
+            }
             fn encode(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_be_bytes());
             }
@@ -37,6 +138,7 @@ macro_rules! unsigned {
             }
         }
         impl Key for $t {}
+        fixed_width_part!($t);
     )*};
 }
 
@@ -45,7 +147,9 @@ macro_rules! signed {
     ($($t:ty),*) => {$(
         impl Value for $t {
             type Owned = Self;
-            const TYPE_NAME: &'static str = stringify!($t);
+            fn type_name() -> String {
+                stringify!($t).to_owned()
+            }
             fn encode(&self, out: &mut Vec<u8>) {
                 let mut bytes = self.to_be_bytes();
                 if let Some(first) = bytes.first_mut() {
@@ -62,6 +166,7 @@ macro_rules! signed {
             }
         }
         impl Key for $t {}
+        fixed_width_part!($t);
     )*};
 }
 
@@ -70,7 +175,9 @@ signed!(i8, i16, i32, i64, i128);
 
 impl Value for bool {
     type Owned = Self;
-    const TYPE_NAME: &'static str = "bool";
+    fn type_name() -> String {
+        "bool".to_owned()
+    }
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));
     }
@@ -83,10 +190,13 @@ impl Value for bool {
     }
 }
 impl Key for bool {}
+fixed_width_part!(bool, ());
 
 impl Value for () {
     type Owned = Self;
-    const TYPE_NAME: &'static str = "()";
+    fn type_name() -> String {
+        "()".to_owned()
+    }
     fn encode(&self, _: &mut Vec<u8>) {}
     fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
@@ -100,7 +210,9 @@ impl Key for () {}
 
 impl Value for [u8] {
     type Owned = Vec<u8>;
-    const TYPE_NAME: &'static str = "[u8]";
+    fn type_name() -> String {
+        "[u8]".to_owned()
+    }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
     }
@@ -112,7 +224,9 @@ impl Key for [u8] {}
 
 impl Value for Vec<u8> {
     type Owned = Self;
-    const TYPE_NAME: &'static str = <[u8]>::TYPE_NAME;
+    fn type_name() -> String {
+        <[u8]>::type_name()
+    }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
     }
@@ -124,7 +238,9 @@ impl Key for Vec<u8> {}
 
 impl Value for str {
     type Owned = String;
-    const TYPE_NAME: &'static Self = "str";
+    fn type_name() -> String {
+        "str".to_owned()
+    }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.as_bytes());
     }
@@ -136,7 +252,9 @@ impl Key for str {}
 
 impl Value for String {
     type Owned = Self;
-    const TYPE_NAME: &'static str = str::TYPE_NAME;
+    fn type_name() -> String {
+        str::type_name()
+    }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.as_bytes());
     }
@@ -145,3 +263,111 @@ impl Value for String {
     }
 }
 impl Key for String {}
+
+/// Bytes with `00` escaped as `00 FF`, then the terminator `00 00`, which
+/// sorts below any continuation.
+fn encode_escaped(bytes: &[u8], out: &mut Vec<u8>) {
+    for &b in bytes {
+        out.push(b);
+        if b == 0 {
+            out.push(0xFF);
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+fn decode_escaped(bytes: &mut &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let [b] = take(bytes, 1)? else {
+            return Err(mismatch());
+        };
+        if *b != 0 {
+            out.push(*b);
+            continue;
+        }
+        match take(bytes, 1)? {
+            [0xFF] => out.push(0),
+            [0] => return Ok(out),
+            _ => return Err(mismatch()),
+        }
+    }
+}
+
+impl KeyPart for Vec<u8> {
+    fn encode_part(&self, out: &mut Vec<u8>) {
+        encode_escaped(self, out);
+    }
+    fn decode_part(bytes: &mut &[u8]) -> Result<Self> {
+        decode_escaped(bytes)
+    }
+}
+
+impl KeyPart for String {
+    fn encode_part(&self, out: &mut Vec<u8>) {
+        encode_escaped(self.as_bytes(), out);
+    }
+    fn decode_part(bytes: &mut &[u8]) -> Result<Self> {
+        Self::from_utf8(decode_escaped(bytes)?).map_err(|_| mismatch())
+    }
+}
+
+macro_rules! tuple {
+    ($($t:ident $i:tt),+) => {
+        impl<$($t: KeyPart),+> Value for ($($t,)+) {
+            type Owned = ($($t::Owned,)+);
+            fn type_name() -> String {
+                format!("({})", [$($t::type_name()),+].join(","))
+            }
+            fn encode(&self, out: &mut Vec<u8>) {
+                self.encode_part(out);
+            }
+            fn decode(mut bytes: &[u8]) -> Result<Self::Owned> {
+                let value = Self::decode_part(&mut bytes)?;
+                if bytes.is_empty() { Ok(value) } else { Err(mismatch()) }
+            }
+        }
+        impl<$($t: KeyPart),+> Key for ($($t,)+) {}
+        impl<$($t: KeyPart),+> KeyPart for ($($t,)+) {
+            fn encode_part(&self, out: &mut Vec<u8>) {
+                $(self.$i.encode_part(out);)+
+            }
+            fn decode_part(bytes: &mut &[u8]) -> Result<Self::Owned> {
+                Ok(($($t::decode_part(bytes)?,)+))
+            }
+        }
+    };
+}
+
+tuple!(A 0, B 1);
+tuple!(A 0, B 1, C 2);
+tuple!(A 0, B 1, C 2, D 3);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded<T: Value + ?Sized>(value: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        value.encode(&mut out);
+        out
+    }
+
+    /// Tuple encodings round-trip and sort like the tuples, including
+    /// strings with embedded zero bytes and prefixes of one another.
+    #[test]
+    fn tuple_keys_sort_like_tuples() {
+        let random = || {
+            let len = rand::random_range(0..4);
+            let s: String = (0..len)
+                .map(|_| ['\0', 'a', 'b', '\u{ff}'][rand::random_range(0..4)])
+                .collect();
+            (s, rand::random_range(-2..2i32), rand::random::<bool>())
+        };
+        for _ in 0..if cfg!(miri) { 50 } else { 5000 } {
+            let (a, b) = (random(), random());
+            assert_eq!(encoded(&a).cmp(&encoded(&b)), a.cmp(&b), "{a:?} vs {b:?}");
+            assert_eq!(<(String, i32, bool)>::decode(&encoded(&a)).unwrap(), a);
+        }
+    }
+}

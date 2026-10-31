@@ -1,4 +1,5 @@
-//! Forward range cursor: a stack of positions from the root to a leaf.
+//! Range cursor: a stack of positions from the root to a leaf, stepping
+//! forward with `next` or backward with `prev`.
 
 use std::{ops::Bound, sync::Arc};
 
@@ -6,6 +7,7 @@ use super::{MAX_DEPTH, Node, Source, too_deep};
 use crate::{Result, pager::NodePtr};
 
 /// One entry of a leaf, kept alive by its node.
+#[derive(Clone)]
 pub(crate) struct Entry {
     node: Arc<Node>,
     index: usize,
@@ -34,60 +36,51 @@ impl Entry {
     }
 }
 
+/// For branches, the child being visited. For the leaf, the entry `next`
+/// yields, or one past the entry `prev` yields.
 pub(crate) struct Cursor {
-    /// For branches, the child being visited; for the leaf, the next entry.
     stack: Vec<(Arc<Node>, usize)>,
-    end: Bound<Vec<u8>>,
 }
 
 impl Cursor {
-    pub(crate) const fn empty() -> Self {
-        Self {
-            stack: Vec::new(),
-            end: Bound::Unbounded,
-        }
-    }
-
-    pub(crate) fn seek<S: Source + ?Sized>(
+    /// Positioned so `next` yields the first entry within `start`.
+    pub(crate) fn front<S: Source + ?Sized>(
         src: &S,
         root: Option<NodePtr>,
         start: Bound<&[u8]>,
-        end: Bound<Vec<u8>>,
     ) -> Result<Self> {
-        let mut cursor = Self {
-            stack: Vec::new(),
-            end,
-        };
-        let Some(mut ptr) = root else {
-            return Ok(cursor);
-        };
-        loop {
-            if cursor.stack.len() > MAX_DEPTH {
-                return Err(too_deep());
-            }
-            let node = src.node(&ptr)?;
-            let index = match (&*node, start) {
+        let mut cursor = Self { stack: Vec::new() };
+        if let Some(root) = root {
+            cursor.descend(src, root, |node| match (node, start) {
                 (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
                 (Node::Leaf(l), Bound::Included(k)) => l.search(k).unwrap_or_else(|i| i),
                 (Node::Leaf(l), Bound::Excluded(k)) => {
                     l.search(k).map_or_else(|i| i, |i| i.saturating_add(1))
                 }
                 (_, Bound::Unbounded) => 0,
-            };
-            let child = match &*node {
-                Node::Branch(b) => Some(b.child(index)?),
-                Node::Leaf(_) => None,
-            };
-            cursor.stack.push((node, index));
-            match child {
-                Some(child) => ptr = child,
-                None => return Ok(cursor),
-            }
+            })?;
         }
+        Ok(cursor)
     }
 
-    pub(crate) fn stop(&mut self) {
-        self.stack.clear();
+    /// Positioned so `prev` yields the last entry within `end`.
+    pub(crate) fn back<S: Source + ?Sized>(
+        src: &S,
+        root: Option<NodePtr>,
+        end: Bound<&[u8]>,
+    ) -> Result<Self> {
+        let mut cursor = Self { stack: Vec::new() };
+        if let Some(root) = root {
+            cursor.descend(src, root, |node| match (node, end) {
+                (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
+                (Node::Leaf(l), Bound::Included(k)) => {
+                    l.search(k).map_or_else(|i| i, |i| i.saturating_add(1))
+                }
+                (Node::Leaf(l), Bound::Excluded(k)) => l.search(k).unwrap_or_else(|i| i),
+                (node, Bound::Unbounded) => last_position(node),
+            })?;
+        }
+        Ok(cursor)
     }
 
     pub(crate) fn next<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
@@ -99,15 +92,6 @@ impl Cursor {
                 Node::Leaf(leaf) if *index < leaf.len() => {
                     let entry = Entry::new(node, *index);
                     *index = index.saturating_add(1);
-                    let within = match &self.end {
-                        Bound::Included(end) => entry.key() <= end.as_slice(),
-                        Bound::Excluded(end) => entry.key() < end.as_slice(),
-                        Bound::Unbounded => true,
-                    };
-                    if !within {
-                        self.stop();
-                        return Ok(None);
-                    }
                     return Ok(Some(entry));
                 }
                 Node::Leaf(_) => None,
@@ -117,29 +101,62 @@ impl Cursor {
                 }
             };
             match child {
-                Some(ptr) => self.descend_leftmost(src, ptr)?,
-                None => {
-                    self.stack.pop();
+                Some(ptr) => self.descend(src, ptr, |_| 0)?,
+                None => drop(self.stack.pop()),
+            }
+        }
+    }
+
+    pub(crate) fn prev<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
+        loop {
+            let Some((node, index)) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            let Some(before) = index.checked_sub(1) else {
+                drop(self.stack.pop());
+                continue;
+            };
+            *index = before;
+            match &**node {
+                Node::Leaf(_) => return Ok(Some(Entry::new(node, before))),
+                Node::Branch(branch) => {
+                    let ptr = branch.child(before)?;
+                    self.descend(src, ptr, last_position)?;
                 }
             }
         }
     }
 
-    fn descend_leftmost<S: Source + ?Sized>(&mut self, src: &S, mut ptr: NodePtr) -> Result<()> {
+    /// Pushes nodes from `ptr` down to a leaf, at the positions `pick` chooses.
+    fn descend<S: Source + ?Sized>(
+        &mut self,
+        src: &S,
+        mut ptr: NodePtr,
+        pick: impl Fn(&Node) -> usize,
+    ) -> Result<()> {
         loop {
             if self.stack.len() > MAX_DEPTH {
                 return Err(too_deep());
             }
             let node = src.node(&ptr)?;
+            let index = pick(&node);
             let child = match &*node {
-                Node::Branch(b) => Some(b.child(0)?),
+                Node::Branch(b) => Some(b.child(index)?),
                 Node::Leaf(_) => None,
             };
-            self.stack.push((node, 0));
+            self.stack.push((node, index));
             match child {
                 Some(child) => ptr = child,
                 None => return Ok(()),
             }
         }
+    }
+}
+
+/// The last child of a branch, or one past the last entry of a leaf.
+const fn last_position(node: &Node) -> usize {
+    match node {
+        Node::Branch(b) => b.children.len().saturating_sub(1),
+        Node::Leaf(l) => l.len(),
     }
 }

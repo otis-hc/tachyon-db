@@ -52,7 +52,7 @@ impl ReadTxn {
         let entry = btree::get(self, self.snapshot.meta.catalog, name.as_bytes())?
             .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
         let meta = TableMeta::decode(entry.value())?;
-        meta.check_types(name, K::TYPE_NAME, V::TYPE_NAME)?;
+        meta.check_types(name, &K::type_name(), &V::type_name())?;
         Ok(Table::new(self, meta))
     }
 

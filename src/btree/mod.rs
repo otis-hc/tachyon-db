@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub(crate) use cursor::{Cursor, Entry};
 pub(crate) use node::Node;
-pub(crate) use write::{WriteSet, flush, insert, remove};
+pub(crate) use write::{View, WriteSet, flush, insert, remove};
 
 use crate::{Error, Result, pager::NodePtr, pager::Pager};
 
@@ -34,6 +34,11 @@ pub(crate) const fn max_entry(page_size: usize) -> usize {
 pub(crate) trait Source {
     fn pager(&self) -> &Pager;
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>>;
+
+    /// A write transaction's change counter for a table; see [`Range`](crate::Range).
+    fn table_generation(&self, _index: usize) -> Option<u64> {
+        None
+    }
 }
 
 pub(crate) fn get<S: Source + ?Sized>(
@@ -49,22 +54,6 @@ pub(crate) fn get<S: Source + ?Sized>(
         match &*node {
             Node::Branch(branch) => ptr = branch.child(branch.child_index(key))?,
             Node::Leaf(leaf) => return Ok(leaf.search(key).ok().map(|i| Entry::new(&node, i))),
-        }
-    }
-    Err(too_deep())
-}
-
-pub(crate) fn last<S: Source + ?Sized>(src: &S, root: Option<NodePtr>) -> Result<Option<Entry>> {
-    let Some(mut ptr) = root else {
-        return Ok(None);
-    };
-    for _ in 0..MAX_DEPTH {
-        let node = src.node(&ptr)?;
-        match &*node {
-            Node::Branch(branch) => ptr = branch.child(branch.children.len().saturating_sub(1))?,
-            Node::Leaf(leaf) => {
-                return Ok(leaf.len().checked_sub(1).map(|i| Entry::new(&node, i)));
-            }
         }
     }
     Err(too_deep())

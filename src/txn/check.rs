@@ -13,13 +13,14 @@ use crate::{
 impl WriteTxn {
     /// Runs on a fresh transaction, so the state is exactly the last commit.
     pub(crate) fn check_integrity(&self) -> Result<()> {
-        let state = self.state.as_ref().ok_or(Error::Poisoned)?;
+        let st = self.st()?;
+        let state = st.state.as_ref().ok_or(Error::Poisoned)?;
         let mut used = vec![(0, FIRST_DATA_PAGE)];
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
-        used.extend(self.ws.alloc.unused());
+        used.extend(st.ws.alloc.unused());
 
         let mut tables = Vec::new();
-        if let Some(catalog) = self.catalog {
+        if let Some(catalog) = st.catalog {
             btree::walk(self, catalog, &|_| true, &mut |ptr, node| {
                 used.push((ptr.page, 1));
                 if let Node::Leaf(leaf) = node {
@@ -63,7 +64,7 @@ impl WriteTxn {
             }
             expected = add(start, pages)?;
         }
-        if expected != self.ws.alloc.next_page() {
+        if expected != st.ws.alloc.next_page() {
             return Err(Error::Corruption(
                 "pages unaccounted for at the end of the file",
             ));

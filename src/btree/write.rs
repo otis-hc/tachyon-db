@@ -100,9 +100,9 @@ impl WriteSet {
 }
 
 /// Reads through the write set, for lookups before mutating.
-struct View<'a> {
-    pager: &'a Pager,
-    ws: &'a WriteSet,
+pub(crate) struct View<'a> {
+    pub(crate) pager: &'a Pager,
+    pub(crate) ws: &'a WriteSet,
 }
 
 impl Source for View<'_> {

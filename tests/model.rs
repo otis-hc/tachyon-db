@@ -49,10 +49,26 @@ fn check_queries(rx: &ReadTxn, model: &Model) {
         .collect::<Result<_, _>>()
         .unwrap();
     let want: Model = model
-        .range(lo.clone()..hi)
+        .range(lo.clone()..hi.clone())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(got, want);
+
+    // Both ends at once meet in the middle without overlap.
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    let mut both = table.range(lo.as_str()..hi.as_str());
+    loop {
+        let item = if rand::random_bool(0.5) {
+            both.next().map(|kv| front.push(kv.unwrap()))
+        } else {
+            both.next_back().map(|kv| back.push(kv.unwrap()))
+        };
+        if item.is_none() {
+            break;
+        }
+    }
+    front.extend(back.into_iter().rev());
+    assert_eq!(front, want.into_iter().collect::<Vec<_>>());
 
     let prefix: String = lo.chars().take(2).collect();
     let prefix = prefix.as_str();
@@ -78,10 +94,10 @@ fn matches_btreemap() {
     let mut snapshot: Option<(ReadTxn, Model)> = None;
 
     for round in 0..ROUNDS {
-        let mut tx = db.begin_write().unwrap();
+        let tx = db.begin_write().unwrap();
         let mut next = model.clone();
         for _ in 0..rand::random_range(1..40) {
-            random_op(&mut tx, &mut next);
+            random_op(&tx, &mut next);
         }
         // The transaction sees its own writes.
         let key = random_key();
@@ -123,7 +139,7 @@ fn matches_btreemap() {
 
     // Deleting everything returns every page: the file stops growing.
     drop(snapshot);
-    let mut tx = db.begin_write().unwrap();
+    let tx = db.begin_write().unwrap();
     assert!(tx.delete_table(TABLE).unwrap());
     tx.commit().unwrap();
     db.sync().unwrap();

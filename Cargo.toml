@@ -26,6 +26,14 @@ io-uring = { version = "0.7", optional = true } # tokio-rs/io-uring
 
 [dev-dependencies]
 rand = "0.10"
+# Benchmarks only: the engines tachyon-db is compared against.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+redb = "4"
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+[[bench]]
+name = "compare"
+harness = false
 
 [lints.rust]
 warnings = { level = "deny", priority = -1 }

@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    Error, Options, ReadTxn, Result, WriteTxn,
+    Durability, Error, Options, ReadTxn, Result, WriteTxn,
     alloc::Allocator,
     io::{IoBackend, Memory, PageWrite},
     num::{lock, to_usize},
@@ -69,7 +69,16 @@ impl Db {
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
         let io = crate::io::open(path.as_ref(), options.io)?;
-        Self::with_backend(io, options)
+        #[cfg(unix)]
+        let created = io.size()? == 0;
+        let db = Self::with_backend(io, options)?;
+        // Without this a power loss can drop the new file's directory entry.
+        // NTFS journals directory entries itself.
+        #[cfg(unix)]
+        if created {
+            crate::io::sync_parent_dir(path.as_ref())?;
+        }
+        Ok(db)
     }
 
     /// Opens or creates a database on any backend.
@@ -118,15 +127,30 @@ impl Db {
     /// # Errors
     /// [`Error::Poisoned`] after a failed commit, or a corrupt free list.
     pub fn begin_write(&self) -> Result<WriteTxn> {
-        WriteTxn::begin(&self.inner)
+        let state = self.inner.acquire_writer(true)?.ok_or(Error::Poisoned)?;
+        WriteTxn::begin(&self.inner, state)
+    }
+
+    /// Starts the write transaction if no other is active, without waiting.
+    ///
+    /// # Errors
+    /// As for [`begin_write`](Self::begin_write).
+    pub fn try_begin_write(&self) -> Result<Option<WriteTxn>> {
+        self.inner
+            .acquire_writer(false)?
+            .map(|state| WriteTxn::begin(&self.inner, state))
+            .transpose()
     }
 
     /// Makes every commit so far durable; needed with
-    /// [`Durability::Eventual`], a no-op otherwise.
+    /// [`Durability::Eventual`], a no-op with [`Durability::Immediate`].
     ///
     /// # Errors
     /// Backend failures, or the errors of [`begin_write`](Self::begin_write).
     pub fn sync(&self) -> Result<()> {
+        if self.inner.options.durability == Durability::Immediate {
+            return Ok(());
+        }
         self.begin_write()?.sync()
     }
 
@@ -216,14 +240,18 @@ impl Inner {
         lock(&self.readers).latest = meta;
     }
 
-    pub(crate) fn acquire_writer(&self) -> Result<WriterState> {
+    /// Takes the writer state, waiting for it if `wait`, else `None` if busy.
+    pub(crate) fn acquire_writer(&self, wait: bool) -> Result<Option<WriterState>> {
         let mut slot = lock(&self.writer);
         loop {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(Error::Poisoned);
             }
             if let Some(state) = slot.take() {
-                return Ok(state);
+                return Ok(Some(state));
+            }
+            if !wait {
+                return Ok(None);
             }
             slot = self
                 .writer_free
