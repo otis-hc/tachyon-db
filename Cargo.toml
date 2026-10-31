@@ -1,0 +1,100 @@
+[package]
+name = "tachyon-db"
+description = "Embedded single-file copy-on-write key-value store, with io_uring and tokio support"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "0BSD"
+authors = ["Hacer-Bark <hacer.bark@proton.me>"]
+readme = "README.md"
+keywords = ["database", "embedded", "key-value", "io-uring", "storage"]
+categories = ["database-implementations"]
+publish = false
+
+[features]
+default = ["uring"]
+# io_uring commit batches on Linux; falls back to positional I/O at runtime.
+uring = ["dep:io-uring"]
+# `AsyncDb`: runs transactions on tokio's blocking pool.
+tokio = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true } # tokio-rs/io-uring
+
+[dev-dependencies]
+rand = "0.10"
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+# The only exception is the io_uring backend, granted per item with `#[allow(unsafe_code, reason = "...")]`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+elided_lifetimes_in_paths = "forbid"
+non_ascii_idents = "forbid"
+missing_unsafe_on_extern = "forbid"
+unsafe_attr_outside_unsafe = "forbid"
+let_underscore_drop = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_qualifications = "deny"
+unused_lifetimes = "deny"
+meta_variable_misuse = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Relaxed in tests only, so these cannot be `forbid`.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+# Never needed anywhere, including tests.
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "forbid"
+dbg_macro = "forbid"
+exit = "forbid"
+print_stdout = "forbid"
+print_stderr = "forbid"
+mem_forget = "forbid"
+allow_attributes_without_reason = "forbid"
+float_arithmetic = "forbid"
+as_underscore = "forbid"
+integer_division = "forbid"
+integer_division_remainder_used = "forbid"
+modulo_arithmetic = "forbid"
+unwrap_in_result = "forbid"
+get_unwrap = "forbid"
+string_slice = "forbid"
+fallible_impl_from = "forbid"
+undocumented_unsafe_blocks = "forbid"
+multiple_unsafe_ops_per_block = "forbid"
+unnecessary_safety_comment = "forbid"
+unnecessary_safety_doc = "forbid"
+# Contradicts rustc's unreachable_pub, which wants pub(crate) in private modules.
+redundant_pub_crate = "allow"
+
+[lints.rustdoc]
+all = "deny"
+broken_intra_doc_links = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Tests stream megabytes through CRC32C; unoptimized they run 10x slower.
+[profile.test]
+opt-level = 1

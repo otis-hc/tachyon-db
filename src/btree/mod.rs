@@ -1,0 +1,103 @@
+//! Copy-on-write B+tree over checksummed pages.
+//!
+//! The tree stores opaque byte keys and values; typing and blob handling
+//! live above it.
+
+mod cursor;
+mod node;
+mod write;
+
+use std::sync::Arc;
+
+pub(crate) use cursor::{Cursor, Entry};
+pub(crate) use node::Node;
+pub(crate) use write::{WriteSet, flush, insert, remove};
+
+use crate::{Error, Result, pager::NodePtr, pager::Pager};
+
+/// Bounds descent on corrupt input, where pointers could form a cycle.
+/// Even at the minimum fan-out of two, real trees stay far shallower.
+pub(crate) const MAX_DEPTH: usize = 48;
+
+pub(crate) const fn too_deep() -> Error {
+    Error::Corruption("tree exceeds the depth limit")
+}
+
+/// Largest key, and largest inline value, for a page size: a quarter of a
+/// page, so any two entries fit in one leaf.
+pub(crate) const fn max_entry(page_size: usize) -> usize {
+    page_size >> 2
+}
+
+/// Where nodes come from: the page cache for committed trees, plus a write
+/// transaction's own dirty nodes.
+pub(crate) trait Source {
+    fn pager(&self) -> &Pager;
+    fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>>;
+}
+
+pub(crate) fn get<S: Source + ?Sized>(
+    src: &S,
+    root: Option<NodePtr>,
+    key: &[u8],
+) -> Result<Option<Entry>> {
+    let Some(mut ptr) = root else {
+        return Ok(None);
+    };
+    for _ in 0..MAX_DEPTH {
+        let node = src.node(&ptr)?;
+        match &*node {
+            Node::Branch(branch) => ptr = branch.child(branch.child_index(key))?,
+            Node::Leaf(leaf) => return Ok(leaf.search(key).ok().map(|i| Entry::new(&node, i))),
+        }
+    }
+    Err(too_deep())
+}
+
+pub(crate) fn last<S: Source + ?Sized>(src: &S, root: Option<NodePtr>) -> Result<Option<Entry>> {
+    let Some(mut ptr) = root else {
+        return Ok(None);
+    };
+    for _ in 0..MAX_DEPTH {
+        let node = src.node(&ptr)?;
+        match &*node {
+            Node::Branch(branch) => ptr = branch.child(branch.children.len().saturating_sub(1))?,
+            Node::Leaf(leaf) => {
+                return Ok(leaf.len().checked_sub(1).map(|i| Entry::new(&node, i)));
+            }
+        }
+    }
+    Err(too_deep())
+}
+
+/// Visits every node reachable from `root` whose pointer passes `descend`.
+pub(crate) fn walk<S: Source + ?Sized>(
+    src: &S,
+    root: NodePtr,
+    descend: &dyn Fn(&NodePtr) -> bool,
+    visit: &mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
+) -> Result<()> {
+    fn go<S: Source + ?Sized>(
+        src: &S,
+        ptr: NodePtr,
+        depth: usize,
+        descend: &dyn Fn(&NodePtr) -> bool,
+        visit: &mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep());
+        }
+        if !descend(&ptr) {
+            return Ok(());
+        }
+        let node = src.node(&ptr)?;
+        visit(&ptr, &node)?;
+        if let Node::Branch(branch) = &*node {
+            for &child in &branch.children {
+                go(src, child, depth.saturating_add(1), descend, visit)?;
+            }
+        }
+        Ok(())
+    }
+    go(src, root, 0, descend, visit)
+}

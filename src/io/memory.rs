@@ -1,0 +1,140 @@
+//! In-memory backend, doubling as the crash simulator for tests.
+
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
+use super::{IoBackend, PageWrite};
+use crate::num::lock;
+
+/// Storage in a `Vec<u8>`. Clones share the same storage.
+///
+/// With [`with_crash_simulation`](Self::with_crash_simulation) it also
+/// records writes since the last sync, so [`crash`](Self::crash) can
+/// produce what a disk might hold after power loss.
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    data: Vec<u8>,
+    /// Contents as of the last sync; `None` when not simulating crashes.
+    durable: Option<Vec<u8>>,
+    unsynced: Vec<PageWrite>,
+}
+
+impl Memory {
+    /// Empty storage.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Empty storage that tracks unsynced writes for [`crash`](Self::crash).
+    #[must_use]
+    pub fn with_crash_simulation() -> Self {
+        Self::from_state(Vec::new(), true)
+    }
+
+    /// Storage holding `bytes`, e.g. a database image to inspect.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::from_state(bytes, false)
+    }
+
+    fn from_state(data: Vec<u8>, simulate: bool) -> Self {
+        let state = State {
+            durable: simulate.then(|| data.clone()),
+            data,
+            unsynced: Vec::new(),
+        };
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    /// A copy of the current contents.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        lock(&self.state).data.clone()
+    }
+
+    /// New storage holding what survives a power loss now: the synced
+    /// contents, plus the first `keep(len)` bytes of each unsynced write.
+    /// Without crash simulation, everything survives.
+    #[must_use]
+    pub fn crash(&self, mut keep: impl FnMut(usize) -> usize) -> Self {
+        let state = lock(&self.state);
+        let Some(mut image) = state.durable.clone() else {
+            let data = state.data.clone();
+            drop(state);
+            return Self::from_state(data, false);
+        };
+        for w in &state.unsynced {
+            let kept = w.data.get(..keep(w.data.len())).unwrap_or(&w.data);
+            // Cannot fail: the same write succeeded on `data`.
+            drop(write_into(&mut image, w.offset, kept));
+        }
+        drop(state);
+        Self::from_state(image, true)
+    }
+}
+
+fn write_into(data: &mut Vec<u8>, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    let start = usize::try_from(offset).map_err(io::Error::other)?;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or_else(|| io::Error::other("write past addressable memory"))?;
+    if data.len() < end {
+        data.resize(end, 0);
+    }
+    if let Some(target) = data.get_mut(start..end) {
+        target.copy_from_slice(bytes);
+    }
+    Ok(())
+}
+
+impl IoBackend for Memory {
+    fn size(&self) -> io::Result<u64> {
+        Ok(crate::num::to_u64(lock(&self.state).data.len()))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let state = lock(&self.state);
+        let src = usize::try_from(offset)
+            .ok()
+            .and_then(|start| state.data.get(start..)?.get(..buf.len()))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        for w in &writes {
+            write_into(&mut state.data, w.offset, &w.data)?;
+        }
+        if state.durable.is_some() {
+            state.unsynced.extend(writes);
+        }
+        drop(state);
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        if state.durable.is_some() {
+            state.durable = Some(state.data.clone());
+            state.unsynced.clear();
+        }
+        drop(state);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+}

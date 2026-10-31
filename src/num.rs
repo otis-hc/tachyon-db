@@ -1,0 +1,37 @@
+//! Integer conversions for sizes that come from disk or cross pointer widths.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::{Error, Result};
+
+pub(crate) const fn overflow() -> Error {
+    Error::Corruption("size out of range")
+}
+
+pub(crate) fn to_usize(v: u64) -> Result<usize> {
+    usize::try_from(v).map_err(|_| overflow())
+}
+
+/// Lossless on every target Rust supports (`usize` is at most 64 bits).
+pub(crate) fn to_u64(v: usize) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+/// Lossless on every target with at least 32-bit pointers.
+pub(crate) fn usize_from(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+pub(crate) fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b).ok_or_else(overflow)
+}
+
+pub(crate) fn mul(a: u64, b: u64) -> Result<u64> {
+    a.checked_mul(b).ok_or_else(overflow)
+}
+
+/// A panic elsewhere cannot leave the guarded state half-updated: every
+/// critical section either completes or touches nothing.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

@@ -1,0 +1,85 @@
+//! Crash test: random transactions, then power loss where each unsynced
+//! write survives whole, torn, or not at all. Recovery must yield a
+//! committed state no older than the last durable one.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "tests report failure by panicking"
+)]
+
+mod common;
+
+use common::{Model, contents, random_op};
+use tachyon_db::{Db, Durability, Options, io::Memory};
+
+const ROUNDS: usize = if cfg!(miri) { 2 } else { 150 };
+
+#[test]
+fn recovers_a_committed_state() {
+    // Both outcomes must occur, or the test is not exercising recovery.
+    let (mut kept_latest, mut fell_back) = (false, false);
+    for _ in 0..ROUNDS {
+        let durability = if rand::random_bool(0.3) {
+            Durability::Immediate
+        } else {
+            Durability::Eventual
+        };
+        let options = Options {
+            durability,
+            ..Options::default()
+        };
+        let mem = Memory::with_crash_simulation();
+        let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+
+        let mut states = vec![Model::new()];
+        let mut durable = 0;
+        for _ in 0..rand::random_range(1..12) {
+            let mut tx = db.begin_write().unwrap();
+            let mut next = states.last().unwrap().clone();
+            for _ in 0..rand::random_range(1..30) {
+                random_op(&mut tx, &mut next);
+            }
+            tx.commit().unwrap();
+            states.push(next);
+            if durability == Durability::Immediate {
+                durable = states.len() - 1;
+            } else if rand::random_bool(0.2) {
+                db.sync().unwrap();
+                durable = states.len() - 1;
+            }
+        }
+
+        let crashed = mem.crash(|len| match rand::random_range(0..3) {
+            0 => 0,
+            1 => len,
+            _ => rand::random_range(0..=len),
+        });
+        drop(db);
+        let db = Db::open_with(crashed, options).unwrap();
+        let recovered = contents(&db);
+        assert!(
+            states[durable..].contains(&recovered),
+            "recovered {} entries; durable state was #{durable} of {}",
+            recovered.len(),
+            states.len() - 1
+        );
+        db.check_integrity().unwrap();
+        if &recovered == states.last().unwrap() {
+            kept_latest = true;
+        } else {
+            fell_back = true;
+        }
+
+        // The recovered database keeps working.
+        let mut tx = db.begin_write().unwrap();
+        let mut next = recovered;
+        random_op(&mut tx, &mut next);
+        tx.commit().unwrap();
+        assert_eq!(contents(&db), next);
+        db.check_integrity().unwrap();
+    }
+    assert!(cfg!(miri) || (kept_latest && fell_back));
+}

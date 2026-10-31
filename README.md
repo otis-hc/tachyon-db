@@ -1,0 +1,57 @@
+# Tachyon DB
+
+An embedded, single-file key-value store in pure Rust: a copy-on-write
+B+tree with typed tables, snapshot readers that never block, blobs of any
+size streamed in constant memory, and one fsync per commit.
+
+**Status: early, unaudited, file format not frozen.**
+
+```rust
+use std::io::Write;
+use tachyon_db::{Db, Options};
+
+let db = Db::open("app.db", Options::default())?;
+
+let mut tx = db.begin_write()?;
+tx.table::<str, u64>("counters")?.insert("visits", &1)?;
+let mut avatars = tx.table::<u64, [u8]>("avatars")?;
+let mut w = avatars.writer(&user_id)?;
+std::io::copy(&mut file, &mut w)?;
+w.finish()?;
+tx.commit()?;
+
+let rx = db.begin_read();
+let visits = rx.table::<str, u64>("counters")?.get("visits")?;
+for entry in rx.table::<u64, [u8]>("posts")?.range(100u64..200) {
+    let (id, post) = entry?;
+}
+```
+
+## Features
+
+| Feature | Default | What |
+|---|---|---|
+| `uring` | yes | io_uring for commit writes on Linux; falls back to `std` I/O when the kernel refuses it (seccomp on Android, Docker) |
+| `tokio` | no | `AsyncDb`: transactions on tokio's blocking pool |
+
+Without `uring` the crate contains no `unsafe` code.
+
+## How it stays consistent
+
+- Committed pages are never modified. A write transaction copies the pages
+  it changes to free pages; readers keep reading the old ones.
+- Every pointer carries the CRC32C (RFC 3720) of the page it points to and
+  the transaction that wrote it. A commit writes all its pages and the meta
+  slot in one unordered batch, then syncs once.
+- On open, the newer of the two meta slots is used only if every page
+  written since the last durable commit verifies; otherwise the older slot,
+  which is durable, is used.
+- Pages freed by a transaction are reused only after every reader has
+  moved past it and it is durable.
+
+## Development
+
+```sh
+scripts/check.sh   # fmt, clippy (all feature sets, Android, iOS, Windows), tests
+scripts/miri.sh    # the engine under Miri
+```

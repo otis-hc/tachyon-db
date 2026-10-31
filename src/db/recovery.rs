@@ -1,0 +1,95 @@
+//! Choosing the committed state to open after a crash.
+//!
+//! A commit writes its pages and meta slot in one batch with no ordering
+//! between them, then syncs once. So a newer meta may survive while some of
+//! its pages did not: it is used only if every page written since the last
+//! durable state matches its checksum. Otherwise the other slot, which
+//! holds the durable state, is used.
+
+use std::{cmp::Reverse, io};
+
+use super::WriterState;
+use crate::{
+    Error, Result,
+    alloc::{Allocator, store},
+    btree::{self, Node},
+    catalog::TableMeta,
+    pager::{Meta, NodePtr, Pager, meta::meta_page},
+};
+
+pub(super) fn recover(pager: &Pager) -> Result<WriterState> {
+    let mut candidates = Vec::new();
+    for slot in [false, true] {
+        match pager.read_page(meta_page(slot)) {
+            Ok(page) => {
+                if let Ok(meta) = Meta::decode(&page) {
+                    candidates.push((slot, meta));
+                }
+            }
+            Err(e) if is_torn(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    candidates.sort_by_key(|(_, meta)| Reverse(meta.txn));
+    let mut last_error = Error::Corruption("no valid meta slot");
+    for (slot, meta) in candidates {
+        match verify(pager, &meta) {
+            Ok((alloc, freelist_pages)) => {
+                // What was read may still sit in volatile caches; make it the
+                // durable base before any commit builds on it.
+                pager.sync()?;
+                return Ok(WriterState {
+                    meta,
+                    latest_slot: slot,
+                    durable_txn: meta.txn,
+                    durable_slot: slot,
+                    alloc,
+                    freelist_pages,
+                });
+            }
+            Err(e) if is_torn(&e) => last_error = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_error)
+}
+
+/// Damage a crash can cause, as opposed to a failing device.
+fn is_torn(e: &Error) -> bool {
+    match e {
+        Error::Corruption(_) => true,
+        Error::Io(e) => e.kind() == io::ErrorKind::UnexpectedEof,
+        _ => false,
+    }
+}
+
+/// Checks pages written after `meta.durable_txn` and loads the allocator.
+fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
+    let floor = meta.durable_txn;
+    let is_new = |ptr: &NodePtr| ptr.txn > floor;
+    if let Some(catalog) = meta.catalog {
+        let mut roots = Vec::new();
+        btree::walk(pager, catalog, &is_new, &mut |_, node| {
+            if let Node::Leaf(leaf) = node {
+                for (_, value) in leaf.entries() {
+                    roots.extend(TableMeta::decode(value)?.root);
+                }
+            }
+            Ok(())
+        })?;
+        for root in roots {
+            btree::walk(pager, root, &is_new, &mut |_, _| Ok(()))?;
+        }
+    }
+    store::load(pager, meta.freelist, meta.next_page)
+}
+
+impl btree::Source for Pager {
+    fn pager(&self) -> &Pager {
+        self
+    }
+
+    fn node(&self, ptr: &NodePtr) -> Result<std::sync::Arc<Node>> {
+        Self::node(self, ptr)
+    }
+}
