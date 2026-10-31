@@ -15,6 +15,10 @@ impl<'a> Reader<'a> {
         Self { buf }
     }
 
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, rest) = self.buf.split_at_checked(n).ok_or_else(truncated)?;
         self.buf = rest;

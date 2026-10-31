@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{Model, contents, random_op};
+use common::{Model, TABLE, contents, random_key, random_op, random_value};
 use tachyon_db::{Db, Durability, Options, io::Memory};
 
 const ROUNDS: usize = if cfg!(miri) { 2 } else { 150 };
@@ -89,4 +89,31 @@ fn recovers_a_committed_state() {
         db.check_integrity().unwrap();
     }
     assert!(cfg!(miri) || (kept_latest && fell_back));
+}
+
+/// Creation writes the header last, so a file without one never stored
+/// anything and is created again; a committed file missing only its
+/// header is refused instead.
+#[test]
+fn interrupted_creation_starts_over() {
+    let options = Options::default();
+    let page = usize::try_from(options.page_size).unwrap();
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut created = mem.to_bytes();
+    let tx = db.begin_write().unwrap();
+    tx.table::<str, [u8]>(TABLE)
+        .unwrap()
+        .insert(random_key(), random_value())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+
+    created[..page].fill(0);
+    let db = Db::open_with(Memory::from_bytes(created), options.clone()).unwrap();
+    assert_eq!(contents(&db), Model::new());
+
+    let mut committed = mem.to_bytes();
+    committed[..page].fill(0);
+    assert!(Db::open_with(Memory::from_bytes(committed), options).is_err());
 }

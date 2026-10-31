@@ -9,8 +9,14 @@ use std::{
 
 use super::{Range, decode_entry, encode, encode_arg, get, prefix_end};
 use crate::{
-    AsValue, Key, Result, Value, WriteTxn, blob::ExtentWriter, btree::Source, pager::NodePtr,
+    AsValue, Key, Result, Value, WriteTxn,
+    blob::{self, ExtentWriter},
+    btree::Source,
+    pager::NodePtr,
 };
+
+/// Entries `remove_range` and `retain` collect per seek.
+const BATCH: usize = 256;
 
 /// A table in a [`WriteTxn`]. Reads see the transaction's own changes.
 ///
@@ -59,7 +65,9 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
         let key = encode_arg(key);
         self.txn.check_key(&key)?;
-        let stored = self.txn.store_value(&encode_arg(value))?;
+        let mut inline = vec![blob::INLINE];
+        value.encode_into(&mut inline);
+        let stored = self.txn.store_value(inline)?;
         self.txn.put(self.index, &key, &stored)
     }
 
@@ -80,12 +88,23 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         let end = range.end_bound().map(|k| encode(k.borrow()));
         let mut removed = 0u64;
         loop {
-            let first = self.scan(start.clone(), end.clone()).next_entry()?;
-            let Some(key) = first.map(|e| e.key().to_vec()) else {
+            let mut range = self.scan(start.clone(), end.clone());
+            let mut keys = Vec::with_capacity(BATCH);
+            while keys.len() < BATCH {
+                let Some(entry) = range.next_entry()? else {
+                    break;
+                };
+                keys.push(entry.key().to_vec());
+            }
+            // Unshared, the nodes can be changed in place.
+            drop(range);
+            if keys.is_empty() {
                 return Ok(removed);
-            };
-            self.txn.delete(self.index, &key)?;
-            removed = removed.saturating_add(1);
+            }
+            for key in &keys {
+                self.txn.delete(self.index, key)?;
+                removed = removed.saturating_add(1);
+            }
         }
     }
 
@@ -97,19 +116,29 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     pub fn retain(&mut self, mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
         let (mut after, mut removed) = (Bound::Unbounded, 0u64);
         loop {
-            let next = self.scan(after, Bound::Unbounded).next_entry()?;
-            let Some(entry) = next else {
+            let mut range = self.scan(after, Bound::Unbounded);
+            let (mut doomed, mut last) = (Vec::new(), None);
+            for _ in 0..BATCH {
+                let Some(entry) = range.next_entry()? else {
+                    break;
+                };
+                let (k, v) = decode_entry::<K, V>(self.src(), &entry)?;
+                let key = entry.key().to_vec();
+                if !keep(&k, &v) {
+                    doomed.push(key.clone());
+                }
+                last = Some(key);
+            }
+            // Unshared, the nodes can be changed in place.
+            drop(range);
+            let Some(last) = last else {
                 return Ok(removed);
             };
-            let (k, v) = decode_entry::<K, V>(self.src(), &entry)?;
-            let key = entry.key().to_vec();
-            // Unshared, the node can be changed in place.
-            drop(entry);
-            if !keep(&k, &v) {
-                self.txn.delete(self.index, &key)?;
+            for key in &doomed {
+                self.txn.delete(self.index, key)?;
                 removed = removed.saturating_add(1);
             }
-            after = Bound::Excluded(key);
+            after = Bound::Excluded(last);
         }
     }
 

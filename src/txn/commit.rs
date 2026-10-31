@@ -1,7 +1,5 @@
 //! Commit: write every dirty page and the meta in one batch, then one sync.
 
-use std::mem;
-
 use super::{WriteTxn, write::TxState};
 use crate::{
     Durability, Error, Result,
@@ -64,10 +62,14 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         .transpose()?;
 
     let state = st.state.as_mut().ok_or(Error::Poisoned)?;
-    for &page in &state.freelist_pages {
-        st.ws.alloc.free_later(txn, page, 1);
-    }
-    let (freelist, freelist_pages) = store::store(pager, &mut st.ws.alloc, txn, &mut writes)?;
+    let (freelist, freelist_pages) = store::store(
+        pager,
+        &mut st.ws.alloc,
+        txn,
+        state.meta.freelist,
+        &state.freelist_pages,
+        &mut writes,
+    )?;
 
     let meta = Meta {
         txn,
@@ -77,20 +79,11 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         freelist,
     };
     let slot = !state.durable_slot;
-    let meta_write = PageWrite {
+    writes.push(PageWrite {
         offset: pager.offset(meta_page(slot))?,
         data: meta.encode(pager.page_size()),
-    };
-    // Blob pages bypass the checksum chain, so they must be durable
-    // before any meta can point at them.
-    if st.ws.blob_written {
-        pager.write(writes)?;
-        pager.sync()?;
-        pager.write(vec![meta_write])?;
-    } else {
-        writes.push(meta_write);
-        pager.write(writes)?;
-    }
+    });
+    pager.write(writes)?;
     let durable = db.options.durability == Durability::Immediate;
     if durable {
         pager.sync()?;
@@ -105,7 +98,6 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         state.durable_txn = txn;
         state.durable_slot = slot;
     }
-    state.alloc = mem::take(&mut st.ws.alloc);
     state.freelist_pages = freelist_pages;
     db.publish(meta);
     Ok(())

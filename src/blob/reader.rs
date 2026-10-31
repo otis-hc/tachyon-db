@@ -3,7 +3,6 @@
 use std::{
     fmt,
     io::{self, Read, Seek, SeekFrom},
-    sync::Arc,
 };
 
 use super::{Stored, decode};
@@ -20,7 +19,7 @@ use crate::{
 ///
 /// Holds its read transaction's snapshot, so it stays valid on its own.
 pub struct BlobReader {
-    snapshot: Arc<Snapshot>,
+    snapshot: Snapshot,
     data: Data,
     len: u64,
     pos: u64,
@@ -38,7 +37,7 @@ enum Data {
 }
 
 impl BlobReader {
-    pub(crate) fn new(snapshot: Arc<Snapshot>, stored: &[u8]) -> Result<Self> {
+    pub(crate) fn new(snapshot: Snapshot, stored: &[u8]) -> Result<Self> {
         let (data, len) = match decode(stored)? {
             Stored::Inline(value) => (Data::Inline(value.to_vec()), to_u64(value.len())),
             Stored::Blob(blob) => {

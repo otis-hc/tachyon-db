@@ -11,16 +11,12 @@ use crate::{
 };
 
 /// A committed state kept alive, and its pages kept from reuse, until the
-/// last holder drops it.
+/// last clone drops it.
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     pub(crate) db: Arc<Inner>,
-    pub(crate) meta: Meta,
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        self.db.release_reader(self.meta.txn);
-    }
+    /// Shared with the database, which sees it pinned while clones live.
+    pub(crate) meta: Arc<Meta>,
 }
 
 /// A consistent, read-only view of the database as of its start.
@@ -29,17 +25,16 @@ impl Drop for Snapshot {
 /// long time keeps the pages it can see from being reused, so the file
 /// grows meanwhile.
 pub struct ReadTxn {
-    snapshot: Arc<Snapshot>,
+    snapshot: Snapshot,
 }
 
 impl ReadTxn {
     pub(crate) fn begin(db: &Arc<Inner>) -> Self {
-        let meta = db.register_reader();
         Self {
-            snapshot: Arc::new(Snapshot {
+            snapshot: Snapshot {
                 db: Arc::clone(db),
-                meta,
-            }),
+                meta: db.pin_latest(),
+            },
         }
     }
 
@@ -51,9 +46,8 @@ impl ReadTxn {
     pub fn table<K: Key + ?Sized, V: Value + ?Sized>(&self, name: &str) -> Result<Table<'_, K, V>> {
         let entry = btree::get(self, self.snapshot.meta.catalog, name.as_bytes())?
             .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
-        let meta = TableMeta::decode(entry.value())?;
-        meta.check_types(name, &K::type_name(), &V::type_name())?;
-        Ok(Table::new(self, meta))
+        let (root, len) = TableMeta::open(entry.value(), name, &K::type_name(), &V::type_name())?;
+        Ok(Table::new(self, root, len))
     }
 
     /// Names of all tables, sorted.
@@ -64,7 +58,7 @@ impl ReadTxn {
         super::list_tables(self, self.snapshot.meta.catalog)
     }
 
-    pub(crate) const fn snapshot(&self) -> &Arc<Snapshot> {
+    pub(crate) const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
 }

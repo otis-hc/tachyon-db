@@ -2,19 +2,19 @@
 //! `WriteSet` under freshly allocated pages, and reach disk only through
 //! [`flush`] at commit.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use super::{
     MAX_DEPTH, Source,
-    node::{Branch, Leaf, Node},
-    too_deep,
+    node::{Branch, Entries, Node},
+    too_deep, walk,
 };
 use crate::{
     Error, Result,
     alloc::Allocator,
     checksum::crc32c,
     io::PageWrite,
-    pager::{NodePtr, Pager},
+    pager::{NodePtr, PageMap, Pager},
 };
 
 const fn missing() -> Error {
@@ -26,10 +26,8 @@ const fn missing() -> Error {
 pub(crate) struct WriteSet {
     pub(crate) txn: u64,
     pub(crate) alloc: Allocator,
-    dirty: HashMap<u64, Arc<Node>>,
+    dirty: PageMap<Arc<Node>>,
     pub(crate) modified: bool,
-    /// Blob pages went straight to disk and must be synced before the meta.
-    pub(crate) blob_written: bool,
 }
 
 impl WriteSet {
@@ -37,18 +35,56 @@ impl WriteSet {
         Self {
             txn,
             alloc,
-            dirty: HashMap::new(),
+            dirty: PageMap::default(),
             modified: false,
-            blob_written: false,
+        }
+    }
+
+    /// Reads through the write set, for lookups before mutating.
+    pub(crate) const fn view<'a>(&'a self, pager: &'a Pager) -> View<'a> {
+        View {
+            pager,
+            txn: self.txn,
+            dirty: &self.dirty,
         }
     }
 
     pub(crate) fn load(&self, pager: &Pager, ptr: &NodePtr) -> Result<Arc<Node>> {
-        if ptr.txn == self.txn {
-            self.dirty.get(&ptr.page).cloned().ok_or_else(missing)
-        } else {
-            pager.node(ptr)
+        self.view(pager).node(ptr)
+    }
+
+    /// Frees every page of the tree at `root`, handing each leaf value to
+    /// `value` to free what it refers to. `budget` bounds the pages visited.
+    pub(crate) fn free_tree(
+        &mut self,
+        pager: &Pager,
+        root: NodePtr,
+        budget: &mut u64,
+        value: &mut dyn FnMut(&mut Allocator, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.modified = true;
+        let txn = self.txn;
+        let Self { alloc, dirty, .. } = &mut *self;
+        let mut own = Vec::new();
+        let view = View { pager, txn, dirty };
+        walk(&view, root, budget, &|_| true, &mut |ptr, node| {
+            if ptr.txn == txn {
+                own.push(ptr.page);
+            } else {
+                alloc.free_later(txn, ptr.page, 1)?;
+            }
+            if let Node::Leaf(leaf) = node {
+                for (_, v) in leaf.entries() {
+                    value(alloc, v)?;
+                }
+            }
+            Ok(())
+        })?;
+        for page in own {
+            dirty.remove(&page);
+            alloc.free_now(page, 1)?;
         }
+        Ok(())
     }
 
     fn add(&mut self, node: Node) -> Result<NodePtr> {
@@ -68,7 +104,7 @@ impl WriteSet {
             return Ok(ptr);
         }
         let node = pager.node(&ptr)?;
-        self.alloc.free_later(self.txn, ptr.page, 1);
+        self.alloc.free_later(self.txn, ptr.page, 1)?;
         let page = self.alloc.alloc(1)?;
         self.dirty.insert(page, node);
         self.modified = true;
@@ -85,8 +121,7 @@ impl WriteSet {
             self.dirty.remove(&ptr.page);
             self.alloc.free_now(ptr.page, 1)
         } else {
-            self.alloc.free_later(self.txn, ptr.page, 1);
-            Ok(())
+            self.alloc.free_later(self.txn, ptr.page, 1)
         }
     }
 
@@ -99,10 +134,10 @@ impl WriteSet {
     }
 }
 
-/// Reads through the write set, for lookups before mutating.
 pub(crate) struct View<'a> {
-    pub(crate) pager: &'a Pager,
-    pub(crate) ws: &'a WriteSet,
+    pager: &'a Pager,
+    txn: u64,
+    dirty: &'a PageMap<Arc<Node>>,
 }
 
 impl Source for View<'_> {
@@ -111,7 +146,11 @@ impl Source for View<'_> {
     }
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        self.ws.load(self.pager, ptr)
+        if ptr.txn == self.txn {
+            self.dirty.get(&ptr.page).cloned().ok_or_else(missing)
+        } else {
+            self.pager.node(ptr)
+        }
     }
 }
 
@@ -125,7 +164,7 @@ pub(crate) fn insert(
 ) -> Result<Option<Vec<u8>>> {
     let ptr = match *root {
         Some(ptr) => ws.cow(pager, ptr)?,
-        None => ws.add(Node::Leaf(Leaf::default()))?,
+        None => ws.add(Node::Leaf(Entries::default()))?,
     };
     let old = insert_at(pager, ws, ptr.page, key, value, 0)?;
     *root = Some(grow_root(pager, ws, ptr)?);
@@ -172,7 +211,7 @@ pub(crate) fn remove(
     root: &mut Option<NodePtr>,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    if super::get(&View { pager, ws }, *root, key)?.is_none() {
+    if super::get(&ws.view(pager), *root, key)?.is_none() {
         return Ok(None);
     }
     let Some(ptr) = *root else {
@@ -224,7 +263,7 @@ fn fix_child(pager: &Pager, ws: &mut WriteSet, branch: &mut Branch, i: usize) ->
         ws.put(ptr.page, Arc::new(parts.next().ok_or_else(missing)?));
         let mut at = i;
         for (part, sep) in parts.zip(seps) {
-            branch.keys.insert(at, sep);
+            branch.keys.insert(at, &sep, &[])?;
             at = at.saturating_add(1);
             branch.children.insert(at, ws.add(part)?);
         }
@@ -237,7 +276,7 @@ fn fix_child(pager: &Pager, ws: &mut WriteSet, branch: &mut Branch, i: usize) ->
         branch.children.remove(i);
         let key = i.saturating_sub(1);
         if key < branch.keys.len() {
-            branch.keys.remove(key);
+            branch.keys.remove(key)?;
         }
     } else if underfull && branch.children.len() > 1 {
         merge_with_sibling(pager, ws, branch, i)?;
@@ -262,7 +301,10 @@ fn merge_with_sibling(
     };
     let left = right.checked_sub(1).ok_or_else(missing)?;
     let (lp, rp) = (branch.child(left)?, branch.child(right)?);
-    let sep = branch.keys.get(left).ok_or_else(missing)?;
+    if left >= branch.keys.len() {
+        return Err(missing());
+    }
+    let sep = branch.keys.key(left);
     let (l, r) = (ws.load(pager, &lp)?, ws.load(pager, &rp)?);
     let Some(merged) = Node::merge(&l, sep, &r, pager.page_size())? else {
         return Ok(());
@@ -272,7 +314,7 @@ fn merge_with_sibling(
     let ptr = ws.add(merged)?;
     branch.set_child(left, ptr)?;
     branch.children.remove(right);
-    branch.keys.remove(left);
+    branch.keys.remove(left)?;
     Ok(())
 }
 
@@ -290,7 +332,7 @@ fn grow_root(pager: &Pager, ws: &mut WriteSet, mut ptr: NodePtr) -> Result<NodeP
         for part in parts {
             children.push(ws.add(part)?);
         }
-        ptr = ws.add(Node::Branch(Branch { keys, children }))?;
+        ptr = ws.add(Node::Branch(Branch::new(keys, children)?))?;
     }
     Err(too_deep())
 }

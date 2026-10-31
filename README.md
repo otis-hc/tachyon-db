@@ -62,9 +62,13 @@ Without `uring` the crate contains no `unsafe` code.
 - Every pointer carries the CRC32C (RFC 3720) of the page it points to and
   the transaction that wrote it. A commit writes all its pages and the meta
   slot in one unordered batch, then syncs once.
-- On open, the newer of the two meta slots is used only if every page
-  written since the last durable commit verifies; otherwise the older slot,
-  which is durable, is used.
+- Blobs carry their own CRC32C and the transaction that wrote them, so
+  they share the commit's single sync.
+- On open, the newer of the two meta slots is used only if every page and
+  blob written since the last durable commit verifies; otherwise the older
+  slot, which is durable, is used.
+- The free list is stored as a snapshot plus each commit's changes, so a
+  commit writes what it changed rather than the whole list.
 - Pages freed by a transaction are reused only after every reader has
   moved past it and it is durable.
 

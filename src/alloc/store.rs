@@ -1,5 +1,7 @@
-//! The allocator on disk: a chain of checksummed pages, rewritten each
-//! commit.
+//! The allocator on disk: a chain of checksummed pages, newest first,
+//! holding a snapshot followed by the change logs of later commits. A
+//! commit appends its log, or writes a fresh snapshot once that is
+//! smaller or the logs have outgrown it.
 //!
 //! Page layout: next `Option<NodePtr>` | payload length u32 | payload.
 
@@ -14,6 +16,8 @@ use crate::{
 };
 
 const HEADER: usize = 1 + NodePtr::LEN + 4;
+/// Log pages tolerated beyond twice the snapshot before rewriting it.
+const CHAIN_SLACK: usize = 8;
 
 /// Loads the allocator, returning it with the pages holding it.
 pub(crate) fn load(
@@ -21,10 +25,7 @@ pub(crate) fn load(
     head: Option<NodePtr>,
     next_page: u64,
 ) -> Result<(Allocator, Vec<u64>)> {
-    if head.is_none() {
-        return Ok((Allocator::new(next_page), Vec::new()));
-    }
-    let (mut bytes, mut chain, mut next) = (Vec::new(), Vec::new(), head);
+    let (mut payloads, mut chain, mut next) = (Vec::new(), Vec::new(), head);
     while let Some(ptr) = next {
         if to_u64(chain.len()) >= next_page {
             return Err(Error::Corruption("free-list chain loops"));
@@ -33,39 +34,71 @@ pub(crate) fn load(
         let mut r = Reader::new(&page);
         next = NodePtr::decode_opt(&mut r)?;
         let len = usize_from(r.u32()?);
-        bytes.extend_from_slice(r.take(len)?);
+        payloads.push(r.take(len)?.to_vec());
         chain.push(ptr.page);
     }
-    Ok((Allocator::decode(&bytes, next_page)?, chain))
+    payloads.reverse();
+    Ok((Allocator::decode(&payloads.concat(), next_page)?, chain))
 }
 
-/// Allocates pages for `alloc` from itself and queues them in `writes`.
-///
-/// Allocating never adds extents, so the encoding cannot outgrow the pages
-/// counted before allocating them.
+/// Persists `alloc` on top of the chain at `head`, queueing the pages in
+/// `writes`; returns the new head and the pages of the whole chain.
 pub(crate) fn store(
     pager: &Pager,
     alloc: &mut Allocator,
     txn: u64,
+    head: Option<NodePtr>,
+    chain: &[u64],
     writes: &mut Vec<PageWrite>,
 ) -> Result<(Option<NodePtr>, Vec<u64>)> {
-    let page_size = pager.page_size();
-    let room = page_size.saturating_sub(HEADER);
-    let count = alloc.encode().len().div_ceil(room).max(1);
-    let chain = (0..count)
+    let room = pager.page_size().saturating_sub(HEADER);
+    let pages_for = |bytes: usize| bytes.div_ceil(room).max(1);
+    if head.is_some() && alloc.log_len() == 0 {
+        alloc.clear_log();
+        return Ok((head, chain.to_vec()));
+    }
+    let (log, snapshot) = (pages_for(alloc.log_len()), pages_for(alloc.snapshot_len()));
+    if head.is_some()
+        && log < snapshot
+        && chain.len().saturating_add(log) <= snapshot.saturating_mul(2).saturating_add(CHAIN_SLACK)
+    {
+        let mut fresh = Vec::with_capacity(log);
+        // Allocating logs changes as well, which must fit too.
+        while fresh.len() < pages_for(alloc.log_len()) {
+            fresh.push(alloc.alloc(1)?);
+        }
+        let head = write_chain(pager, txn, head, &fresh, &alloc.encode_log(), writes)?;
+        alloc.clear_log();
+        return Ok((Some(head), [chain, &fresh].concat()));
+    }
+    for &page in chain {
+        alloc.free_later(txn, page, 1)?;
+    }
+    // Allocating never adds extents, so the snapshot cannot outgrow the
+    // pages counted before allocating them.
+    let fresh = (0..pages_for(alloc.snapshot_len()))
         .map(|_| alloc.alloc(1))
         .collect::<Result<Vec<_>>>()?;
-    let bytes = alloc.encode();
-    let mut chunks = bytes.chunks(room);
-    let chunks: Vec<&[u8]> = chain
-        .iter()
-        .map(|_| chunks.next().unwrap_or_default())
-        .collect();
-    if chunks.len() != count || bytes.len() > room.saturating_mul(count) {
-        return Err(overflow());
-    }
-    let mut next = None;
-    for (&page, chunk) in chain.iter().zip(chunks).rev() {
+    let head = write_chain(pager, txn, None, &fresh, &alloc.encode_snapshot(), writes)?;
+    alloc.clear_log();
+    Ok((Some(head), fresh))
+}
+
+/// Spreads `bytes` over `fresh` pages ahead of the chain at `tail`: the
+/// last page becomes the head, so reading from the tail keeps byte order.
+fn write_chain(
+    pager: &Pager,
+    txn: u64,
+    tail: Option<NodePtr>,
+    fresh: &[u64],
+    bytes: &[u8],
+    writes: &mut Vec<PageWrite>,
+) -> Result<NodePtr> {
+    let page_size = pager.page_size();
+    let mut chunks = bytes.chunks(page_size.saturating_sub(HEADER));
+    let mut next = tail;
+    for &page in fresh {
+        let chunk = chunks.next().unwrap_or_default();
         let mut data = Vec::with_capacity(page_size);
         NodePtr::encode_opt(next, &mut data);
         data.put_u32(u32::try_from(chunk.len()).map_err(|_| overflow())?);
@@ -82,5 +115,8 @@ pub(crate) fn store(
         });
         next = Some(ptr);
     }
-    Ok((next, chain))
+    if chunks.next().is_some() {
+        return Err(overflow());
+    }
+    next.ok_or_else(overflow)
 }

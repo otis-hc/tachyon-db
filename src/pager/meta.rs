@@ -9,11 +9,13 @@ use crate::{
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
 const META_MAGIC: [u8; 8] = *b"TACHMETA";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 pub(crate) const HEADER_LEN: usize = 20;
 pub(crate) const FIRST_DATA_PAGE: u64 = 3;
 pub(crate) const MIN_PAGE_SIZE: u32 = 4096;
 pub(crate) const MAX_PAGE_SIZE: u32 = 65536;
+/// Encoded meta, without the padding to a page.
+pub(crate) const META_LEN: usize = 8 + 24 + 2 * (1 + NodePtr::LEN) + 4;
 
 pub(crate) const fn meta_page(slot: bool) -> u64 {
     if slot { 2 } else { 1 }
@@ -106,11 +108,7 @@ impl Meta {
             catalog: NodePtr::decode_opt(&mut r)?,
             freelist: NodePtr::decode_opt(&mut r)?,
         };
-        let body_len = META_MAGIC
-            .len()
-            .saturating_add(24)
-            .saturating_add(NodePtr::LEN.saturating_add(1).saturating_mul(2));
-        let body = buf.get(..body_len).unwrap_or_default();
+        let body = buf.get(..META_LEN.saturating_sub(4)).unwrap_or_default();
         if r.u32()? != crc32c(body) {
             return Err(Error::Corruption("meta checksum mismatch"));
         }

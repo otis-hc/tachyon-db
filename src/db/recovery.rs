@@ -12,9 +12,13 @@ use super::WriterState;
 use crate::{
     Error, Result,
     alloc::{Allocator, store},
+    blob::{self, Stored},
     btree::{self, Node},
     catalog::TableMeta,
-    pager::{Meta, NodePtr, Pager, meta::meta_page},
+    pager::{
+        Meta, NodePtr, Pager,
+        meta::{FIRST_DATA_PAGE, meta_page},
+    },
 };
 
 pub(super) fn recover(pager: &Pager) -> Result<WriterState> {
@@ -63,13 +67,20 @@ fn is_torn(e: &Error) -> bool {
     }
 }
 
-/// Checks pages written after `meta.durable_txn` and loads the allocator.
+/// Checks pages and blobs written after `meta.durable_txn` and loads the
+/// allocator.
 fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
+    // Every page below `next_page` was written before this meta, and
+    // bounding it bounds every walk below.
+    if meta.next_page > pager.file_pages()?.max(FIRST_DATA_PAGE) {
+        return Err(Error::Corruption("meta reaches past the end of the file"));
+    }
     let floor = meta.durable_txn;
     let is_new = |ptr: &NodePtr| ptr.txn > floor;
+    let mut budget = meta.next_page;
     if let Some(catalog) = meta.catalog {
         let mut roots = Vec::new();
-        btree::walk(pager, catalog, &is_new, &mut |_, node| {
+        btree::walk(pager, catalog, &mut budget, &is_new, &mut |_, node| {
             if let Node::Leaf(leaf) = node {
                 for (_, value) in leaf.entries() {
                     roots.extend(TableMeta::decode(value)?.root);
@@ -78,7 +89,21 @@ fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
             Ok(())
         })?;
         for root in roots {
-            btree::walk(pager, root, &is_new, &mut |_, _| Ok(()))?;
+            let mut blobs = Vec::new();
+            btree::walk(pager, root, &mut budget, &is_new, &mut |_, node| {
+                if let Node::Leaf(leaf) = node {
+                    for (_, value) in leaf.entries() {
+                        match blob::decode(value)? {
+                            Stored::Blob(b) if b.txn > floor => blobs.push(b),
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            for b in &blobs {
+                blob::verify(pager, b, &mut budget)?;
+            }
         }
     }
     store::load(pager, meta.freelist, meta.next_page)

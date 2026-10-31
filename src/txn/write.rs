@@ -2,15 +2,14 @@
 
 use std::{
     cell::{Ref, RefCell, RefMut},
-    fmt,
+    fmt, mem,
     sync::Arc,
 };
 
 use crate::{
     Error, Key, Result, TableMut, Value,
-    alloc::Allocator,
     blob::{self, ExtentWriter},
-    btree::{self, Node, Source, View, WriteSet, max_entry},
+    btree::{self, Node, Source, WriteSet, max_entry},
     catalog::TableMeta,
     db::{Inner, WriterState},
     pager::{NodePtr, Pager},
@@ -103,18 +102,23 @@ impl TxState {
 }
 
 impl WriteTxn {
-    pub(crate) fn begin(db: &Arc<Inner>, state: WriterState) -> Result<Self> {
-        let mut alloc = state.alloc.clone();
+    /// Takes the allocator from `state`; dropping the transaction undoes
+    /// its uncommitted changes and hands it back.
+    pub(crate) fn begin(db: &Arc<Inner>, mut state: WriterState) -> Result<Self> {
         // Pages freed by transaction N are unreachable from snapshot N on,
         // but stay needed until N is durable: a crash falls back to the
         // durable state.
         let reusable = db
             .oldest_reader()
             .map_or(state.durable_txn, |r| r.min(state.durable_txn));
+        let ws = WriteSet::new(
+            state.meta.txn.saturating_add(1),
+            mem::take(&mut state.alloc),
+        );
         let mut tx = Self {
             db: Arc::clone(db),
             cell: RefCell::new(TxState {
-                ws: WriteSet::new(state.meta.txn.saturating_add(1), Allocator::default()),
+                ws,
                 catalog: state.meta.catalog,
                 state: Some(state),
                 tables: Vec::new(),
@@ -122,8 +126,7 @@ impl WriteTxn {
                 blob_open: false,
             }),
         };
-        alloc.reclaim(reusable)?;
-        tx.cell.get_mut().ws.alloc = alloc;
+        tx.cell.get_mut().ws.alloc.reclaim(reusable)?;
         Ok(tx)
     }
 
@@ -146,45 +149,31 @@ impl WriteTxn {
     /// # Errors
     /// I/O failures or corruption.
     pub fn delete_table(&self, name: &str) -> Result<bool> {
-        let (slot, meta) = {
-            let st = self.st()?;
-            st.check_failed()?;
-            if let Some(i) = st.position(name) {
-                (Some(i), st.table(i)?.meta.clone())
-            } else {
-                let view = View {
-                    pager: &self.db.pager,
-                    ws: &st.ws,
-                };
-                let Some(entry) = btree::get(&view, st.catalog, name.as_bytes())? else {
-                    return Ok(false);
-                };
-                (None, TableMeta::decode(entry.value())?)
-            }
+        let pager = &self.db.pager;
+        let mut st = self.st_mut()?;
+        st.check_failed()?;
+        let (slot, root) = if let Some(i) = st.position(name) {
+            (Some(i), st.table(i)?.meta.root)
+        } else {
+            let Some(entry) = btree::get(&st.ws.view(pager), st.catalog, name.as_bytes())? else {
+                return Ok(false);
+            };
+            (None, TableMeta::decode(entry.value())?.root)
         };
-        // Collect first, so nothing changes if reading fails.
-        let (mut nodes, mut blobs) = (Vec::new(), Vec::new());
-        if let Some(root) = meta.root {
-            btree::walk(self, root, &|_| true, &mut |ptr, node| {
-                nodes.push(*ptr);
-                if let Node::Leaf(leaf) = node {
-                    for (_, value) in leaf.entries() {
-                        blobs.extend(blob::extents(value)?);
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        self.st_mut()?.mutate(|st| {
+        // A failure part-way fails the transaction, which undoes it all.
+        st.mutate(|st| {
             if let Some(i) = slot {
                 st.change(i)?.deleted = true;
             }
-            btree::remove(&self.db.pager, &mut st.ws, &mut st.catalog, name.as_bytes())?;
-            for ptr in nodes {
-                st.ws.free(ptr)?;
-            }
-            for e in blobs {
-                st.ws.alloc.free_later(st.ws.txn, e.start, e.pages);
+            btree::remove(pager, &mut st.ws, &mut st.catalog, name.as_bytes())?;
+            if let Some(root) = root {
+                let (txn, mut budget) = (st.ws.txn, st.ws.alloc.next_page());
+                st.ws
+                    .free_tree(pager, root, &mut budget, &mut |alloc, value| {
+                        blob::extents(value)?
+                            .iter()
+                            .try_for_each(|e| alloc.free_later(txn, e.start, e.pages))
+                    })?;
             }
             Ok(true)
         })
@@ -221,10 +210,7 @@ impl WriteTxn {
             st.table(i)?.meta.check_types(name, key_type, value_type)?;
             return Ok(i);
         }
-        let view = View {
-            pager: &self.db.pager,
-            ws: &st.ws,
-        };
+        let view = st.ws.view(&self.db.pager);
         let meta = if let Some(entry) = btree::get(&view, st.catalog, name.as_bytes())? {
             let meta = TableMeta::decode(entry.value())?;
             meta.check_types(name, key_type, value_type)?;
@@ -310,11 +296,13 @@ impl WriteTxn {
         })
     }
 
-    /// Encodes a value for a leaf: inline, or written out as a blob.
-    pub(crate) fn store_value(&self, value: &[u8]) -> Result<Vec<u8>> {
+    /// Turns a value encoded inline into its stored form: unchanged if it
+    /// fits a leaf, else written out as a blob.
+    pub(crate) fn store_value(&self, inline: Vec<u8>) -> Result<Vec<u8>> {
         let pager = &self.db.pager;
+        let value = inline.get(1..).unwrap_or_default();
         if value.len() < max_entry(pager.page_size()) {
-            return Ok(blob::inline(value));
+            return Ok(inline);
         }
         self.st_mut()?.mutate(|st| {
             let mut writer = ExtentWriter::new();
@@ -384,7 +372,11 @@ impl Source for WriteTxn {
 
 impl Drop for WriteTxn {
     fn drop(&mut self) {
-        if let Some(state) = self.cell.get_mut().state.take() {
+        let st = self.cell.get_mut();
+        if let Some(mut state) = st.state.take() {
+            // A no-op after a commit, which persisted the log.
+            st.ws.alloc.rollback();
+            state.alloc = mem::take(&mut st.ws.alloc);
             self.db.release_writer(state);
         }
     }

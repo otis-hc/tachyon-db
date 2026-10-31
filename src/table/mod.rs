@@ -16,22 +16,23 @@ pub use write::{BlobWriter, TableMut};
 use crate::{
     AsValue, BlobReader, Key, ReadTxn, Result, Value, blob,
     btree::{self, Source},
-    catalog::TableMeta,
     pager::NodePtr,
 };
 
 /// A table in a [`ReadTxn`].
 pub struct Table<'t, K: Key + ?Sized, V: Value + ?Sized> {
     txn: &'t ReadTxn,
-    meta: TableMeta,
+    root: Option<NodePtr>,
+    len: u64,
     types: PhantomData<fn(&K, &V)>,
 }
 
 impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
-    pub(crate) const fn new(txn: &'t ReadTxn, meta: TableMeta) -> Self {
+    pub(crate) const fn new(txn: &'t ReadTxn, root: Option<NodePtr>, len: u64) -> Self {
         Self {
             txn,
-            meta,
+            root,
+            len,
             types: PhantomData,
         }
     }
@@ -41,31 +42,26 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// # Errors
     /// I/O failures, corruption, or a value that does not decode as `V`.
     pub fn get(&self, key: impl AsValue<K>) -> Result<Option<V::Owned>> {
-        get::<V>(self.txn, self.meta.root, &encode_arg(key))
+        get::<V>(self.txn, self.root, &encode_arg(key))
     }
 
     /// Entries with keys in `range`, in key order; `.rev()` for descending.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'t, K, V> {
-        Range::new(self.txn, Ok(self.meta.root), &range)
+        Range::new(self.txn, Ok(self.root), &range)
     }
 
     /// Every entry, in key order; `.rev()` for descending.
     #[must_use]
     pub fn iter(&self) -> Range<'t, K, V> {
-        Range::seek(
-            self.txn,
-            Ok(self.meta.root),
-            Bound::Unbounded,
-            Bound::Unbounded,
-        )
+        Range::seek(self.txn, Ok(self.root), Bound::Unbounded, Bound::Unbounded)
     }
 
     /// Entries whose encoded key starts with the encoding of `prefix`:
     /// a prefix search for `str` and `[u8]` keys.
     #[must_use]
     pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'t, K, V> {
-        prefix_range(self.txn, Ok(self.meta.root), encode_arg(prefix))
+        prefix_range(self.txn, Ok(self.root), encode_arg(prefix))
     }
 
     /// The entry with the smallest key.
@@ -87,13 +83,13 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// Number of entries.
     #[must_use]
     pub const fn len(&self) -> u64 {
-        self.meta.len
+        self.len
     }
 
     /// Whether the table has no entries.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.meta.len == 0
+        self.len == 0
     }
 }
 
@@ -104,10 +100,10 @@ impl<K: Key + ?Sized> Table<'_, K, [u8]> {
     /// # Errors
     /// I/O failures or corruption.
     pub fn reader(&self, key: impl AsValue<K>) -> Result<Option<BlobReader>> {
-        let Some(entry) = btree::get(self.txn, self.meta.root, &encode_arg(key))? else {
+        let Some(entry) = btree::get(self.txn, self.root, &encode_arg(key))? else {
             return Ok(None);
         };
-        BlobReader::new(std::sync::Arc::clone(self.txn.snapshot()), entry.value()).map(Some)
+        BlobReader::new(self.txn.snapshot().clone(), entry.value()).map(Some)
     }
 }
 
@@ -124,7 +120,7 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Table<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
             .field("types", &(K::type_name(), V::type_name()))
-            .field("len", &self.meta.len)
+            .field("len", &self.len)
             .finish_non_exhaustive()
     }
 }

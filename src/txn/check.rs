@@ -3,7 +3,8 @@
 
 use super::WriteTxn;
 use crate::{
-    Error, Result, blob,
+    Error, Result,
+    blob::{self, Stored},
     btree::{self, Node},
     catalog::TableMeta,
     num::add,
@@ -20,8 +21,9 @@ impl WriteTxn {
         used.extend(st.ws.alloc.unused());
 
         let mut tables = Vec::new();
+        let mut budget = st.ws.alloc.next_page();
         if let Some(catalog) = st.catalog {
-            btree::walk(self, catalog, &|_| true, &mut |ptr, node| {
+            btree::walk(self, catalog, &mut budget, &|_| true, &mut |ptr, node| {
                 used.push((ptr.page, 1));
                 if let Node::Leaf(leaf) = node {
                     for (_, value) in leaf.entries() {
@@ -34,18 +36,23 @@ impl WriteTxn {
         for table in tables {
             let mut entries = 0u64;
             if let Some(root) = table.root {
-                btree::walk(self, root, &|_| true, &mut |ptr, node| {
+                let mut blobs = Vec::new();
+                btree::walk(self, root, &mut budget, &|_| true, &mut |ptr, node| {
                     used.push((ptr.page, 1));
                     if let Node::Leaf(leaf) = node {
                         for (_, value) in leaf.entries() {
                             entries = entries.saturating_add(1);
-                            used.extend(blob::extents(value)?.iter().map(|e| (e.start, e.pages)));
-                            // Reading every blob verifies its checksum.
-                            blob::load(&self.db.pager, value)?;
+                            if let Stored::Blob(b) = blob::decode(value)? {
+                                used.extend(b.extents.iter().map(|e| (e.start, e.pages)));
+                                blobs.push(b);
+                            }
                         }
                     }
                     Ok(())
                 })?;
+                for b in &blobs {
+                    blob::verify(&self.db.pager, b, &mut budget)?;
+                }
             }
             if entries != table.len {
                 return Err(Error::Corruption("table entry count is wrong"));

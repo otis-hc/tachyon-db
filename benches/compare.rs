@@ -25,6 +25,7 @@ const VALUE_LEN: usize = 100;
 const CACHE_BYTES: usize = 16 << 20;
 const SCAN: usize = 1000;
 const BATCH: usize = 1000;
+const PARALLEL_GETS: usize = 10_000;
 
 type Row = (u64, [u8; VALUE_LEN]);
 
@@ -47,6 +48,7 @@ trait Engine {
     fn scan(&self, from: u64, n: usize) -> usize;
 }
 
+#[derive(Clone)]
 struct Tachyon(Db);
 
 impl Tachyon {
@@ -222,8 +224,9 @@ impl Drop for Scratch {
 
 fn compare(c: &mut Criterion) {
     let scratch = Scratch::new();
+    let tachyon = Tachyon::open(&scratch.0);
     let engines: [Box<dyn Engine>; 3] = [
-        Box::new(Tachyon::open(&scratch.0)),
+        Box::new(tachyon.clone()),
         Box::new(Sqlite::open(&scratch.0)),
         Box::new(Redb::open(&scratch.0)),
     ];
@@ -240,6 +243,7 @@ fn compare(c: &mut Criterion) {
     run(c, "get", 1, 100, &engines, |b, e| {
         b.iter(|| black_box(e.get(rand::random_range(0..KEYS))));
     });
+    get_parallel(c, &tachyon);
     run(c, "scan_1000", SCAN, 100, &engines, |b, e| {
         b.iter(|| black_box(e.scan(rand::random_range(0..last_scan_start), SCAN)));
     });
@@ -250,6 +254,31 @@ fn compare(c: &mut Criterion) {
     run(c, "commit_1", 1, 10, &engines, |b, e| {
         b.iter_batched(|| rows(1), |r| e.write(&r), BatchSize::SmallInput);
     });
+}
+
+/// Point reads from every core at once, where contention on shared state
+/// shows; tachyon-db only, as `rusqlite::Connection` is not `Sync`.
+fn get_parallel(c: &mut Criterion, engine: &Tachyon) {
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let mut group = c.benchmark_group("get_parallel");
+    group.throughput(Throughput::Elements(
+        u64::try_from(threads * PARALLEL_GETS).unwrap(),
+    ));
+    group.sample_size(20);
+    group.bench_function(engine.name(), |b| {
+        b.iter(|| {
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        for _ in 0..PARALLEL_GETS {
+                            black_box(engine.get(rand::random_range(0..KEYS)));
+                        }
+                    });
+                }
+            });
+        });
+    });
+    group.finish();
 }
 
 fn run(

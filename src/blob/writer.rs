@@ -54,6 +54,7 @@ impl ExtentWriter {
             return Ok(inline(&self.buf));
         }
         self.flush(pager, ws)?;
+        self.blob.txn = ws.txn;
         self.blob.encode()
     }
 
@@ -74,7 +75,6 @@ impl ExtentWriter {
         self.buf.resize(count.saturating_mul(page_size), 0);
         let start = self.place(pager, ws, to_u64(count))?;
         let data = mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
-        ws.blob_written = true;
         ws.modified = true;
         pager.write(vec![PageWrite {
             offset: pager.offset(start)?,

@@ -5,7 +5,11 @@ mod cache;
 pub(crate) mod meta;
 mod ptr;
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    sync::Arc,
+};
 
 pub(crate) use meta::Meta;
 pub(crate) use ptr::NodePtr;
@@ -18,6 +22,33 @@ use crate::{
     num::{mul, to_u64},
 };
 
+/// A map keyed by page id.
+pub(crate) type PageMap<V> = HashMap<u64, V, BuildHasherDefault<PageHasher>>;
+
+/// One multiply instead of `SipHash`: page ids come from the engine or a
+/// checksummed file, never from callers, and are spread by allocation.
+#[derive(Default)]
+pub(crate) struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(self.0.rotate_left(8) ^ u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        // Fibonacci hashing; the fold brings the mixed high bits down to
+        // the low bits that pick a bucket.
+        let h = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ h.rotate_left(32);
+    }
+}
+
 pub(crate) struct Pager {
     io: Box<dyn IoBackend>,
     page_size: usize,
@@ -29,7 +60,7 @@ impl Pager {
         Self {
             io,
             page_size,
-            cache: cache::Cache::new(cache_bytes),
+            cache: cache::Cache::new(cache_bytes, page_size),
         }
     }
 
@@ -39,6 +70,15 @@ impl Pager {
 
     pub(crate) fn io(&self) -> &dyn IoBackend {
         &*self.io
+    }
+
+    /// Whole pages in the file.
+    pub(crate) fn file_pages(&self) -> Result<u64> {
+        Ok(self
+            .io
+            .size()?
+            .checked_div(to_u64(self.page_size))
+            .unwrap_or(0))
     }
 
     pub(crate) fn offset(&self, page: u64) -> Result<u64> {

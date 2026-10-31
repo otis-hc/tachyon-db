@@ -3,10 +3,9 @@
 mod recovery;
 
 use std::{
-    collections::BTreeMap,
     fmt,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -15,10 +14,10 @@ use crate::{
     Durability, Error, Options, ReadTxn, Result, WriteTxn,
     alloc::Allocator,
     io::{IoBackend, Memory, PageWrite},
-    num::{lock, to_usize},
+    num::{lock, mul, read, to_u64, to_usize, write},
     pager::{
         Meta, Pager,
-        meta::{self, HEADER_LEN},
+        meta::{self, HEADER_LEN, MAX_PAGE_SIZE, META_LEN, MIN_PAGE_SIZE, meta_page},
     },
 };
 
@@ -37,7 +36,12 @@ pub(crate) struct Inner {
     /// Taken by the active write transaction.
     writer: Mutex<Option<WriterState>>,
     writer_free: Condvar,
-    readers: Mutex<Readers>,
+    /// The latest committed state. Readers clone it, so starting one takes
+    /// no lock shared with ending one.
+    latest: RwLock<Arc<Meta>>,
+    /// Every state published since the writer last looked; those still
+    /// referenced are pinned by readers (or are `latest`).
+    published: Mutex<Vec<Weak<Meta>>>,
     poisoned: AtomicBool,
 }
 
@@ -49,15 +53,10 @@ pub(crate) struct WriterState {
     pub(crate) durable_txn: u64,
     /// Slot holding the durable meta; commits write the other one.
     pub(crate) durable_slot: bool,
+    /// Held by the write transaction while one runs.
     pub(crate) alloc: Allocator,
     /// Pages holding the persisted allocator of `meta`.
     pub(crate) freelist_pages: Vec<u64>,
-}
-
-struct Readers {
-    latest: Meta,
-    /// Snapshot transaction to the number of readers on it.
-    active: BTreeMap<u64, usize>,
 }
 
 impl Db {
@@ -69,15 +68,15 @@ impl Db {
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
         let io = crate::io::open(path.as_ref(), options.io)?;
-        #[cfg(unix)]
-        let created = io.size()? == 0;
-        let db = Self::with_backend(io, options)?;
+        let (db, created) = Self::with_backend(io, options)?;
         // Without this a power loss can drop the new file's directory entry.
         // NTFS journals directory entries itself.
         #[cfg(unix)]
         if created {
             crate::io::sync_parent_dir(path.as_ref())?;
         }
+        #[cfg(not(unix))]
+        let _ = created;
         Ok(db)
     }
 
@@ -86,7 +85,7 @@ impl Db {
     /// # Errors
     /// As for [`open`](Self::open).
     pub fn open_with(backend: impl IoBackend + 'static, options: Options) -> Result<Self> {
-        Self::with_backend(Box::new(backend), options)
+        Self::with_backend(Box::new(backend), options).map(|(db, _)| db)
     }
 
     /// A new, empty database in memory.
@@ -97,9 +96,11 @@ impl Db {
         Self::open_with(Memory::new(), options)
     }
 
-    fn with_backend(io: Box<dyn IoBackend>, options: Options) -> Result<Self> {
+    /// Also returns whether the file was (re)created.
+    fn with_backend(io: Box<dyn IoBackend>, options: Options) -> Result<(Self, bool)> {
         meta::check_page_size(options.page_size)?;
-        let page_size = if io.size()? == 0 {
+        let created = io.size()? == 0 || unfinished(&*io)?;
+        let page_size = if created {
             create(&*io, options.page_size)?;
             options.page_size
         } else {
@@ -109,9 +110,10 @@ impl Db {
         };
         let pager = Pager::new(io, to_usize(page_size.into())?, options.cache_bytes);
         let state = recovery::recover(&pager)?;
-        Ok(Self {
+        let db = Self {
             inner: Arc::new(Inner::new(pager, options, state)),
-        })
+        };
+        Ok((db, created))
     }
 
     /// Starts a read-only transaction on the latest committed state.
@@ -179,65 +181,92 @@ impl fmt::Debug for Db {
     }
 }
 
-/// Writes the header and an empty state into a new file.
+/// Writes an empty state, then the header, into a new file: a file
+/// without a header was never finished, which [`unfinished`] relies on.
 fn create(io: &dyn IoBackend, page_size: u32) -> Result<()> {
     let page_size = to_usize(page_size.into())?;
+    io.write_batch(vec![PageWrite {
+        offset: mul(meta_page(false), to_u64(page_size))?,
+        data: Meta::empty().encode(page_size),
+    }])?;
+    io.sync()?;
     let mut header = meta::encode_header(u32::try_from(page_size).unwrap_or(0));
     header.resize(page_size, 0);
-    io.write_batch(vec![
-        PageWrite {
-            offset: 0,
-            data: header,
-        },
-        PageWrite {
-            offset: crate::num::mul(meta::meta_page(false), crate::num::to_u64(page_size))?,
-            data: Meta::empty().encode(page_size),
-        },
-    ])?;
+    io.write_batch(vec![PageWrite {
+        offset: 0,
+        data: header,
+    }])?;
     Ok(io.sync()?)
 }
 
+/// Whether [`create`] was interrupted: no header, no more than it writes,
+/// and no meta slot holding a commit at any page size. Then nothing was
+/// ever stored and the file can be created again.
+fn unfinished(io: &dyn IoBackend) -> Result<bool> {
+    let size = io.size()?;
+    if size > mul(2, MAX_PAGE_SIZE.into())? {
+        return Ok(false);
+    }
+    let mut header = [0; HEADER_LEN];
+    if size >= to_u64(HEADER_LEN) {
+        io.read_at(0, &mut header)?;
+    }
+    if header != [0; HEADER_LEN] {
+        return Ok(false);
+    }
+    let mut page_size = u64::from(MIN_PAGE_SIZE);
+    while page_size <= MAX_PAGE_SIZE.into() {
+        for slot in [false, true] {
+            let offset = mul(meta_page(slot), page_size)?;
+            let mut buf = [0; META_LEN];
+            if offset.saturating_add(to_u64(META_LEN)) <= size {
+                io.read_at(offset, &mut buf)?;
+                if Meta::decode(&buf).is_ok_and(|m| m.txn > 0) {
+                    return Ok(false);
+                }
+            }
+        }
+        page_size = page_size.saturating_mul(2);
+    }
+    Ok(true)
+}
+
 impl Inner {
-    const fn new(pager: Pager, options: Options, state: WriterState) -> Self {
+    fn new(pager: Pager, options: Options, state: WriterState) -> Self {
+        let latest = Arc::new(state.meta);
         Self {
             pager,
             options,
-            readers: Mutex::new(Readers {
-                latest: state.meta,
-                active: BTreeMap::new(),
-            }),
+            published: Mutex::new(vec![Arc::downgrade(&latest)]),
+            latest: RwLock::new(latest),
             writer: Mutex::new(Some(state)),
             writer_free: Condvar::new(),
             poisoned: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn register_reader(&self) -> Meta {
-        let mut readers = lock(&self.readers);
-        let latest = readers.latest;
-        let count = readers.active.entry(latest.txn).or_insert(0);
-        *count = count.saturating_add(1);
-        drop(readers);
-        latest
+    /// The latest committed state, pinned until the returned `Arc` drops.
+    pub(crate) fn pin_latest(&self) -> Arc<Meta> {
+        Arc::clone(&read(&self.latest))
     }
 
-    pub(crate) fn release_reader(&self, txn: u64) {
-        let mut readers = lock(&self.readers);
-        if let Some(count) = readers.active.get_mut(&txn) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                readers.active.remove(&txn);
-            }
-        }
-    }
-
-    /// Oldest snapshot still open, if any.
+    /// Oldest state still pinned. `latest` counts, being at least as new
+    /// as any durable state, which bounds reuse anyway.
     pub(crate) fn oldest_reader(&self) -> Option<u64> {
-        lock(&self.readers).active.keys().next().copied()
+        let mut published = lock(&self.published);
+        // Nothing can pin a state once unreferenced: new pins only come
+        // from `latest`.
+        published.retain(|m| m.strong_count() > 0);
+        published
+            .iter()
+            .filter_map(|m| Some(m.upgrade()?.txn))
+            .min()
     }
 
     pub(crate) fn publish(&self, meta: Meta) {
-        lock(&self.readers).latest = meta;
+        let meta = Arc::new(meta);
+        lock(&self.published).push(Arc::downgrade(&meta));
+        *write(&self.latest) = meta;
     }
 
     /// Takes the writer state, waiting for it if `wait`, else `None` if busy.

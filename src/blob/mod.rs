@@ -1,7 +1,10 @@
 //! Values too large for a leaf, stored as a list of contiguous page runs.
 //!
 //! A stored value is tagged: `0 | bytes` inline, or `1 | BlobRef`:
-//! `len u64 | crc32c u32 | count u16 | (start page u64, pages u32) * count`.
+//! `len u64 | crc32c u32 | txn u64 | count u16 | (start page u64, pages u32) * count`.
+//!
+//! Blob pages are written before commit, outside the page checksum chain;
+//! `txn` lets recovery check the blobs a torn commit may have written.
 
 mod reader;
 mod writer;
@@ -9,18 +12,20 @@ mod writer;
 pub use reader::BlobReader;
 pub(crate) use writer::ExtentWriter;
 
+use std::borrow::Cow;
+
 use crate::{
     Error, Result,
-    btree::WriteSet,
+    btree::{WriteSet, spend},
     bytes::{Put, Reader},
     checksum,
     num::{add, mul, overflow, to_u64, to_usize},
-    pager::Pager,
+    pager::{Pager, meta::FIRST_DATA_PAGE},
 };
 
-const INLINE: u8 = 0;
+pub(crate) const INLINE: u8 = 0;
 const BLOB: u8 = 1;
-const REF_HEADER: usize = 1 + 8 + 4 + 2;
+const REF_HEADER: usize = 1 + 8 + 4 + 8 + 2;
 const EXTENT_LEN: usize = 12;
 /// Upper bound on one read while loading a blob, so a corrupt length runs
 /// into the end of the file before it can exhaust memory.
@@ -36,6 +41,8 @@ pub(crate) struct Extent {
 pub(crate) struct BlobRef {
     pub(crate) len: u64,
     pub(crate) crc: u32,
+    /// The transaction that wrote it.
+    pub(crate) txn: u64,
     pub(crate) extents: Vec<Extent>,
 }
 
@@ -69,18 +76,39 @@ pub(crate) fn extents(stored: &[u8]) -> Result<Vec<Extent>> {
 
 /// Frees the pages of a replaced or deleted value once no reader needs them.
 pub(crate) fn release(ws: &mut WriteSet, stored: &[u8]) -> Result<()> {
-    for e in extents(stored)? {
-        ws.alloc.free_later(ws.txn, e.start, e.pages);
-    }
-    Ok(())
+    extents(stored)?
+        .iter()
+        .try_for_each(|e| ws.alloc.free_later(ws.txn, e.start, e.pages))
 }
 
 /// The value's bytes, reading blobs fully and checking their checksum.
-pub(crate) fn load(pager: &Pager, stored: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
     match decode(stored)? {
-        Stored::Inline(value) => Ok(value.to_vec()),
-        Stored::Blob(blob) => read_all(pager, &blob),
+        Stored::Inline(value) => Ok(Cow::Borrowed(value)),
+        Stored::Blob(blob) => read_all(pager, &blob).map(Cow::Owned),
     }
+}
+
+/// Checks a blob's checksum, reading it through a fixed-size buffer and
+/// taking its pages from `budget` (see [`spend`]).
+pub(crate) fn verify(pager: &Pager, blob: &BlobRef, budget: &mut u64) -> Result<()> {
+    spend(budget, blob.extents.iter().map(|e| e.pages).sum())?;
+    let mut buf = vec![0; to_usize(blob.len)?.min(READ_CHUNK)];
+    let mut crc = 0;
+    for (offset, bytes) in blob.segments(pager)? {
+        let mut done = 0;
+        while done < bytes {
+            let n = to_usize(bytes.saturating_sub(done))?.min(buf.len());
+            let chunk = buf.get_mut(..n).ok_or_else(overflow)?;
+            pager.io().read_at(add(offset, done)?, chunk)?;
+            crc = checksum::update(crc, chunk);
+            done = add(done, to_u64(n))?;
+        }
+    }
+    if crc != blob.crc {
+        return Err(Error::Corruption("blob checksum mismatch"));
+    }
+    Ok(())
 }
 
 /// Most extents a reference may hold and still fit inline.
@@ -99,6 +127,7 @@ impl BlobRef {
         out.put_u8(BLOB);
         out.put_u64(self.len);
         out.put_u32(self.crc);
+        out.put_u64(self.txn);
         out.put_u16(u16::try_from(self.extents.len()).map_err(|_| overflow())?);
         for e in &self.extents {
             out.put_u64(e.start);
@@ -109,7 +138,7 @@ impl BlobRef {
 
     fn decode(body: &[u8]) -> Result<Self> {
         let mut r = Reader::new(body);
-        let (len, crc, count) = (r.u64()?, r.u32()?, r.u16()?);
+        let (len, crc, txn, count) = (r.u64()?, r.u32()?, r.u64()?, r.u16()?);
         let extents = (0..count)
             .map(|_| {
                 Ok(Extent {
@@ -118,10 +147,19 @@ impl BlobRef {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if len == 0 || extents.iter().any(|e| e.pages == 0) {
+        if len == 0
+            || extents
+                .iter()
+                .any(|e| e.pages == 0 || e.start < FIRST_DATA_PAGE)
+        {
             return Err(Error::Corruption("malformed blob reference"));
         }
-        Ok(Self { len, crc, extents })
+        Ok(Self {
+            len,
+            crc,
+            txn,
+            extents,
+        })
     }
 
     /// Each extent's file offset and the blob bytes it holds.

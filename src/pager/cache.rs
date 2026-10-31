@@ -3,24 +3,35 @@
 //! Committed pages never change, so entries need no invalidation: a page id
 //! is only rewritten after being freed, and lookups also match the CRC from
 //! the pointer, so a stale entry is a miss.
+//!
+//! Hits take a shard's lock shared: every lookup starts at a table's root,
+//! so its shard is read by all threads at once.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
 };
 
-use crate::{btree::Node, num::lock};
+use super::PageMap;
+use crate::{
+    btree::Node,
+    num::{read, to_u64, write},
+};
 
-const SHARDS: usize = 16;
+const MAX_SHARDS: usize = 16;
+/// Nodes each shard must have room for, or there are fewer shards.
+const MIN_SHARD_NODES: usize = 8;
 
 pub(crate) struct Cache {
-    shards: [Mutex<Shard>; SHARDS],
+    shards: Box<[RwLock<Shard>]>,
+    /// Page id bits that pick a shard.
+    mask: u64,
 }
 
 struct Shard {
     budget: usize,
     used: usize,
-    map: HashMap<u64, usize>,
+    map: PageMap<usize>,
     slots: Vec<Slot>,
     hand: usize,
 }
@@ -30,30 +41,37 @@ struct Slot {
     crc: u32,
     node: Arc<Node>,
     size: usize,
-    referenced: bool,
+    referenced: AtomicBool,
 }
 
 impl Cache {
-    pub(crate) fn new(budget: usize) -> Self {
-        let per_shard = budget.checked_div(SHARDS).unwrap_or(0);
+    pub(crate) fn new(budget: usize, page_size: usize) -> Self {
+        let mut count = MAX_SHARDS;
+        while count > 1
+            && budget.checked_div(count).unwrap_or(0) < page_size.saturating_mul(MIN_SHARD_NODES)
+        {
+            count >>= 1;
+        }
+        let per_shard = budget.checked_div(count).unwrap_or(0);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(Shard::new(per_shard))),
+            shards: (0..count)
+                .map(|_| RwLock::new(Shard::new(per_shard)))
+                .collect(),
+            mask: to_u64(count.saturating_sub(1)),
         }
     }
 
-    fn shard(&self, page: u64) -> Option<&Mutex<Shard>> {
-        const _: () = assert!(SHARDS == 16, "the mask below picks one of 16 shards");
-        let [low, ..] = page.to_le_bytes();
-        self.shards.get(usize::from(low & 0x0f))
+    fn shard(&self, page: u64) -> Option<&RwLock<Shard>> {
+        self.shards.get(usize::try_from(page & self.mask).ok()?)
     }
 
     pub(crate) fn get(&self, page: u64, crc: u32) -> Option<Arc<Node>> {
-        lock(self.shard(page)?).get(page, crc)
+        read(self.shard(page)?).get(page, crc)
     }
 
     pub(crate) fn insert(&self, page: u64, crc: u32, node: Arc<Node>) {
         if let Some(shard) = self.shard(page) {
-            lock(shard).insert(page, crc, node);
+            write(shard).insert(page, crc, node);
         }
     }
 }
@@ -63,16 +81,16 @@ impl Shard {
         Self {
             budget,
             used: 0,
-            map: HashMap::new(),
+            map: PageMap::default(),
             slots: Vec::new(),
             hand: 0,
         }
     }
 
-    fn get(&mut self, page: u64, crc: u32) -> Option<Arc<Node>> {
+    fn get(&self, page: u64, crc: u32) -> Option<Arc<Node>> {
         let &i = self.map.get(&page)?;
-        let slot = self.slots.get_mut(i).filter(|s| s.crc == crc)?;
-        slot.referenced = true;
+        let slot = self.slots.get(i).filter(|s| s.crc == crc)?;
+        slot.referenced.store(true, Ordering::Relaxed);
         Some(Arc::clone(&slot.node))
     }
 
@@ -91,7 +109,7 @@ impl Shard {
             crc,
             node,
             size,
-            referenced: false,
+            referenced: AtomicBool::new(false),
         });
         self.used = self.used.saturating_add(size);
     }
@@ -118,8 +136,7 @@ impl Shard {
             let Some(slot) = self.slots.get_mut(self.hand) else {
                 return false;
             };
-            if slot.referenced {
-                slot.referenced = false;
+            if std::mem::take(slot.referenced.get_mut()) {
                 self.hand = self.hand.saturating_add(1);
             } else {
                 self.remove(self.hand);

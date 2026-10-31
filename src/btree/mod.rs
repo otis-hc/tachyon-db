@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub(crate) use cursor::{Cursor, Entry};
 pub(crate) use node::Node;
-pub(crate) use write::{View, WriteSet, flush, insert, remove};
+pub(crate) use write::{WriteSet, flush, insert, remove};
 
 use crate::{Error, Result, pager::NodePtr, pager::Pager};
 
@@ -21,6 +21,15 @@ pub(crate) const MAX_DEPTH: usize = 48;
 
 pub(crate) const fn too_deep() -> Error {
     Error::Corruption("tree exceeds the depth limit")
+}
+
+/// Takes one page from a walk's budget: the pages a sound file can hold,
+/// so a corrupt tree sharing subtrees cannot make a walk run unbounded.
+pub(crate) fn spend(budget: &mut u64, pages: u64) -> Result<()> {
+    *budget = budget.checked_sub(pages).ok_or(Error::Corruption(
+        "trees reach more pages than the file holds",
+    ))?;
+    Ok(())
 }
 
 /// Largest key, and largest inline value, for a page size: a quarter of a
@@ -59,10 +68,12 @@ pub(crate) fn get<S: Source + ?Sized>(
     Err(too_deep())
 }
 
-/// Visits every node reachable from `root` whose pointer passes `descend`.
+/// Visits every node reachable from `root` whose pointer passes `descend`,
+/// taking each from `budget` (see [`spend`]).
 pub(crate) fn walk<S: Source + ?Sized>(
     src: &S,
     root: NodePtr,
+    budget: &mut u64,
     descend: &dyn Fn(&NodePtr) -> bool,
     visit: &mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
 ) -> Result<()> {
@@ -70,6 +81,7 @@ pub(crate) fn walk<S: Source + ?Sized>(
         src: &S,
         ptr: NodePtr,
         depth: usize,
+        budget: &mut u64,
         descend: &dyn Fn(&NodePtr) -> bool,
         visit: &mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
     ) -> Result<()> {
@@ -79,14 +91,15 @@ pub(crate) fn walk<S: Source + ?Sized>(
         if !descend(&ptr) {
             return Ok(());
         }
+        spend(budget, 1)?;
         let node = src.node(&ptr)?;
         visit(&ptr, &node)?;
         if let Node::Branch(branch) = &*node {
             for &child in &branch.children {
-                go(src, child, depth.saturating_add(1), descend, visit)?;
+                go(src, child, depth.saturating_add(1), budget, descend, visit)?;
             }
         }
         Ok(())
     }
-    go(src, root, 0, descend, visit)
+    go(src, root, 0, budget, descend, visit)
 }
