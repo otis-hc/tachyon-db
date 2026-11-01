@@ -5,7 +5,9 @@
 
 use std::io::Write;
 
-use tachyon_db::{Db, Error, Options};
+use tachyon_db::{Db, Error, Options, TableDef};
+
+const COUNTS: TableDef<str, u64> = TableDef::new("counts");
 
 #[test]
 fn handles_side_by_side() {
@@ -62,4 +64,46 @@ fn handles_side_by_side() {
     tx.commit().unwrap();
     let tx = db.try_begin_write().unwrap().unwrap();
     assert_eq!(tx.list_tables().unwrap(), ["blobs", "src"]);
+}
+
+#[test]
+fn closures_commit_or_roll_back() {
+    let db = Db::in_memory(Options::default()).unwrap();
+    let key = format!("{:x}", rand::random::<u64>());
+    let value = rand::random::<u64>();
+    db.write(|tx| tx.open(COUNTS)?.insert(&key, value)).unwrap();
+
+    let failed = db.write(|tx| {
+        tx.open(COUNTS)?.remove(&key)?;
+        Err::<(), _>(Error::TableModified)
+    });
+    assert!(matches!(failed, Err(Error::TableModified)));
+
+    db.read(|rx| {
+        let table = rx.open(COUNTS)?;
+        assert!(table.contains_key(&key)?);
+        assert!(!table.contains_key("")?);
+        assert_eq!(table.get_ref(&key)?.unwrap().value()?, value);
+        assert_eq!(table.iter().refs().next().unwrap()?.key()?, key);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A view outlives its transaction, and a write transaction's view is
+/// unaffected by later changes.
+#[test]
+fn refs_keep_their_page() {
+    let db = Db::in_memory(Options::default()).unwrap();
+    let text = format!("{:x}", rand::random::<u128>());
+    let tx = db.begin_write().unwrap();
+    let mut table = tx.table::<u64, str>("t").unwrap();
+    table.insert(1, text.as_str()).unwrap();
+    let held = table.get_ref(1).unwrap().unwrap();
+    table.insert(1, "changed").unwrap();
+    table.remove(1).unwrap();
+    assert_eq!(held.value().unwrap(), text);
+    tx.abort();
+    assert_eq!(held.value().unwrap(), text);
+    assert_eq!(db.begin_read().list_tables().unwrap(), Vec::<String>::new());
 }

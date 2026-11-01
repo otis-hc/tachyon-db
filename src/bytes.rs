@@ -45,6 +45,23 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
+    /// Reads a LEB128 length.
+    pub(crate) fn varint(&mut self) -> Result<usize> {
+        let (mut value, mut shift) = (0usize, 0u32);
+        loop {
+            let byte = self.u8()?;
+            let bits = usize::from(byte & 0x7F);
+            value |= bits
+                .checked_shl(shift)
+                .filter(|v| v.checked_shr(shift) == Some(bits))
+                .ok_or_else(truncated)?;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift = shift.saturating_add(7);
+        }
+    }
+
     /// Reads a `u16` length, then that many bytes.
     pub(crate) fn short_bytes(&mut self) -> Result<&'a [u8]> {
         let len = self.u16()?;
@@ -52,11 +69,18 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Bytes [`Put::put_varint`] writes for `value`.
+pub(crate) fn varint_len(value: usize) -> usize {
+    let bits = usize::BITS.saturating_sub(value.leading_zeros()).max(1);
+    crate::num::usize_from(bits.div_ceil(7))
+}
+
 pub(crate) trait Put {
     fn put_u8(&mut self, v: u8);
     fn put_u16(&mut self, v: u16);
     fn put_u32(&mut self, v: u32);
     fn put_u64(&mut self, v: u64);
+    fn put_varint(&mut self, v: usize);
     /// Writes a `u16` length, then the bytes; `bytes` must fit a `u16`.
     fn put_short_bytes(&mut self, bytes: &[u8]) -> Result<()>;
 }
@@ -76,6 +100,17 @@ impl Put for Vec<u8> {
 
     fn put_u64(&mut self, v: u64) {
         self.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_varint(&mut self, mut v: usize) {
+        loop {
+            let low = u8::try_from(v & 0x7F).unwrap_or(0);
+            v >>= 7;
+            if v == 0 {
+                return self.push(low);
+            }
+            self.push(low | 0x80);
+        }
     }
 
     fn put_short_bytes(&mut self, bytes: &[u8]) -> Result<()> {

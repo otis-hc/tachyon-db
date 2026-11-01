@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    Error, Key, Result, Table, Value,
+    Error, Key, Result, Table, TableDef, Value,
     btree::{self, Node, Source},
     catalog::TableMeta,
     db::Inner,
@@ -50,12 +50,27 @@ impl ReadTxn {
         Ok(Table::new(self, root, len))
     }
 
+    /// Opens the table `def` declares.
+    ///
+    /// # Errors
+    /// As for [`table`](Self::table).
+    pub fn open<K: Key + ?Sized, V: Value + ?Sized>(
+        &self,
+        def: TableDef<K, V>,
+    ) -> Result<Table<'_, K, V>> {
+        self.table(def.name())
+    }
+
     /// Names of all tables, sorted.
     ///
     /// # Errors
     /// I/O failures or corruption.
     pub fn list_tables(&self) -> Result<Vec<String>> {
         super::list_tables(self, self.snapshot.meta.catalog)
+    }
+
+    pub(crate) fn catalog(&self) -> Option<NodePtr> {
+        self.snapshot.meta.catalog
     }
 
     pub(crate) const fn snapshot(&self) -> &Snapshot {

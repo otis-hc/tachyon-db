@@ -7,7 +7,7 @@ use std::{
     ops::{Bound, RangeBounds},
 };
 
-use super::{decode_entry, encode};
+use super::{Ref, decode_entry, encode};
 use crate::{
     Error, Key, Result, Value,
     btree::{Cursor, Entry, Source},
@@ -69,6 +69,13 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
             done: false,
             types: PhantomData,
         }
+    }
+
+    /// Reads entries in place instead of decoding them: each [`Ref`] keeps
+    /// its page alive, and only values large enough to be blobs allocate.
+    #[must_use]
+    pub const fn refs(self) -> Refs<'t, K, V> {
+        Refs(self)
     }
 
     /// Fails iteration once the table's generation moves on.
@@ -186,6 +193,40 @@ impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Range<'_, K, V>
     fn next_back(&mut self) -> Option<Self::Item> {
         let entry = self.next_back_entry();
         self.decode(entry)
+    }
+}
+
+/// A [`Range`] yielding [`Ref`]s; see [`Range::refs`].
+pub struct Refs<'t, K: Key + ?Sized, V: Value + ?Sized>(Range<'t, K, V>);
+
+impl<K: Key + ?Sized, V: Value + ?Sized> Refs<'_, K, V> {
+    fn wrap(&mut self, entry: Result<Option<Entry>>) -> Option<Result<Ref<K, V>>> {
+        let pager = self.0.src.pager();
+        let item = entry.and_then(|e| e.map(|e| Ref::new(pager, e)).transpose());
+        self.0.done |= item.is_err();
+        item.transpose()
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> Iterator for Refs<'_, K, V> {
+    type Item = Result<Ref<K, V>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.0.next_entry();
+        self.wrap(entry)
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Refs<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let entry = self.0.next_back_entry();
+        self.wrap(entry)
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Refs<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Refs").field(&self.0).finish()
     }
 }
 

@@ -1,5 +1,6 @@
 //! The database handle and the state its transactions share.
 
+mod copy;
 mod recovery;
 
 use std::{
@@ -43,6 +44,19 @@ pub(crate) struct Inner {
     /// referenced are pinned by readers (or are `latest`).
     published: Mutex<Vec<Weak<Meta>>>,
     poisoned: AtomicBool,
+}
+
+/// How a database file's space is used; see [`Db::stats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+    /// Size of the file.
+    pub file_bytes: u64,
+    /// Bytes of it holding nothing live, reused by later commits. A commit
+    /// rewrites what it changes before freeing the old pages, so a file
+    /// holds up to one large transaction's worth of these.
+    /// [`Db::copy_to`] drops them.
+    pub free_bytes: u64,
 }
 
 /// State owned by whichever transaction is writing.
@@ -144,6 +158,27 @@ impl Db {
             .transpose()
     }
 
+    /// Runs `f` in a read transaction.
+    ///
+    /// # Errors
+    /// Whatever `f` returns.
+    pub fn read<T>(&self, f: impl FnOnce(&ReadTxn) -> Result<T>) -> Result<T> {
+        f(&self.begin_read())
+    }
+
+    /// Runs `f` in a write transaction, committing it if `f` returns `Ok`
+    /// and rolling it back otherwise.
+    ///
+    /// # Errors
+    /// Whatever `f` returns, or those of [`begin_write`](Self::begin_write)
+    /// and [`commit`](WriteTxn::commit).
+    pub fn write<T>(&self, f: impl FnOnce(&WriteTxn) -> Result<T>) -> Result<T> {
+        let tx = self.begin_write()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Makes every commit so far durable; needed with
     /// [`Durability::Eventual`], a no-op with [`Durability::Immediate`].
     ///
@@ -154,6 +189,19 @@ impl Db {
             return Ok(());
         }
         self.begin_write()?.sync()
+    }
+
+    /// How the file's space is used. Waits for the write transaction, as
+    /// free pages are its to track.
+    ///
+    /// # Errors
+    /// The errors of [`begin_write`](Self::begin_write) or a failing backend.
+    pub fn stats(&self) -> Result<Stats> {
+        let (file_bytes, free_bytes) = self.begin_write()?.space()?;
+        Ok(Stats {
+            file_bytes,
+            free_bytes,
+        })
     }
 
     /// Verifies every checksum and that each page is either in use or free,

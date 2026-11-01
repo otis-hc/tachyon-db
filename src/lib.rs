@@ -1,6 +1,6 @@
 //! An embedded, single-file key-value store: a copy-on-write B+tree with
-//! typed tables, snapshot readers, streaming blobs of any size, and one
-//! fsync per commit.
+//! typed tables, structures read in place (see [`record!`]), snapshot
+//! readers, streaming blobs of any size, and one fsync per commit.
 //!
 //! ```
 //! use std::io::{Read, Write};
@@ -52,6 +52,7 @@ pub mod io;
 mod num;
 mod options;
 mod pager;
+pub mod record;
 mod table;
 mod txn;
 mod types;
@@ -59,9 +60,10 @@ mod types;
 #[cfg(feature = "tokio")]
 pub use async_db::AsyncDb;
 pub use blob::BlobReader;
-pub use db::Db;
+pub use db::{Db, Stats};
 pub use error::{Error, Result};
 pub use options::{Durability, IoMode, Options};
-pub use table::{BlobWriter, Range, Table, TableMut};
+pub use record::{Field, List};
+pub use table::{BlobWriter, Range, Ref, Refs, Table, TableDef, TableMut};
 pub use txn::{ReadTxn, WriteTxn};
 pub use types::{AsValue, Key, KeyPart, Value};

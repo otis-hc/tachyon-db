@@ -9,7 +9,7 @@ use crate::{
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
 const META_MAGIC: [u8; 8] = *b"TACHMETA";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 pub(crate) const HEADER_LEN: usize = 20;
 pub(crate) const FIRST_DATA_PAGE: u64 = 3;
 pub(crate) const MIN_PAGE_SIZE: u32 = 4096;

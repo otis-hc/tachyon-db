@@ -1,15 +1,22 @@
 //! B+tree nodes and their page encoding (little-endian):
 //!
 //! ```text
-//! leaf:   1 | 0 | count u16 | (klen u16, vlen u16) * count | (key, value) * count
+//! leaf:   1 | 0 | count u16 | plen u16 | prefix | (klen, vlen) * count | (key, value) * count
 //! branch: 2 | 0 | keys u16  | NodePtr * (keys + 1) | klen u16 * keys | key * keys
 //! ```
 //!
 //! Child `i` of a branch holds keys in `[keys[i - 1], keys[i])`.
+//!
+//! A leaf stores the prefix shared by all its keys once. Its lengths are
+//! LEB128: `klen` of the key after the prefix, `vlen` as
+//! `(value length - 1) << 1 | first value byte`. Every leaf value starts
+//! with a 0 or 1 tag (see [`blob`](crate::blob) and [`NodePtr`]), which the
+//! page therefore does not repeat. Decoding expands both back, so everything
+//! above this encoding sees whole keys and values.
 
 use crate::{
     Error, Result,
-    bytes::{Put, Reader},
+    bytes::{Put, Reader, varint_len},
     num::{overflow, usize_from},
     pager::NodePtr,
 };
@@ -17,7 +24,7 @@ use crate::{
 const LEAF: u8 = 1;
 const BRANCH: u8 = 2;
 const HEADER: usize = 4;
-const SLOT: usize = 4;
+const LEAF_HEADER: usize = HEADER + 2;
 const KEY_LEN: usize = 2;
 
 const fn corrupt() -> Error {
@@ -40,7 +47,7 @@ impl Node {
         let _reserved = r.u8()?;
         let count = usize::from(r.u16()?);
         match kind {
-            LEAF => Entries::decode(page, HEADER, count, true).map(Self::Leaf),
+            LEAF => Entries::decode_leaf(&page, count).map(Self::Leaf),
             BRANCH => Branch::decode(page, count).map(Self::Branch),
             _ => Err(corrupt()),
         }
@@ -60,7 +67,7 @@ impl Node {
         Ok(out)
     }
 
-    pub(crate) const fn encoded_size(&self) -> usize {
+    pub(crate) fn encoded_size(&self) -> usize {
         match self {
             Self::Leaf(leaf) => leaf.leaf_size(),
             Self::Branch(branch) => branch.encoded_size(),
@@ -94,18 +101,19 @@ impl Node {
         }
         let split: Split = match self {
             Self::Leaf(leaf) => {
-                let sizes: Vec<usize> = leaf.entries().map(|(k, v)| entry_size(k, v)).collect();
-                let parts = leaf.split(&pack(&sizes, cap))?;
-                let seps = parts
-                    .iter()
-                    .zip(parts.iter().skip(1))
-                    .map(|(l, r)| separator(l.last_key(), r.key(0)))
+                // Each part's prefix is at least as long as this one, so
+                // sizes counted with it are upper bounds.
+                let prefix = leaf.prefix_len();
+                let sizes: Vec<usize> = leaf
+                    .entries()
+                    .map(|(k, v)| entry_size(k, v, prefix))
                     .collect();
-                (parts.into_iter().map(Self::Leaf).collect(), seps)
+                let room = cap.saturating_sub(LEAF_HEADER.saturating_add(prefix));
+                Self::leaves(leaf, &pack(&sizes, room))?
             }
             Self::Branch(branch) => {
                 let sizes: Vec<usize> = branch.child_sizes().collect();
-                let (parts, seps) = branch.split(&pack(&sizes, cap))?;
+                let (parts, seps) = branch.split(&pack(&sizes, cap.saturating_sub(HEADER)))?;
                 (parts.into_iter().map(Self::Branch).collect(), seps)
             }
         };
@@ -115,17 +123,35 @@ impl Node {
         Ok(Some(split))
     }
 
-    /// Joins two siblings and the separator between them, if they fit.
-    pub(crate) fn merge(left: &Self, sep: &[u8], right: &Self, cap: usize) -> Result<Option<Self>> {
-        let size = left
-            .encoded_size()
-            .saturating_add(right.encoded_size())
-            .saturating_sub(HEADER);
-        let merged = match (left, right) {
+    /// Splits a leaf that grew at its end: the entries before the last one,
+    /// which fit before it arrived, stay full, so ascending inserts pack
+    /// pages densely instead of leaving each half empty.
+    pub(crate) fn split_last(&self) -> Result<Option<Split>> {
+        let Self::Leaf(leaf) = self else {
+            return Ok(None);
+        };
+        let before = leaf.len().saturating_sub(1);
+        if before == 0 {
+            return Ok(None);
+        }
+        Self::leaves(leaf, &[before, 1]).map(Some)
+    }
+
+    fn leaves(leaf: &Entries, counts: &[usize]) -> Result<Split> {
+        let parts = leaf.split(counts)?;
+        let seps = parts
+            .iter()
+            .zip(parts.iter().skip(1))
+            .map(|(l, r)| separator(l.last_key(), r.key(0)))
+            .collect();
+        Ok((parts.into_iter().map(Self::Leaf).collect(), seps))
+    }
+
+    /// Joins two siblings and the separator between them, even if the result
+    /// is overfull; [`split`](Self::split) then spreads it evenly.
+    pub(crate) fn join(left: &Self, sep: &[u8], right: &Self) -> Result<Self> {
+        Ok(match (left, right) {
             (Self::Leaf(l), Self::Leaf(r)) => {
-                if size > cap {
-                    return Ok(None);
-                }
                 let mut leaf = l.clone();
                 for (k, v) in r.entries() {
                     leaf.insert(leaf.len(), k, v)?;
@@ -133,9 +159,6 @@ impl Node {
                 Self::Leaf(leaf)
             }
             (Self::Branch(l), Self::Branch(r)) => {
-                if size.saturating_add(KEY_LEN).saturating_add(sep.len()) > cap {
-                    return Ok(None);
-                }
                 let mut branch = l.clone();
                 branch.keys.insert(branch.keys.len(), sep, &[])?;
                 for k in r.keys.keys() {
@@ -145,26 +168,71 @@ impl Node {
                 Self::Branch(branch)
             }
             _ => return Err(corrupt()),
-        };
-        Ok(Some(merged))
+        })
+    }
+
+    /// The size [`join`](Self::join) would give.
+    pub(crate) fn joined_size(left: &Self, sep: &[u8], right: &Self) -> usize {
+        match (left, right) {
+            (Self::Leaf(l), Self::Leaf(r)) => l.joined_leaf_size(r),
+            _ => left
+                .encoded_size()
+                .saturating_add(right.encoded_size())
+                .saturating_sub(HEADER)
+                .saturating_add(KEY_LEN)
+                .saturating_add(sep.len()),
+        }
+    }
+
+    pub(crate) const fn is_leaf(&self) -> bool {
+        matches!(self, Self::Leaf(_))
+    }
+
+    /// Whether this is a leaf ending in `key`.
+    pub(crate) fn last_key_is(&self, key: &[u8]) -> bool {
+        matches!(self, Self::Leaf(leaf) if leaf.last_key() == key)
     }
 }
 
-const fn entry_size(key: &[u8], value: &[u8]) -> usize {
-    SLOT.saturating_add(key.len()).saturating_add(value.len())
+/// `vlen` as a leaf page stores it; see the module docs.
+fn stored_vlen(value: &[u8]) -> usize {
+    let tag = value.first().map_or(0, |&b| usize::from(b));
+    value.len().saturating_sub(1).saturating_mul(2) | tag
 }
 
-/// Groups items into parts of near-equal size, each within `cap` bytes
-/// with its header, provided every single item fits on its own.
-fn pack(sizes: &[usize], cap: usize) -> Vec<usize> {
-    let total: usize = sizes.iter().sum();
-    let parts = total.div_ceil(cap.saturating_sub(HEADER).max(1)).max(1);
-    let target = total.div_ceil(parts);
-    let mut counts = Vec::new();
+fn lens_size(key: &[u8], value: &[u8]) -> usize {
+    varint_len(key.len()).saturating_add(varint_len(stored_vlen(value)))
+}
+
+/// Bytes of one entry on a leaf whose keys share `prefix` bytes. Lengths are
+/// counted for the whole key, which is never less than for its suffix.
+fn entry_size(key: &[u8], value: &[u8], prefix: usize) -> usize {
+    lens_size(key, value)
+        .saturating_add(key.len().saturating_sub(prefix))
+        .saturating_add(value.len().saturating_sub(1))
+}
+
+fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// Groups items into as few parts as fit, of near-equal size: each part
+/// ends at the item boundary nearest its share of what is left, so rounding
+/// never spills into an extra part. Parts stay within `room` bytes provided
+/// every single item fits on its own.
+fn pack(sizes: &[usize], room: usize) -> Vec<usize> {
+    let room = room.max(1);
+    let mut left: usize = sizes.iter().sum();
+    let mut parts = left.div_ceil(room).max(1);
+    let mut counts = Vec::with_capacity(parts);
     let (mut sum, mut n) = (0usize, 0usize);
     for &size in sizes {
-        if n > 0 && sum.saturating_add(size) > target {
+        let share = left.div_ceil(parts);
+        let full = sum.saturating_add(size) > room;
+        if n > 0 && (full || (parts > 1 && sum.saturating_add(size >> 1) >= share)) {
             counts.push(n);
+            left = left.saturating_sub(sum);
+            parts = parts.saturating_sub(1).max(left.div_ceil(room)).max(1);
             (sum, n) = (0, 0);
         }
         sum = sum.saturating_add(size);
@@ -177,8 +245,10 @@ fn pack(sizes: &[usize], cap: usize) -> Vec<usize> {
 /// The shortest prefix of `right` that sorts after `left`: suffix truncation
 /// keeps branch keys short.
 fn separator(left: &[u8], right: &[u8]) -> Box<[u8]> {
-    let common = left.iter().zip(right).take_while(|(a, b)| a == b).count();
-    right.get(..=common).unwrap_or(right).into()
+    right
+        .get(..=shared_prefix(left, right))
+        .unwrap_or(right)
+        .into()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,17 +256,31 @@ struct Slot {
     off: u32,
     klen: u16,
     vlen: u16,
+    /// [`head`] of the key, so searching rarely touches the arena.
+    head: u64,
 }
 
-/// Sorted entries whose bytes live in one arena: after a read, the page
-/// buffer itself, so a cached node costs about one page. Leaves hold
-/// entries; branches hold their keys here with empty values.
+/// The first eight key bytes as a number, zero-padded: heads that differ
+/// order their keys, equal ones need the full comparison.
+fn head(key: &[u8]) -> u64 {
+    let mut bytes = [0; 8];
+    for (b, k) in bytes.iter_mut().zip(key) {
+        *b = *k;
+    }
+    u64::from_be_bytes(bytes)
+}
+
+/// Sorted entries whose bytes live in one arena: for a branch read from
+/// disk, the page buffer itself; for a leaf, its keys and values expanded.
+/// Leaves hold entries; branches hold their keys here with empty values.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Entries {
     arena: Vec<u8>,
     slots: Vec<Slot>,
     /// Bytes of keys and values still referenced by `slots`.
     live: usize,
+    /// Sum of [`lens_size`] over the entries; only meaningful for leaves.
+    lens: usize,
 }
 
 fn entry(arena: &[u8], s: Slot) -> (&[u8], &[u8]) {
@@ -208,11 +292,9 @@ fn entry(arena: &[u8], s: Slot) -> (&[u8], &[u8]) {
 }
 
 impl Entries {
-    /// Entries whose lengths are listed from `table` on, followed by their
-    /// bytes; `values` says whether each length pair includes a value.
-    fn decode(page: Vec<u8>, table: usize, count: usize, values: bool) -> Result<Self> {
-        let width = if values { SLOT } else { KEY_LEN };
-        let table_end = width
+    /// Keys listed by length from `table` on, followed by their bytes.
+    fn decode_keys(page: Vec<u8>, table: usize, count: usize) -> Result<Self> {
+        let table_end = KEY_LEN
             .checked_mul(count)
             .and_then(|n| n.checked_add(table))
             .ok_or_else(corrupt)?;
@@ -221,53 +303,140 @@ impl Entries {
         let (mut off, mut live) = (table_end, 0usize);
         for _ in 0..count {
             let klen = r.u16()?;
-            let vlen = if values { r.u16()? } else { 0 };
+            let key = page
+                .get(off..off.saturating_add(usize::from(klen)))
+                .ok_or_else(corrupt)?;
             slots.push(Slot {
                 off: u32::try_from(off).map_err(|_| corrupt())?,
                 klen,
-                vlen,
+                vlen: 0,
+                head: head(key),
             });
-            let len = usize::from(klen).saturating_add(usize::from(vlen));
-            off = off.checked_add(len).ok_or_else(corrupt)?;
-            live = live.saturating_add(len);
-        }
-        if off > page.len() {
-            return Err(corrupt());
+            off = off.saturating_add(usize::from(klen));
+            live = live.saturating_add(usize::from(klen));
         }
         let entries = Self {
             arena: page,
             slots,
             live,
+            lens: 0,
         };
-        if !entries
-            .keys()
-            .zip(entries.keys().skip(1))
-            .all(|(a, b)| a < b)
-        {
-            return Err(corrupt());
-        }
+        entries.check_sorted()?;
         Ok(entries)
     }
 
+    fn decode_leaf(page: &[u8], count: usize) -> Result<Self> {
+        let mut r = Reader::new(page.get(HEADER..).ok_or_else(corrupt)?);
+        let prefix = r.short_bytes()?;
+        let mut lens = Vec::with_capacity(count);
+        let mut size = 0usize;
+        for _ in 0..count {
+            let (klen, stored) = (r.varint()?, r.varint()?);
+            let vlen = (stored >> 1).saturating_add(1);
+            size = size
+                .saturating_add(klen)
+                .saturating_add(vlen)
+                .saturating_add(prefix.len());
+            lens.push((klen, vlen, stored & 1));
+        }
+        // Bounded, as a corrupt length must not reserve unbounded memory;
+        // the entries below can only outgrow this by what the page holds.
+        let mut entries = Self {
+            arena: Vec::with_capacity(size.min(page.len().saturating_mul(4))),
+            slots: Vec::with_capacity(count),
+            ..Self::default()
+        };
+        for (klen, vlen, tag) in lens {
+            let suffix = r.take(klen)?;
+            let value = r.take(vlen.saturating_sub(1))?;
+            let off = u32::try_from(entries.arena.len()).map_err(|_| corrupt())?;
+            entries.arena.extend_from_slice(prefix);
+            entries.arena.extend_from_slice(suffix);
+            let key_end = entries.arena.len();
+            entries
+                .arena
+                .push(u8::try_from(tag).map_err(|_| corrupt())?);
+            entries.arena.extend_from_slice(value);
+            let key = entries.arena.get(usize_from(off)..key_end);
+            let slot = Slot {
+                off,
+                klen: u16::try_from(key.map_or(0, <[u8]>::len)).map_err(|_| corrupt())?,
+                vlen: u16::try_from(vlen).map_err(|_| corrupt())?,
+                head: head(key.ok_or_else(corrupt)?),
+            };
+            let (k, v) = entry(&entries.arena, slot);
+            entries.lens = entries.lens.saturating_add(lens_size(k, v));
+            entries.slots.push(slot);
+        }
+        entries.live = entries.arena.len();
+        entries.check_sorted()?;
+        Ok(entries)
+    }
+
+    fn check_sorted(&self) -> Result<()> {
+        if self.keys().zip(self.keys().skip(1)).all(|(a, b)| a < b) {
+            Ok(())
+        } else {
+            Err(corrupt())
+        }
+    }
+
     fn encode_leaf(&self, out: &mut Vec<u8>) -> Result<()> {
+        let prefix = self.key(0).get(..self.prefix_len()).unwrap_or_default();
         out.put_u8(LEAF);
         out.put_u8(0);
         out.put_u16(u16::try_from(self.slots.len()).map_err(|_| overflow())?);
-        for s in &self.slots {
-            out.put_u16(s.klen);
-            out.put_u16(s.vlen);
+        out.put_short_bytes(prefix)?;
+        for (k, v) in self.entries() {
+            if !matches!(v.first(), Some(0 | 1)) {
+                return Err(corrupt());
+            }
+            out.put_varint(k.len().saturating_sub(prefix.len()));
+            out.put_varint(stored_vlen(v));
         }
         for (k, v) in self.entries() {
-            out.extend_from_slice(k);
-            out.extend_from_slice(v);
+            out.extend_from_slice(k.get(prefix.len()..).unwrap_or_default());
+            out.extend_from_slice(v.get(1..).unwrap_or_default());
         }
         Ok(())
     }
 
-    const fn leaf_size(&self) -> usize {
-        SLOT.saturating_mul(self.slots.len())
-            .saturating_add(HEADER)
-            .saturating_add(self.live)
+    /// Bytes shared by every key: those of the first and last, as they sort.
+    fn prefix_len(&self) -> usize {
+        match self.slots.len() {
+            0 => 0,
+            n => shared_prefix(self.key(0), self.key(n.saturating_sub(1))),
+        }
+    }
+
+    fn leaf_size(&self) -> usize {
+        Self::size_with_prefix(self.prefix_len(), self.slots.len(), self.lens, self.live)
+    }
+
+    fn joined_leaf_size(&self, right: &Self) -> usize {
+        let last = right.last_key();
+        let prefix = if self.slots.is_empty() {
+            right.prefix_len()
+        } else if right.slots.is_empty() {
+            self.prefix_len()
+        } else {
+            shared_prefix(self.key(0), last)
+        };
+        Self::size_with_prefix(
+            prefix,
+            self.slots.len().saturating_add(right.slots.len()),
+            self.lens.saturating_add(right.lens),
+            self.live.saturating_add(right.live),
+        )
+    }
+
+    /// `live` counts each key's prefix and value's tag, which pages drop.
+    const fn size_with_prefix(prefix: usize, count: usize, lens: usize, live: usize) -> usize {
+        LEAF_HEADER
+            .saturating_add(prefix)
+            .saturating_add(lens)
+            .saturating_add(live)
+            .saturating_sub(count.saturating_mul(prefix.saturating_add(1)))
     }
 
     const fn mem_size(&self) -> usize {
@@ -301,8 +470,12 @@ impl Entries {
     }
 
     pub(crate) fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        self.slots
-            .binary_search_by(|&s| entry(&self.arena, s).0.cmp(key))
+        let target = head(key);
+        self.slots.binary_search_by(|&s| {
+            s.head
+                .cmp(&target)
+                .then_with(|| entry(&self.arena, s).0.cmp(key))
+        })
     }
 
     pub(crate) fn insert(&mut self, at: usize, key: &[u8], value: &[u8]) -> Result<()> {
@@ -319,6 +492,10 @@ impl Entries {
         let old = *self.slots.get(at).ok_or_else(corrupt)?;
         let old_value = entry(&self.arena, old).1.to_vec();
         let vlen = u16::try_from(value.len()).map_err(|_| overflow())?;
+        let (key, old_lens) = {
+            let (k, v) = entry(&self.arena, old);
+            (lens_size(k, value), lens_size(k, v))
+        };
         self.reserve(usize::from(old.klen).saturating_add(value.len()));
         // Reserving may have compacted the arena, moving the key.
         let slot = self.slots.get_mut(at).ok_or_else(corrupt)?;
@@ -335,6 +512,7 @@ impl Entries {
             .live
             .saturating_sub(old_value.len())
             .saturating_add(value.len());
+        self.lens = self.lens.saturating_sub(old_lens).saturating_add(key);
         Ok(old_value)
     }
 
@@ -348,6 +526,7 @@ impl Entries {
         self.live = self
             .live
             .saturating_sub(key.len().saturating_add(value.len()));
+        self.lens = self.lens.saturating_sub(lens_size(key, value));
         Ok(value.to_vec())
     }
 
@@ -359,6 +538,7 @@ impl Entries {
             off: u32::try_from(self.arena.len()).map_err(|_| overflow())?,
             klen,
             vlen,
+            head: head(key),
         };
         self.arena.extend_from_slice(key);
         self.arena.extend_from_slice(value);
@@ -366,6 +546,7 @@ impl Entries {
             .live
             .saturating_add(key.len())
             .saturating_add(value.len());
+        self.lens = self.lens.saturating_add(lens_size(key, value));
         Ok(slot)
     }
 
@@ -433,7 +614,7 @@ impl Branch {
         let children = (0..=nkeys)
             .map(|_| NodePtr::decode(&mut r))
             .collect::<Result<Vec<_>>>()?;
-        let keys = Entries::decode(page, children_end, nkeys, false)?;
+        let keys = Entries::decode_keys(page, children_end, nkeys)?;
         Ok(Self { keys, children })
     }
 
@@ -516,6 +697,108 @@ impl Branch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A random leaf, with keys sharing a prefix and values tagged as
+    /// tables tag them.
+    fn random_leaf(cap: usize) -> Entries {
+        let prefix: Vec<u8> = (0..rand::random_range(0..12))
+            .map(|_| rand::random())
+            .collect();
+        let (mut leaf, mut keys) = (Entries::default(), std::collections::BTreeSet::new());
+        for _ in 0..rand::random_range(0..80) {
+            let suffix: Vec<u8> = (0..rand::random_range(0..12))
+                .map(|_| rand::random_range(0..4))
+                .collect();
+            keys.insert([prefix.as_slice(), &suffix].concat());
+        }
+        for key in keys {
+            let tag = u8::from(rand::random_bool(0.1));
+            let mut value = vec![tag; rand::random_range(1..200)];
+            rand::fill(&mut value[1..]);
+            leaf.insert(leaf.len(), &key, &value).unwrap();
+            if leaf.leaf_size() > cap {
+                leaf.remove(leaf.len() - 1).unwrap();
+                break;
+            }
+        }
+        leaf
+    }
+
+    /// Leaves survive the page encoding, and the size a leaf reports is an
+    /// upper bound that lies within two bytes per entry of the truth: page
+    /// space is accounted for, and only rarely wasted.
+    #[test]
+    fn leaves_round_trip_with_exact_sizes() {
+        const PAGE: usize = 4096;
+        for _ in 0..if cfg!(miri) { 3 } else { 2000 } {
+            let leaf = Node::Leaf(random_leaf(PAGE));
+            let Node::Leaf(entries) = &leaf else {
+                unreachable_leaf();
+            };
+            let page = leaf.encode(PAGE).unwrap();
+            let used = page.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            let size = leaf.encoded_size();
+            assert!(used <= size, "{used} > {size}");
+            assert!(size <= PAGE);
+
+            let Node::Leaf(decoded) = Node::decode(page).unwrap() else {
+                unreachable_leaf();
+            };
+            assert_eq!(
+                decoded.entries().collect::<Vec<_>>(),
+                entries.entries().collect::<Vec<_>>()
+            );
+            assert_eq!(leaf.encoded_size(), Node::Leaf(decoded).encoded_size());
+        }
+    }
+
+    fn unreachable_leaf() -> ! {
+        panic!("not a leaf")
+    }
+
+    /// Items that fill two pages take two: rounding each part down used to
+    /// spill the remainder into a nearly empty third, on almost every split.
+    #[test]
+    fn pack_uses_the_fewest_parts() {
+        for _ in 0..if cfg!(miri) { 5 } else { 5000 } {
+            let sizes: Vec<usize> = (0..rand::random_range(20..80))
+                .map(|_| rand::random_range(90..110))
+                .collect();
+            let total: usize = sizes.iter().sum();
+            let room = (total >> 1) + rand::random_range(110..400);
+            let counts = pack(&sizes, room);
+            assert_eq!(counts.iter().sum::<usize>(), sizes.len());
+            let [first, _] = counts[..] else {
+                panic!("{counts:?}");
+            };
+            let (left, right) = sizes.split_at(first);
+            assert!(left.iter().sum::<usize>() <= room);
+            assert!(right.iter().sum::<usize>() <= room);
+        }
+    }
+
+    /// Whatever the entries, the parts of a split fit their pages.
+    #[test]
+    fn split_parts_fit() {
+        const PAGE: usize = 4096;
+        for _ in 0..if cfg!(miri) { 3 } else { 1000 } {
+            let (a, b) = (random_leaf(PAGE), random_leaf(PAGE));
+            let (a, b) = if a.last_key() < b.key(0) {
+                (a, b)
+            } else {
+                continue;
+            };
+            let joined = Node::join(&Node::Leaf(a), &[], &Node::Leaf(b)).unwrap();
+            let Some((parts, seps)) = joined.split(PAGE).unwrap() else {
+                continue;
+            };
+            assert_eq!(parts.len(), seps.len() + 1);
+            for part in &parts {
+                assert!(part.encoded_size() <= PAGE);
+                part.encode(PAGE).unwrap();
+            }
+        }
+    }
 
     /// The separator sorts after `left`, at or before `right`, and is a
     /// prefix of `right`, including for long shared prefixes.

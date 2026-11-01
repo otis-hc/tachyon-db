@@ -32,10 +32,16 @@ pub(crate) fn spend(budget: &mut u64, pages: u64) -> Result<()> {
     Ok(())
 }
 
-/// Largest key, and largest inline value, for a page size: a quarter of a
-/// page, so any two entries fit in one leaf.
+/// Largest key for a page size.
 pub(crate) const fn max_entry(page_size: usize) -> usize {
     page_size >> 2
+}
+
+/// Largest value stored in a leaf: smaller than a page by more than a key
+/// and the page's headers, so an entry always fits. Anything larger becomes
+/// a blob of whole pages, which half a page at least half fills.
+pub(crate) const fn max_inline(page_size: usize) -> usize {
+    page_size >> 1
 }
 
 /// Where nodes come from: the page cache for committed trees, plus a write

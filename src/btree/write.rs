@@ -196,7 +196,7 @@ fn insert_at(
             let child = ws.cow(pager, branch.child(i)?)?;
             branch.set_child(i, child)?;
             let old = insert_at(pager, ws, child.page, key, value, depth.saturating_add(1))?;
-            fix_child(pager, ws, branch, i)?;
+            fix_child(pager, ws, branch, i, Some(key))?;
             old
         }
     };
@@ -244,7 +244,7 @@ fn remove_at(
             let child = ws.cow(pager, branch.child(i)?)?;
             branch.set_child(i, child)?;
             let old = remove_at(pager, ws, child.page, key, depth.saturating_add(1))?;
-            fix_child(pager, ws, branch, i)?;
+            fix_child(pager, ws, branch, i, None)?;
             old
         }
     };
@@ -252,24 +252,37 @@ fn remove_at(
     Ok(old)
 }
 
-/// Restores invariants for dirty child `i` after a change below it:
-/// splits it if overfull, drops it if empty, merges it if underfull.
-fn fix_child(pager: &Pager, ws: &mut WriteSet, branch: &mut Branch, i: usize) -> Result<()> {
+/// Restores invariants for dirty child `i` after a change below it: splits
+/// it if overfull, drops it if empty, merges it if underfull. `inserted` is
+/// the key just written, if any.
+fn fix_child(
+    pager: &Pager,
+    ws: &mut WriteSet,
+    branch: &mut Branch,
+    i: usize,
+    inserted: Option<&[u8]>,
+) -> Result<()> {
     let cap = pager.page_size();
     let ptr = branch.child(i)?;
     let node = ws.take(ptr.page)?;
-    if let Some((parts, seps)) = node.split(cap)? {
+    let size = node.encoded_size();
+    if size > cap {
+        let last_child = i.saturating_add(1) == branch.children.len();
+        let appended = last_child && inserted.is_some_and(|key| node.last_key_is(key));
+        let parts = if appended {
+            node.split_last()?
+        } else if node.is_leaf() && branch.children.len() > 1 {
+            ws.put(ptr.page, node);
+            return share_with_sibling(pager, ws, branch, i);
+        } else {
+            node.split(cap)?
+        };
+        let (parts, seps) = parts.ok_or_else(missing)?;
         let mut parts = parts.into_iter();
         ws.put(ptr.page, Arc::new(parts.next().ok_or_else(missing)?));
-        let mut at = i;
-        for (part, sep) in parts.zip(seps) {
-            branch.keys.insert(at, &sep, &[])?;
-            at = at.saturating_add(1);
-            branch.children.insert(at, ws.add(part)?);
-        }
-        return Ok(());
+        return add_after(ws, branch, i, parts, seps);
     }
-    let (empty, underfull) = (node.is_empty(), node.encoded_size() < max_quarter(cap));
+    let empty = node.is_empty();
     ws.put(ptr.page, node);
     if empty {
         ws.free(ptr)?;
@@ -278,14 +291,86 @@ fn fix_child(pager: &Pager, ws: &mut WriteSet, branch: &mut Branch, i: usize) ->
         if key < branch.keys.len() {
             branch.keys.remove(key)?;
         }
-    } else if underfull && branch.children.len() > 1 {
+    } else if size < super::max_entry(cap) && branch.children.len() > 1 {
         merge_with_sibling(pager, ws, branch, i)?;
     }
     Ok(())
 }
 
-const fn max_quarter(cap: usize) -> usize {
-    super::max_entry(cap)
+/// Adds children right after child `at`, which keeps its pointer.
+fn add_after(
+    ws: &mut WriteSet,
+    branch: &mut Branch,
+    mut at: usize,
+    parts: impl Iterator<Item = Node>,
+    seps: Vec<Box<[u8]>>,
+) -> Result<()> {
+    for (part, sep) in parts.zip(seps) {
+        branch.keys.insert(at, &sep, &[])?;
+        at = at.saturating_add(1);
+        branch.children.insert(at, ws.add(part)?);
+    }
+    Ok(())
+}
+
+/// Child `i` and the sibling it joins with: `(left, right)` indexes.
+fn pair(branch: &Branch, i: usize) -> Result<(usize, usize)> {
+    let right = if i.saturating_add(1) < branch.children.len() {
+        i.saturating_add(1)
+    } else {
+        i
+    };
+    let left = right.checked_sub(1).ok_or_else(missing)?;
+    if left >= branch.keys.len() {
+        return Err(missing());
+    }
+    Ok((left, right))
+}
+
+/// Replaces children `left` and `right` with `node`, split if overfull.
+fn replace_pair(
+    pager: &Pager,
+    ws: &mut WriteSet,
+    branch: &mut Branch,
+    (left, right): (usize, usize),
+    node: Node,
+) -> Result<()> {
+    ws.free(branch.child(left)?)?;
+    ws.free(branch.child(right)?)?;
+    branch.children.remove(right);
+    branch.keys.remove(left)?;
+    let (first, rest) = match node.split(pager.page_size())? {
+        Some((parts, seps)) => {
+            let mut parts = parts.into_iter();
+            (parts.next().ok_or_else(missing)?, Some((parts, seps)))
+        }
+        None => (node, None),
+    };
+    let ptr = ws.add(first)?;
+    branch.set_child(left, ptr)?;
+    match rest {
+        Some((parts, seps)) => add_after(ws, branch, left, parts, seps),
+        None => Ok(()),
+    }
+}
+
+/// Spreads an overfull leaf over itself and a sibling, or over three leaves
+/// if two cannot hold them. Before splitting a leaf in two half-empty ones,
+/// this uses the room next door, as a B*-tree does: pages stay fuller.
+fn share_with_sibling(
+    pager: &Pager,
+    ws: &mut WriteSet,
+    branch: &mut Branch,
+    i: usize,
+) -> Result<()> {
+    let (left, right) = pair(branch, i)?;
+    let (l, r) = (
+        ws.load(pager, &branch.child(left)?)?,
+        ws.load(pager, &branch.child(right)?)?,
+    );
+    let joined = Node::join(&l, branch.keys.key(left), &r)?;
+    drop((l, r));
+    replace_pair(pager, ws, branch, (left, right), joined)
 }
 
 fn merge_with_sibling(
@@ -294,28 +379,18 @@ fn merge_with_sibling(
     branch: &mut Branch,
     i: usize,
 ) -> Result<()> {
-    let right = if i.saturating_add(1) < branch.children.len() {
-        i.saturating_add(1)
-    } else {
-        i
-    };
-    let left = right.checked_sub(1).ok_or_else(missing)?;
-    let (lp, rp) = (branch.child(left)?, branch.child(right)?);
-    if left >= branch.keys.len() {
-        return Err(missing());
-    }
+    let (left, right) = pair(branch, i)?;
     let sep = branch.keys.key(left);
-    let (l, r) = (ws.load(pager, &lp)?, ws.load(pager, &rp)?);
-    let Some(merged) = Node::merge(&l, sep, &r, pager.page_size())? else {
+    let (l, r) = (
+        ws.load(pager, &branch.child(left)?)?,
+        ws.load(pager, &branch.child(right)?)?,
+    );
+    if Node::joined_size(&l, sep, &r) > pager.page_size() {
         return Ok(());
-    };
-    ws.free(lp)?;
-    ws.free(rp)?;
-    let ptr = ws.add(merged)?;
-    branch.set_child(left, ptr)?;
-    branch.children.remove(right);
-    branch.keys.remove(left)?;
-    Ok(())
+    }
+    let joined = Node::join(&l, sep, &r)?;
+    drop((l, r));
+    replace_pair(pager, ws, branch, (left, right), joined)
 }
 
 /// Splits the root until it fits, adding levels above it.

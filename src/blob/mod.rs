@@ -81,6 +81,15 @@ pub(crate) fn release(ws: &mut WriteSet, stored: &[u8]) -> Result<()> {
         .try_for_each(|e| ws.alloc.free_later(ws.txn, e.start, e.pages))
 }
 
+/// A blob's bytes, checking their checksum; `None` for an inline value,
+/// which is `stored` past its tag.
+pub(crate) fn load_blob(pager: &Pager, stored: &[u8]) -> Result<Option<Vec<u8>>> {
+    match decode(stored)? {
+        Stored::Inline(_) => Ok(None),
+        Stored::Blob(blob) => read_all(pager, &blob).map(Some),
+    }
+}
+
 /// The value's bytes, reading blobs fully and checking their checksum.
 pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
     match decode(stored)? {

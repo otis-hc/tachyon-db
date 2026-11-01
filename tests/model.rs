@@ -39,6 +39,11 @@ fn check_queries(rx: &ReadTxn, model: &Model) {
     assert_eq!(table.len(), u64::try_from(model.len()).unwrap());
     let key = random_key();
     assert_eq!(table.get(&key).unwrap().as_ref(), model.get(&key));
+    let found = table.get_ref(&key).unwrap();
+    assert_eq!(
+        found.as_ref().map(tachyon_db::Ref::value_bytes),
+        model.get(&key).map(|v| &v[..])
+    );
 
     let (mut lo, mut hi) = (random_key(), random_key());
     if lo > hi {
@@ -53,6 +58,17 @@ fn check_queries(rx: &ReadTxn, model: &Model) {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(got, want);
+    let refs: Vec<_> = table
+        .range(lo.as_str()..hi.as_str())
+        .refs()
+        .rev()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(refs.len(), want.len());
+    for (entry, (k, v)) in refs.iter().zip(want.iter().rev()) {
+        assert_eq!(entry.key().unwrap(), k);
+        assert_eq!(entry.value().unwrap(), v);
+    }
 
     // Both ends at once meet in the middle without overlap.
     let (mut front, mut back) = (Vec::new(), Vec::new());

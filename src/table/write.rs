@@ -7,11 +7,14 @@ use std::{
     ops::{Bound, RangeBounds},
 };
 
-use super::{Range, decode_entry, encode, encode_arg, get, prefix_end};
+use super::{
+    Range, Ref, VALUE_BUF, decode_entry, encode, encode_arg, get, get_ref, prefix_end, with_buf,
+    with_key,
+};
 use crate::{
     AsValue, Key, Result, Value, WriteTxn,
     blob::{self, ExtentWriter},
-    btree::Source,
+    btree::{self, Source},
     pager::NodePtr,
 };
 
@@ -63,12 +66,31 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// [`Error::KeyTooLarge`](crate::Error::KeyTooLarge), or I/O failures.
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
-        let key = encode_arg(key);
-        self.txn.check_key(&key)?;
-        let mut inline = vec![blob::INLINE];
-        value.encode_into(&mut inline);
-        let stored = self.txn.store_value(inline)?;
-        self.txn.put(self.index, &key, &stored)
+        with_key(key, |key| {
+            self.txn.check_key(key)?;
+            with_buf(&VALUE_BUF, |inline| {
+                inline.push(blob::INLINE);
+                value.encode_into(inline);
+                let stored = self.txn.store_value(inline)?;
+                self.txn.put(self.index, key, &stored)
+            })
+        })
+    }
+
+    /// Inserts every pair in order; returns how many replaced a value.
+    /// Ascending keys pack pages fullest.
+    ///
+    /// # Errors
+    /// As for [`insert`](Self::insert).
+    pub fn extend<A: AsValue<K>, B: AsValue<V>>(
+        &mut self,
+        entries: impl IntoIterator<Item = (A, B)>,
+    ) -> Result<u64> {
+        let mut replaced = 0u64;
+        for (key, value) in entries {
+            replaced = replaced.saturating_add(u64::from(self.insert(key, value)?));
+        }
+        Ok(replaced)
     }
 
     /// Removes `key`; returns whether it was present.
@@ -76,7 +98,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// I/O failures or corruption.
     pub fn remove(&mut self, key: impl AsValue<K>) -> Result<bool> {
-        self.txn.delete(self.index, &encode_arg(key))
+        with_key(key, |key| self.txn.delete(self.index, key))
     }
 
     /// Removes every entry with a key in `range`; returns how many.
@@ -180,7 +202,26 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// I/O failures, corruption, or a value that does not decode as `V`.
     pub fn get(&self, key: impl AsValue<K>) -> Result<Option<V::Owned>> {
-        get::<V>(self.src(), self.root()?, &encode_arg(key))
+        with_key(key, |key| get::<V>(self.src(), self.root()?, key))
+    }
+
+    /// The entry under `key`, read in place; see [`Table::get_ref`](super::Table::get_ref).
+    /// It is a snapshot: later changes to the table do not affect it.
+    ///
+    /// # Errors
+    /// I/O failures or corruption.
+    pub fn get_ref(&self, key: impl AsValue<K>) -> Result<Option<Ref<K, V>>> {
+        with_key(key, |key| get_ref(self.src(), self.root()?, key))
+    }
+
+    /// Whether an entry exists under `key`.
+    ///
+    /// # Errors
+    /// I/O failures or corruption.
+    pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
+        with_key(key, |key| {
+            Ok(btree::get(self.src(), self.root()?, key)?.is_some())
+        })
     }
 
     /// Entries with keys in `range`, in key order; `.rev()` for descending.

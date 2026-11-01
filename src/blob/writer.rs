@@ -5,7 +5,7 @@ use std::mem;
 use super::{BlobRef, Extent, inline, max_extents};
 use crate::{
     Result,
-    btree::{WriteSet, max_entry},
+    btree::{WriteSet, max_inline},
     checksum,
     io::PageWrite,
     num::{add, to_u64},
@@ -50,7 +50,7 @@ impl ExtentWriter {
 
     /// The stored form: inline if it fits in a leaf, else a blob reference.
     pub(crate) fn finish(mut self, pager: &Pager, ws: &mut WriteSet) -> Result<Vec<u8>> {
-        if self.blob.extents.is_empty() && self.buf.len() < max_entry(pager.page_size()) {
+        if self.blob.extents.is_empty() && self.buf.len() < max_inline(pager.page_size()) {
             return Ok(inline(&self.buf));
         }
         self.flush(pager, ws)?;

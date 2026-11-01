@@ -24,6 +24,14 @@ impl TableMeta {
         }
     }
 
+    pub(crate) fn key_type(&self) -> &str {
+        &self.key_type
+    }
+
+    pub(crate) fn value_type(&self) -> &str {
+        &self.value_type
+    }
+
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         NodePtr::encode_opt(self.root, &mut out);

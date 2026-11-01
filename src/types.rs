@@ -1,13 +1,18 @@
 //! How table keys and values become bytes.
 
+use std::borrow::Cow;
+
 use crate::{Error, Result};
 
 /// A type a table can store.
 pub trait Value {
     /// What reads return, e.g. `String` for `str`.
     type Owned;
+    /// What [`Ref`](crate::Ref)s return: the stored bytes read in place,
+    /// e.g. `&str` for `str`.
+    type View<'a>;
     /// Recorded with each table so reopening it with another type fails.
-    fn type_name() -> String;
+    fn type_name() -> Cow<'static, str>;
     /// Appends the encoding of `self` to `out`.
     fn encode(&self, out: &mut Vec<u8>);
     /// Decodes bytes produced by [`encode`](Self::encode).
@@ -15,6 +20,11 @@ pub trait Value {
     /// # Errors
     /// [`Error::Corruption`] if the bytes are not a valid encoding.
     fn decode(bytes: &[u8]) -> Result<Self::Owned>;
+    /// Reads bytes produced by [`encode`](Self::encode) without copying them.
+    ///
+    /// # Errors
+    /// [`Error::Corruption`] if the bytes are not a valid encoding.
+    fn view(bytes: &[u8]) -> Result<Self::View<'_>>;
 }
 
 /// A value usable as a key.
@@ -100,7 +110,7 @@ impl<const N: usize> AsValue<[u8]> for &[u8; N] {
     }
 }
 
-const fn mismatch() -> Error {
+pub(crate) const fn mismatch() -> Error {
     Error::Corruption("stored bytes do not decode as the table's type")
 }
 
@@ -127,8 +137,12 @@ macro_rules! unsigned {
     ($($t:ty),*) => {$(
         impl Value for $t {
             type Owned = Self;
-            fn type_name() -> String {
-                stringify!($t).to_owned()
+            type View<'a> = Self;
+            fn type_name() -> Cow<'static, str> {
+                stringify!($t).into()
+            }
+            fn view(bytes: &[u8]) -> Result<Self> {
+                Self::decode(bytes)
             }
             fn encode(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_be_bytes());
@@ -147,8 +161,12 @@ macro_rules! signed {
     ($($t:ty),*) => {$(
         impl Value for $t {
             type Owned = Self;
-            fn type_name() -> String {
-                stringify!($t).to_owned()
+            type View<'a> = Self;
+            fn type_name() -> Cow<'static, str> {
+                stringify!($t).into()
+            }
+            fn view(bytes: &[u8]) -> Result<Self> {
+                Self::decode(bytes)
             }
             fn encode(&self, out: &mut Vec<u8>) {
                 let mut bytes = self.to_be_bytes();
@@ -173,10 +191,38 @@ macro_rules! signed {
 unsigned!(u8, u16, u32, u64, u128);
 signed!(i8, i16, i32, i64, i128);
 
+// Values only: floats have no total byte order to sort keys by.
+macro_rules! float {
+    ($($t:ty),*) => {$(
+        impl Value for $t {
+            type Owned = Self;
+            type View<'a> = Self;
+            fn type_name() -> Cow<'static, str> {
+                stringify!($t).into()
+            }
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            fn decode(bytes: &[u8]) -> Result<Self> {
+                bytes.try_into().map(Self::from_le_bytes).map_err(|_| mismatch())
+            }
+            fn view(bytes: &[u8]) -> Result<Self> {
+                Self::decode(bytes)
+            }
+        }
+    )*};
+}
+
+float!(f32, f64);
+
 impl Value for bool {
     type Owned = Self;
-    fn type_name() -> String {
-        "bool".to_owned()
+    type View<'a> = Self;
+    fn type_name() -> Cow<'static, str> {
+        "bool".into()
+    }
+    fn view(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes)
     }
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));
@@ -194,8 +240,12 @@ fixed_width_part!(bool, ());
 
 impl Value for () {
     type Owned = Self;
-    fn type_name() -> String {
-        "()".to_owned()
+    type View<'a> = Self;
+    fn type_name() -> Cow<'static, str> {
+        "()".into()
+    }
+    fn view(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes)
     }
     fn encode(&self, _: &mut Vec<u8>) {}
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -210,8 +260,12 @@ impl Key for () {}
 
 impl Value for [u8] {
     type Owned = Vec<u8>;
-    fn type_name() -> String {
-        "[u8]".to_owned()
+    type View<'a> = &'a [u8];
+    fn type_name() -> Cow<'static, str> {
+        "[u8]".into()
+    }
+    fn view(bytes: &[u8]) -> Result<&[u8]> {
+        Ok(bytes)
     }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
@@ -224,8 +278,12 @@ impl Key for [u8] {}
 
 impl Value for Vec<u8> {
     type Owned = Self;
-    fn type_name() -> String {
+    type View<'a> = &'a [u8];
+    fn type_name() -> Cow<'static, str> {
         <[u8]>::type_name()
+    }
+    fn view(bytes: &[u8]) -> Result<&[u8]> {
+        Ok(bytes)
     }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
@@ -238,8 +296,12 @@ impl Key for Vec<u8> {}
 
 impl Value for str {
     type Owned = String;
-    fn type_name() -> String {
-        "str".to_owned()
+    type View<'a> = &'a Self;
+    fn type_name() -> Cow<'static, str> {
+        "str".into()
+    }
+    fn view(bytes: &[u8]) -> Result<&Self> {
+        std::str::from_utf8(bytes).map_err(|_| mismatch())
     }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.as_bytes());
@@ -252,8 +314,12 @@ impl Key for str {}
 
 impl Value for String {
     type Owned = Self;
-    fn type_name() -> String {
+    type View<'a> = &'a str;
+    fn type_name() -> Cow<'static, str> {
         str::type_name()
+    }
+    fn view(bytes: &[u8]) -> Result<&str> {
+        str::view(bytes)
     }
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.as_bytes());
@@ -316,8 +382,13 @@ macro_rules! tuple {
     ($($t:ident $i:tt),+) => {
         impl<$($t: KeyPart),+> Value for ($($t,)+) {
             type Owned = ($($t::Owned,)+);
-            fn type_name() -> String {
-                format!("({})", [$($t::type_name()),+].join(","))
+            // Parts may hold escaped bytes, so they cannot be borrowed.
+            type View<'a> = Self::Owned;
+            fn type_name() -> Cow<'static, str> {
+                format!("({})", [$($t::type_name()),+].join(",")).into()
+            }
+            fn view(bytes: &[u8]) -> Result<Self::Owned> {
+                Self::decode(bytes)
             }
             fn encode(&self, out: &mut Vec<u8>) {
                 self.encode_part(out);

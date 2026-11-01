@@ -1,17 +1,19 @@
 //! The write transaction.
 
 use std::{
+    borrow::Cow,
     cell::{Ref, RefCell, RefMut},
     fmt, mem,
     sync::Arc,
 };
 
 use crate::{
-    Error, Key, Result, TableMut, Value,
+    Error, Key, Result, TableDef, TableMut, Value,
     blob::{self, ExtentWriter},
-    btree::{self, Node, Source, WriteSet, max_entry},
+    btree::{self, Node, Source, WriteSet, max_entry, max_inline},
     catalog::TableMeta,
     db::{Inner, WriterState},
+    num::{mul, to_u64},
     pager::{NodePtr, Pager},
 };
 
@@ -143,6 +145,17 @@ impl WriteTxn {
         Ok(TableMut::new(self, index))
     }
 
+    /// Opens the table `def` declares, creating it if needed.
+    ///
+    /// # Errors
+    /// As for [`table`](Self::table).
+    pub fn open<K: Key + ?Sized, V: Value + ?Sized>(
+        &self,
+        def: TableDef<K, V>,
+    ) -> Result<TableMut<'_, K, V>> {
+        self.table(def.name())
+    }
+
     /// Deletes table `name` and everything in it; returns whether it existed.
     /// Handles to it fail with [`Error::TableNotFound`] from then on.
     ///
@@ -203,7 +216,7 @@ impl WriteTxn {
             .map_err(|_| Error::Corruption("transaction state borrowed re-entrantly"))
     }
 
-    fn open_table(&self, name: &str, key_type: &str, value_type: &str) -> Result<usize> {
+    pub(crate) fn open_table(&self, name: &str, key_type: &str, value_type: &str) -> Result<usize> {
         let mut st = self.st_mut()?;
         st.check_failed()?;
         if let Some(i) = st.position(name) {
@@ -233,6 +246,20 @@ impl WriteTxn {
             generation: 0,
         });
         Ok(st.tables.len().saturating_sub(1))
+    }
+
+    /// Bytes in the file, and those that hold nothing live.
+    pub(crate) fn space(&self) -> Result<(u64, u64)> {
+        let pager = &self.db.pager;
+        let page_size = to_u64(pager.page_size());
+        let st = self.st()?;
+        let file = pager.io().size()?;
+        let live_end = mul(st.ws.alloc.next_page(), page_size)?;
+        let unused: u64 = st.ws.alloc.unused().map(|(_, pages)| pages).sum();
+        let free = file
+            .saturating_sub(live_end)
+            .saturating_add(mul(unused, page_size)?);
+        Ok((file, free))
     }
 
     /// The table's root and generation, read together.
@@ -298,16 +325,16 @@ impl WriteTxn {
 
     /// Turns a value encoded inline into its stored form: unchanged if it
     /// fits a leaf, else written out as a blob.
-    pub(crate) fn store_value(&self, inline: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) fn store_value<'a>(&self, inline: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         let pager = &self.db.pager;
         let value = inline.get(1..).unwrap_or_default();
-        if value.len() < max_entry(pager.page_size()) {
-            return Ok(inline);
+        if value.len() < max_inline(pager.page_size()) {
+            return Ok(inline.into());
         }
         self.st_mut()?.mutate(|st| {
             let mut writer = ExtentWriter::new();
             writer.write(pager, &mut st.ws, value)?;
-            writer.finish(pager, &mut st.ws)
+            writer.finish(pager, &mut st.ws).map(Into::into)
         })
     }
 
