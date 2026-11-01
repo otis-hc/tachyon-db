@@ -15,12 +15,16 @@ impl WriteTxn {
     /// [`Durability::Immediate`], durable.
     ///
     /// # Errors
-    /// I/O failures. A failure after writing begins poisons the database:
+    /// [`Error::BlobWriterOpen`] if a writer was leaked instead of dropped,
+    /// or I/O failures. A failure after writing begins poisons the database:
     /// reopen it to recover the last committed state.
     pub fn commit(mut self) -> Result<()> {
         let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
         st.check_failed()?;
+        if st.blob_open {
+            return Err(Error::BlobWriterOpen);
+        }
         if !st.ws.modified {
             return Ok(());
         }

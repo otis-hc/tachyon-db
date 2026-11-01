@@ -152,8 +152,11 @@ impl Node {
     pub(crate) fn join(left: &Self, sep: &[u8], right: &Self) -> Result<Self> {
         Ok(match (left, right) {
             (Self::Leaf(l), Self::Leaf(r)) => {
-                let mut leaf = l.clone();
-                for (k, v) in r.entries() {
+                let mut leaf = Entries::with_capacity(
+                    l.len().saturating_add(r.len()),
+                    l.live.saturating_add(r.live),
+                );
+                for (k, v) in l.entries().chain(r.entries()) {
                     leaf.insert(leaf.len(), k, v)?;
                 }
                 Self::Leaf(leaf)
@@ -186,6 +189,22 @@ impl Node {
 
     pub(crate) const fn is_leaf(&self) -> bool {
         matches!(self, Self::Leaf(_))
+    }
+
+    /// Key `i` of a leaf.
+    pub(crate) fn key(&self, i: usize) -> &[u8] {
+        match self {
+            Self::Leaf(leaf) => leaf.key(i),
+            Self::Branch(_) => &[],
+        }
+    }
+
+    /// Value `i` of a leaf.
+    pub(crate) fn value(&self, i: usize) -> &[u8] {
+        match self {
+            Self::Leaf(leaf) => leaf.value(i),
+            Self::Branch(_) => &[],
+        }
     }
 
     /// Whether this is a leaf ending in `key`.
@@ -273,7 +292,7 @@ fn head(key: &[u8]) -> u64 {
 /// Sorted entries whose bytes live in one arena: for a branch read from
 /// disk, the page buffer itself; for a leaf, its keys and values expanded.
 /// Leaves hold entries; branches hold their keys here with empty values.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Entries {
     arena: Vec<u8>,
     slots: Vec<Slot>,
@@ -291,7 +310,35 @@ fn entry(arena: &[u8], s: Slot) -> (&[u8], &[u8]) {
         .unwrap_or_default()
 }
 
+impl Clone for Entries {
+    /// Keeps room for a few changes, as copies are made to be changed: an
+    /// exact fit would be copied again by the first one.
+    fn clone(&self) -> Self {
+        let mut arena = Vec::with_capacity(with_slack(self.arena.len()));
+        arena.extend_from_slice(&self.arena);
+        let mut slots = Vec::with_capacity(with_slack(self.slots.len()));
+        slots.extend_from_slice(&self.slots);
+        Self {
+            arena,
+            slots,
+            ..*self
+        }
+    }
+}
+
+const fn with_slack(len: usize) -> usize {
+    len.saturating_add(len >> 2)
+}
+
 impl Entries {
+    fn with_capacity(entries: usize, bytes: usize) -> Self {
+        Self {
+            arena: Vec::with_capacity(with_slack(bytes)),
+            slots: Vec::with_capacity(with_slack(entries)),
+            ..Self::default()
+        }
+    }
+
     /// Keys listed by length from `table` on, followed by their bytes.
     fn decode_keys(page: Vec<u8>, table: usize, count: usize) -> Result<Self> {
         let table_end = KEY_LEN
@@ -575,12 +622,19 @@ impl Entries {
     }
 
     fn split(&self, counts: &[usize]) -> Result<Vec<Self>> {
-        let mut entries = self.entries();
+        let mut slots = self.slots.as_slice();
         counts
             .iter()
             .map(|&n| {
-                let mut part = Self::default();
-                for (k, v) in entries.by_ref().take(n) {
+                let (taken, rest) = slots.split_at_checked(n).ok_or_else(corrupt)?;
+                slots = rest;
+                let bytes = taken
+                    .iter()
+                    .map(|s| usize::from(s.klen).saturating_add(usize::from(s.vlen)))
+                    .sum();
+                let mut part = Self::with_capacity(n, bytes);
+                for &slot in taken {
+                    let (k, v) = entry(&self.arena, slot);
                     part.insert(part.len(), k, v)?;
                 }
                 Ok(part)
@@ -730,7 +784,7 @@ mod tests {
     #[test]
     fn leaves_round_trip_with_exact_sizes() {
         const PAGE: usize = 4096;
-        for _ in 0..if cfg!(miri) { 3 } else { 2000 } {
+        for _ in 0..2000 {
             let leaf = Node::Leaf(random_leaf(PAGE));
             let Node::Leaf(entries) = &leaf else {
                 unreachable_leaf();
@@ -760,7 +814,7 @@ mod tests {
     /// spill the remainder into a nearly empty third, on almost every split.
     #[test]
     fn pack_uses_the_fewest_parts() {
-        for _ in 0..if cfg!(miri) { 5 } else { 5000 } {
+        for _ in 0..5000 {
             let sizes: Vec<usize> = (0..rand::random_range(20..80))
                 .map(|_| rand::random_range(90..110))
                 .collect();
@@ -781,7 +835,7 @@ mod tests {
     #[test]
     fn split_parts_fit() {
         const PAGE: usize = 4096;
-        for _ in 0..if cfg!(miri) { 3 } else { 1000 } {
+        for _ in 0..1000 {
             let (a, b) = (random_leaf(PAGE), random_leaf(PAGE));
             let (a, b) = if a.last_key() < b.key(0) {
                 (a, b)
@@ -804,7 +858,7 @@ mod tests {
     /// prefix of `right`, including for long shared prefixes.
     #[test]
     fn separator_splits_between() {
-        for _ in 0..if cfg!(miri) { 50 } else { 2000 } {
+        for _ in 0..2000 {
             let shared: Vec<u8> = (0..rand::random_range(0..64))
                 .map(|_| rand::random_range(0..3))
                 .collect();

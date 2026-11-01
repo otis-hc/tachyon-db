@@ -15,7 +15,7 @@ use std::sync::{
 use super::PageMap;
 use crate::{
     btree::Node,
-    num::{read, to_u64, write},
+    num::{Padded, read, to_u64, write},
 };
 
 const MAX_SHARDS: usize = 16;
@@ -23,7 +23,7 @@ const MAX_SHARDS: usize = 16;
 const MIN_SHARD_NODES: usize = 8;
 
 pub(crate) struct Cache {
-    shards: Box<[RwLock<Shard>]>,
+    shards: Box<[Padded<RwLock<Shard>>]>,
     /// Page id bits that pick a shard.
     mask: u64,
 }
@@ -55,14 +55,15 @@ impl Cache {
         let per_shard = budget.checked_div(count).unwrap_or(0);
         Self {
             shards: (0..count)
-                .map(|_| RwLock::new(Shard::new(per_shard)))
+                .map(|_| Padded(RwLock::new(Shard::new(per_shard))))
                 .collect(),
             mask: to_u64(count.saturating_sub(1)),
         }
     }
 
     fn shard(&self, page: u64) -> Option<&RwLock<Shard>> {
-        self.shards.get(usize::try_from(page & self.mask).ok()?)
+        let shard = self.shards.get(usize::try_from(page & self.mask).ok()?)?;
+        Some(&shard.0)
     }
 
     pub(crate) fn get(&self, page: u64, crc: u32) -> Option<Arc<Node>> {

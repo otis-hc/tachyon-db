@@ -71,7 +71,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
             with_buf(&VALUE_BUF, |inline| {
                 inline.push(blob::INLINE);
                 value.encode_into(inline);
-                let stored = self.txn.store_value(inline)?;
+                let stored = self.txn.store_value(self.index, inline)?;
                 self.txn.put(self.index, key, &stored)
             })
         })
@@ -192,7 +192,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         };
         let item = decode_entry::<K, V>(self.src(), &entry)?;
         let key = entry.key().to_vec();
-        drop(entry);
+        // Unshared, the nodes can be changed in place.
+        drop((entry, entries));
         self.txn.delete(self.index, &key)?;
         Ok(Some(item))
     }
@@ -287,7 +288,7 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
     pub fn writer(&mut self, key: impl AsValue<K>) -> Result<BlobWriter<'_>> {
         let key = encode_arg(key);
         self.txn.check_key(&key)?;
-        self.txn.blob_start()?;
+        self.txn.blob_start(self.index)?;
         Ok(BlobWriter {
             txn: self.txn,
             index: self.index,

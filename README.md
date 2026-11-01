@@ -99,10 +99,9 @@ changing them fails with `TypeMismatch` instead of misreading data.
 
 | Feature | Default | What |
 |---|---|---|
-| `uring` | yes | io_uring for commit writes on Linux; falls back to `std` I/O when the kernel refuses it (seccomp on Android, Docker) |
 | `tokio` | no | `AsyncDb`: transactions on tokio's blocking pool |
 
-Without `uring` the crate contains no `unsafe` code.
+The crate contains no `unsafe` code: `lib.rs` forbids it.
 
 ## Disk space
 
@@ -133,13 +132,6 @@ writes a packed copy into an empty database.
 - Pages freed by a transaction are reused only after every reader has
   moved past it and it is durable.
 
-## Development
-
-```sh
-scripts/check.sh   # fmt, clippy (all feature sets, Android, iOS, Windows), tests
-scripts/miri.sh    # the engine under Miri
-```
-
 ## Benchmarks
 
 `cargo bench --bench compare` runs the same workloads on tachyon-db,
@@ -153,12 +145,12 @@ One run on a 4-core VM (reads are in place for tachyon-db and redb):
 
 | | tachyon-db | SQLite | redb |
 |---|---|---|---|
-| `get` | 0.55-0.60 us | 2.9 us | 0.92 us |
-| `scan_1000` | 53 us | 125 us | 85 us |
-| 1 field of a record | 0.53 us | 2.7 us | 0.83 us |
-| 1 field over 1000 records | 66 us | 93 us | 84 us |
-| 1000-row commit | 21 ms | 27-37 ms | 19-65 ms |
-| 1-row commit | 3.9 ms | 7-9 ms | 3.6-4.7 ms |
+| `get` | 0.64 us | 3.0 us | 1.05 us |
+| `scan_1000` | 44 us | 131 us | 91 us |
+| 1 field of a record | 0.59 us | 3.0 us | 0.92 us |
+| 1 field over 1000 records | 55 us | 102 us | 98 us |
+| 1000-row commit | 23 ms | 26 ms | 21 ms |
+| 1-row commit | 2.2 ms | 5.2 ms | 1.9 ms |
 
 The redb record rows store tachyon-db's own record bytes, so they compare the
 engines; SQLite stores real columns.

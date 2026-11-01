@@ -21,12 +21,9 @@ pub struct Range<'t, K: Key + ?Sized, V: Value + ?Sized> {
     root: Option<NodePtr>,
     start: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
-    /// Each end seeks on first use.
+    /// Each end seeks on first use; iteration stops where they meet.
     front: Option<Cursor>,
     back: Option<Cursor>,
-    /// Last entries yielded from each end; iteration stops where they meet.
-    last_front: Option<Entry>,
-    last_back: Option<Entry>,
     /// In a write transaction: the table's handle index and generation.
     watched: Option<(usize, u64)>,
     error: Option<Error>,
@@ -62,8 +59,6 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
             end,
             front: None,
             back: None,
-            last_front: None,
-            last_back: None,
             watched: None,
             error,
             done: false,
@@ -118,41 +113,29 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
     fn advance(&mut self, forward: bool) -> Result<Option<Entry>> {
         let src = self.src;
         let entry = if forward {
-            let mut cursor = match self.front.take() {
+            let cursor = match &mut self.front {
                 Some(cursor) => cursor,
-                None => Cursor::front(src, self.root, self.start.as_ref().map(Vec::as_slice))?,
+                unset => unset.insert(Cursor::front(src, self.root, as_slice(&self.start))?),
             };
-            let entry = cursor.next(src)?;
-            self.front = Some(cursor);
-            entry
+            cursor.next(src)?
         } else {
-            let mut cursor = match self.back.take() {
+            let cursor = match &mut self.back {
                 Some(cursor) => cursor,
-                None => Cursor::back(src, self.root, self.end.as_ref().map(Vec::as_slice))?,
+                unset => unset.insert(Cursor::back(src, self.root, as_slice(&self.end))?),
             };
-            let entry = cursor.prev(src)?;
-            self.back = Some(cursor);
-            entry
+            cursor.prev(src)?
         };
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let key = entry.key();
-        let within = if forward {
-            before_end(&self.end, key) && self.last_back.as_ref().is_none_or(|b| key < b.key())
-        } else {
-            after_start(&self.start, key) && self.last_front.as_ref().is_none_or(|f| key > f.key())
-        };
-        if !within {
-            return Ok(None);
-        }
-        let last = if forward {
-            &mut self.last_front
-        } else {
-            &mut self.last_back
-        };
-        *last = Some(entry.clone());
-        Ok(Some(entry))
+        let within = entry.as_ref().is_some_and(|entry| {
+            let key = entry.key();
+            if forward {
+                let back = self.back.as_ref().and_then(Cursor::last_prev);
+                before_end(&self.end, key) && back.is_none_or(|b| key < b)
+            } else {
+                let front = self.front.as_ref().and_then(Cursor::last_next);
+                after_start(&self.start, key) && front.is_none_or(|f| key > f)
+            }
+        });
+        Ok(entry.filter(|_| within))
     }
 
     fn decode(&mut self, entry: Result<Option<Entry>>) -> Option<Result<(K::Owned, V::Owned)>> {
@@ -162,6 +145,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
         }
         item.transpose()
     }
+}
+
+fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    bound.as_ref().map(Vec::as_slice)
 }
 
 fn before_end(end: &Bound<Vec<u8>>, key: &[u8]) -> bool {

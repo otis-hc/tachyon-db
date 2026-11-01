@@ -13,7 +13,6 @@ pub(crate) fn random_value() -> Vec<u8> {
     let len = match rand::random_range(0..100) {
         0..85 => rand::random_range(0..64),
         85..98 => rand::random_range(64..5000),
-        _ if cfg!(miri) => rand::random_range(5000..20_000),
         _ => rand::random_range(5000..600_000),
     };
     let mut value = vec![0; len];

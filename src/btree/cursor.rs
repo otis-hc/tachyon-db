@@ -22,17 +22,11 @@ impl Entry {
     }
 
     pub(crate) fn key(&self) -> &[u8] {
-        match &*self.node {
-            Node::Leaf(leaf) => leaf.key(self.index),
-            Node::Branch(_) => &[],
-        }
+        self.node.key(self.index)
     }
 
     pub(crate) fn value(&self) -> &[u8] {
-        match &*self.node {
-            Node::Leaf(leaf) => leaf.value(self.index),
-            Node::Branch(_) => &[],
-        }
+        self.node.value(self.index)
     }
 }
 
@@ -81,6 +75,18 @@ impl Cursor {
             })?;
         }
         Ok(cursor)
+    }
+
+    /// The key `next` last yielded, on a cursor that has yielded one.
+    pub(crate) fn last_next(&self) -> Option<&[u8]> {
+        let (node, index) = self.stack.last()?;
+        Some(node.key(index.checked_sub(1)?))
+    }
+
+    /// The key `prev` last yielded, on a cursor that has yielded one.
+    pub(crate) fn last_prev(&self) -> Option<&[u8]> {
+        let (node, index) = self.stack.last()?;
+        Some(node.key(*index))
     }
 
     pub(crate) fn next<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {

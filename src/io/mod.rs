@@ -4,8 +4,6 @@
 mod memory;
 #[cfg(any(unix, windows))]
 mod posix;
-#[cfg(all(feature = "uring", target_os = "linux"))]
-mod uring;
 
 use std::{fmt, io};
 
@@ -14,8 +12,6 @@ pub use memory::Memory;
 pub use posix::Posix;
 #[cfg(unix)]
 pub(crate) use posix::sync_parent_dir;
-#[cfg(all(feature = "uring", target_os = "linux"))]
-pub use uring::Uring;
 
 /// One positional write. It owns its buffer so a backend can keep it in
 /// flight without borrowing from the caller.
@@ -59,28 +55,4 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
 
     /// Short name for diagnostics, such as `"posix"`.
     fn name(&self) -> &'static str;
-}
-
-/// Opens `path` with the backend `mode` asks for.
-#[cfg(any(unix, windows))]
-pub(crate) fn open(path: &std::path::Path, mode: crate::IoMode) -> io::Result<Box<dyn IoBackend>> {
-    let file = posix::open_locked(path)?;
-    #[cfg(all(feature = "uring", target_os = "linux"))]
-    if mode != crate::IoMode::Posix {
-        // Seccomp filters (Android, Docker) and the io_uring_disabled
-        // sysctl surface here as ENOSYS or EPERM.
-        match uring::ring() {
-            Ok(ring) => return Ok(Box::new(Uring::new(file, ring))),
-            Err(e) if mode == crate::IoMode::Uring => return Err(e),
-            Err(_) => {}
-        }
-    }
-    #[cfg(not(all(feature = "uring", target_os = "linux")))]
-    if mode == crate::IoMode::Uring {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "io_uring needs Linux and the `uring` feature",
-        ));
-    }
-    Ok(Box::new(Posix::from_file(file)))
 }

@@ -1,7 +1,6 @@
 //! Reads in place allocate nothing, measured by counting every allocation
-//! this thread makes. Not run under Miri: it needs the system allocator.
+//! this thread makes.
 
-#![cfg(not(miri))]
 #![allow(
     clippy::unwrap_used,
     clippy::arithmetic_side_effects,

@@ -6,7 +6,7 @@ mod read;
 mod write;
 
 pub use read::ReadTxn;
-pub(crate) use read::Snapshot;
+pub(crate) use read::{Published, Snapshot};
 pub use write::WriteTxn;
 
 use crate::{Error, Result, btree, btree::Source, pager::NodePtr};

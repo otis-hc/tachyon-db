@@ -117,8 +117,8 @@ fn check_view(view: UserRef<'_>, user: &User) {
 #[test]
 fn records_round_trip_through_a_table() {
     let db = Db::in_memory(Options::default()).unwrap();
-    let scale = if cfg!(miri) { 1 } else { 40 };
-    let longest = [4, 40, 100, if cfg!(miri) { 300 } else { 30_000 }];
+    let scale = 40;
+    let longest = [4, 40, 100, 30_000];
     let users: Vec<User> = (0..64 * scale)
         .map(|_| random_user(longest[rand::random_range(0..longest.len())]))
         .collect();
@@ -197,7 +197,7 @@ fn a_changed_record_does_not_open() {
 /// Damaged bytes yield errors or wrong values, never panics.
 #[test]
 fn damaged_records_do_not_panic() {
-    let rounds = if cfg!(miri) { 40 } else { 20_000 };
+    let rounds = 20_000;
     for _ in 0..rounds {
         let mut bytes = Vec::new();
         random_user(20).encode(&mut bytes);

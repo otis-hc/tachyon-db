@@ -435,7 +435,7 @@ mod tests {
                 .collect();
             (s, rand::random_range(-2..2i32), rand::random::<bool>())
         };
-        for _ in 0..if cfg!(miri) { 50 } else { 5000 } {
+        for _ in 0..5000 {
             let (a, b) = (random(), random());
             assert_eq!(encoded(&a).cmp(&encoded(&b)), a.cmp(&b), "{a:?} vs {b:?}");
             assert_eq!(<(String, i32, bool)>::decode(&encoded(&a)).unwrap(), a);

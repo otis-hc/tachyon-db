@@ -26,6 +26,7 @@
 //! # }
 //! ```
 
+#![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(
     test,
     allow(
@@ -62,7 +63,7 @@ pub use async_db::AsyncDb;
 pub use blob::BlobReader;
 pub use db::{Db, Stats};
 pub use error::{Error, Result};
-pub use options::{Durability, IoMode, Options};
+pub use options::{Durability, Options};
 pub use record::{Field, List};
 pub use table::{BlobWriter, Range, Ref, Refs, Table, TableDef, TableMut};
 pub use txn::{ReadTxn, WriteTxn};

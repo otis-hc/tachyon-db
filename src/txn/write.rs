@@ -37,7 +37,7 @@ pub(super) struct TxState {
     /// A mutation failed part-way, so the transaction cannot commit.
     failed: bool,
     /// Other mutations would break the writer's contiguous extents.
-    blob_open: bool,
+    pub(super) blob_open: bool,
 }
 
 pub(super) struct OpenTable {
@@ -232,6 +232,7 @@ impl WriteTxn {
             self.check_key(name.as_bytes())?;
             let meta = TableMeta::new(key_type, value_type);
             let encoded = meta.encode()?;
+            self.check_key(&encoded)?;
             st.mutate(|st| {
                 let TxState { ws, catalog, .. } = st;
                 btree::insert(&self.db.pager, ws, catalog, name.as_bytes(), &encoded).map(drop)
@@ -325,8 +326,10 @@ impl WriteTxn {
 
     /// Turns a value encoded inline into its stored form: unchanged if it
     /// fits a leaf, else written out as a blob.
-    pub(crate) fn store_value<'a>(&self, inline: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    pub(crate) fn store_value<'a>(&self, index: usize, inline: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         let pager = &self.db.pager;
+        // Checked first: `put` failing later would strand the blob's pages.
+        self.st()?.table(index)?;
         let value = inline.get(1..).unwrap_or_default();
         if value.len() < max_inline(pager.page_size()) {
             return Ok(inline.into());
@@ -338,9 +341,10 @@ impl WriteTxn {
         })
     }
 
-    pub(crate) fn blob_start(&self) -> Result<()> {
+    pub(crate) fn blob_start(&self, index: usize) -> Result<()> {
         let mut st = self.st_mut()?;
         st.check_failed()?;
+        st.table(index)?;
         if st.blob_open {
             return Err(Error::BlobWriterOpen);
         }

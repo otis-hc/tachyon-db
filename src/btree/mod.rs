@@ -50,6 +50,11 @@ pub(crate) trait Source {
     fn pager(&self) -> &Pager;
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>>;
 
+    /// `ptr`'s node, if it can be borrowed without touching shared state.
+    fn pinned(&self, _ptr: &NodePtr) -> Option<&Arc<Node>> {
+        None
+    }
+
     /// A write transaction's change counter for a table; see [`Range`](crate::Range).
     fn table_generation(&self, _index: usize) -> Option<u64> {
         None
@@ -61,14 +66,30 @@ pub(crate) fn get<S: Source + ?Sized>(
     root: Option<NodePtr>,
     key: &[u8],
 ) -> Result<Option<Entry>> {
+    find(src, root, key, Entry::new)
+}
+
+/// Runs `found` on the leaf holding `key` and its position there.
+pub(crate) fn find<S: Source + ?Sized, T>(
+    src: &S,
+    root: Option<NodePtr>,
+    key: &[u8],
+    found: impl FnOnce(&Arc<Node>, usize) -> T,
+) -> Result<Option<T>> {
     let Some(mut ptr) = root else {
         return Ok(None);
     };
     for _ in 0..MAX_DEPTH {
-        let node = src.node(&ptr)?;
-        match &*node {
+        let loaded;
+        let node = if let Some(node) = src.pinned(&ptr) {
+            node
+        } else {
+            loaded = src.node(&ptr)?;
+            &loaded
+        };
+        match &**node {
             Node::Branch(branch) => ptr = branch.child(branch.child_index(key))?,
-            Node::Leaf(leaf) => return Ok(leaf.search(key).ok().map(|i| Entry::new(&node, i))),
+            Node::Leaf(leaf) => return Ok(leaf.search(key).ok().map(|i| found(node, i))),
         }
     }
     Err(too_deep())

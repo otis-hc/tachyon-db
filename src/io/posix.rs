@@ -20,29 +20,21 @@ impl Posix {
     /// # Errors
     /// I/O failures, or [`io::ErrorKind::WouldBlock`] if the file is locked.
     pub fn open(path: &Path) -> io::Result<Self> {
-        open_locked(path).map(Self::from_file)
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "database file is locked by another handle",
+            ),
+            TryLockError::Error(e) => e,
+        })?;
+        Ok(Self { file })
     }
-
-    pub(crate) const fn from_file(file: File) -> Self {
-        Self { file }
-    }
-}
-
-pub(crate) fn open_locked(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "database file is locked by another handle",
-        ),
-        TryLockError::Error(e) => e,
-    })?;
-    Ok(file)
 }
 
 /// Makes a newly created file's directory entry durable.
@@ -80,12 +72,12 @@ impl IoBackend for Posix {
 }
 
 #[cfg(unix)]
-pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
 #[cfg(unix)]
-pub(crate) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
 }
 

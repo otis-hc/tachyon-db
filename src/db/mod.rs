@@ -15,11 +15,12 @@ use crate::{
     Durability, Error, Options, ReadTxn, Result, WriteTxn,
     alloc::Allocator,
     io::{IoBackend, Memory, PageWrite},
-    num::{lock, mul, read, to_u64, to_usize, write},
+    num::{Padded, lock, mul, read, to_u64, to_usize, write},
     pager::{
         Meta, Pager,
         meta::{self, HEADER_LEN, MAX_PAGE_SIZE, META_LEN, MIN_PAGE_SIZE, meta_page},
     },
+    txn::Published,
 };
 
 /// An open database. Cheap to clone; clones share everything.
@@ -39,10 +40,10 @@ pub(crate) struct Inner {
     writer_free: Condvar,
     /// The latest committed state. Readers clone it, so starting one takes
     /// no lock shared with ending one.
-    latest: RwLock<Arc<Meta>>,
+    latest: Padded<RwLock<Arc<Published>>>,
     /// Every state published since the writer last looked; those still
     /// referenced are pinned by readers (or are `latest`).
-    published: Mutex<Vec<Weak<Meta>>>,
+    published: Mutex<Vec<Weak<Published>>>,
     poisoned: AtomicBool,
 }
 
@@ -81,7 +82,7 @@ impl Db {
     /// file that is not a tachyon-db database.
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
-        let io = crate::io::open(path.as_ref(), options.io)?;
+        let io = Box::new(crate::io::Posix::open(path.as_ref())?);
         let (db, created) = Self::with_backend(io, options)?;
         // Without this a power loss can drop the new file's directory entry.
         // NTFS journals directory entries itself.
@@ -213,7 +214,7 @@ impl Db {
         self.begin_write()?.check_integrity()
     }
 
-    /// The I/O backend in use, such as `"io_uring"`.
+    /// The I/O backend in use, such as `"posix"`.
     #[must_use]
     pub fn backend_name(&self) -> &'static str {
         self.inner.pager.io().name()
@@ -256,9 +257,10 @@ fn unfinished(io: &dyn IoBackend) -> Result<bool> {
         return Ok(false);
     }
     let mut header = [0; HEADER_LEN];
-    if size >= to_u64(HEADER_LEN) {
-        io.read_at(0, &mut header)?;
-    }
+    let head = header
+        .get_mut(..to_usize(size.min(to_u64(HEADER_LEN)))?)
+        .unwrap_or_default();
+    io.read_at(0, head)?;
     if header != [0; HEADER_LEN] {
         return Ok(false);
     }
@@ -281,12 +283,12 @@ fn unfinished(io: &dyn IoBackend) -> Result<bool> {
 
 impl Inner {
     fn new(pager: Pager, options: Options, state: WriterState) -> Self {
-        let latest = Arc::new(state.meta);
+        let latest = Arc::new(Published::new(state.meta));
         Self {
             pager,
             options,
             published: Mutex::new(vec![Arc::downgrade(&latest)]),
-            latest: RwLock::new(latest),
+            latest: Padded(RwLock::new(latest)),
             writer: Mutex::new(Some(state)),
             writer_free: Condvar::new(),
             poisoned: AtomicBool::new(false),
@@ -294,8 +296,8 @@ impl Inner {
     }
 
     /// The latest committed state, pinned until the returned `Arc` drops.
-    pub(crate) fn pin_latest(&self) -> Arc<Meta> {
-        Arc::clone(&read(&self.latest))
+    pub(crate) fn pin_latest(&self) -> Arc<Published> {
+        Arc::clone(&read(&self.latest.0))
     }
 
     /// Oldest state still pinned. `latest` counts, being at least as new
@@ -307,14 +309,14 @@ impl Inner {
         published.retain(|m| m.strong_count() > 0);
         published
             .iter()
-            .filter_map(|m| Some(m.upgrade()?.txn))
+            .filter_map(|m| Some(m.upgrade()?.meta.txn))
             .min()
     }
 
     pub(crate) fn publish(&self, meta: Meta) {
-        let meta = Arc::new(meta);
+        let meta = Arc::new(Published::new(meta));
         lock(&self.published).push(Arc::downgrade(&meta));
-        *write(&self.latest) = meta;
+        *write(&self.latest.0) = meta;
     }
 
     /// Takes the writer state, waiting for it if `wait`, else `None` if busy.
@@ -343,6 +345,9 @@ impl Inner {
     }
 
     pub(crate) fn poison(&self) {
+        // Under the lock, or a writer between its check and its wait would
+        // miss the wakeup.
+        let _slot = lock(&self.writer);
         self.poisoned.store(true, Ordering::Release);
         self.writer_free.notify_all();
     }

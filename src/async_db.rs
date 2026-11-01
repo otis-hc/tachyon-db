@@ -1,9 +1,7 @@
 //! Async access for tokio servers.
 //!
 //! Transactions run on tokio's blocking pool, so a slow disk never stalls
-//! the reactor. `io_uring` stays inside the engine as synchronous batches;
-//! a ring-driven runtime such as `tokio-uring` would not run on the standard
-//! multi-threaded runtime web frameworks use.
+//! the reactor.
 
 use std::{io, path::PathBuf};
 

@@ -4,6 +4,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockW
 
 use crate::{Error, Result};
 
+/// Keeps a value that threads write off the cache lines of its neighbours,
+/// which readers would otherwise keep losing. Two lines, as CPUs fetch pairs.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+pub(crate) struct Padded<T>(pub(crate) T);
+
 pub(crate) const fn overflow() -> Error {
     Error::Corruption("size out of range")
 }

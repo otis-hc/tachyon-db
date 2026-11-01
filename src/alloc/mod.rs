@@ -429,7 +429,7 @@ mod tests {
         let mut alloc = Allocator::new(FIRST_DATA_PAGE);
         let mut model = vec![Page::Used; first];
         let (mut persisted, mut committed) = (Vec::new(), (state(&alloc), model.clone()));
-        let steps = if cfg!(miri) { 150 } else { 2000 };
+        let steps = 2000;
         for txn in 1..steps {
             match rand::random_range(0..12) {
                 0..4 => {

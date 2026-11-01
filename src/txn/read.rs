@@ -1,14 +1,44 @@
 //! Read transactions: a pinned committed state.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use crate::{
     Error, Key, Result, Table, TableDef, Value,
     btree::{self, Node, Source},
     catalog::TableMeta,
     db::Inner,
+    num::to_u64,
     pager::{Meta, NodePtr, Pager},
 };
+
+/// Slots of [`Published::top`]; enough for a tree's upper levels.
+const TOP_SLOTS: usize = 64;
+
+/// A committed state, as readers share it.
+pub(crate) struct Published {
+    pub(crate) meta: Meta,
+    /// Upper tree nodes of this state, filled by the first reader of each.
+    /// Every lookup passes through them, and borrowing one from here costs
+    /// none of the shared-line traffic a cache hit does.
+    top: [OnceLock<(NodePtr, Arc<Node>)>; TOP_SLOTS],
+}
+
+impl Published {
+    pub(crate) const fn new(meta: Meta) -> Self {
+        Self {
+            meta,
+            top: [const { OnceLock::new() }; TOP_SLOTS],
+        }
+    }
+
+    fn slot(&self, page: u64) -> Option<&OnceLock<(NodePtr, Arc<Node>)>> {
+        let index = usize::try_from(page & to_u64(TOP_SLOTS.saturating_sub(1))).ok()?;
+        self.top.get(index)
+    }
+}
 
 /// A committed state kept alive, and its pages kept from reuse, until the
 /// last clone drops it.
@@ -16,7 +46,7 @@ use crate::{
 pub(crate) struct Snapshot {
     pub(crate) db: Arc<Inner>,
     /// Shared with the database, which sees it pinned while clones live.
-    pub(crate) meta: Arc<Meta>,
+    pub(crate) published: Arc<Published>,
 }
 
 /// A consistent, read-only view of the database as of its start.
@@ -33,7 +63,7 @@ impl ReadTxn {
         Self {
             snapshot: Snapshot {
                 db: Arc::clone(db),
-                meta: db.pin_latest(),
+                published: db.pin_latest(),
             },
         }
     }
@@ -44,9 +74,11 @@ impl ReadTxn {
     /// [`Error::TableNotFound`], or [`Error::TypeMismatch`] if it was created
     /// with other key or value types.
     pub fn table<K: Key + ?Sized, V: Value + ?Sized>(&self, name: &str) -> Result<Table<'_, K, V>> {
-        let entry = btree::get(self, self.snapshot.meta.catalog, name.as_bytes())?
-            .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
-        let (root, len) = TableMeta::open(entry.value(), name, &K::type_name(), &V::type_name())?;
+        let catalog = self.snapshot.published.meta.catalog;
+        let (root, len) = btree::find(self, catalog, name.as_bytes(), |leaf, i| {
+            TableMeta::open(leaf.value(i), name, &K::type_name(), &V::type_name())
+        })?
+        .ok_or_else(|| Error::TableNotFound(name.to_owned()))??;
         Ok(Table::new(self, root, len))
     }
 
@@ -66,11 +98,11 @@ impl ReadTxn {
     /// # Errors
     /// I/O failures or corruption.
     pub fn list_tables(&self) -> Result<Vec<String>> {
-        super::list_tables(self, self.snapshot.meta.catalog)
+        super::list_tables(self, self.snapshot.published.meta.catalog)
     }
 
     pub(crate) fn catalog(&self) -> Option<NodePtr> {
-        self.snapshot.meta.catalog
+        self.snapshot.published.meta.catalog
     }
 
     pub(crate) const fn snapshot(&self) -> &Snapshot {
@@ -84,14 +116,27 @@ impl Source for ReadTxn {
     }
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        self.snapshot.db.pager.node(ptr)
+        let node = self.snapshot.db.pager.node(ptr)?;
+        let published = &self.snapshot.published;
+        if (!node.is_leaf() || published.meta.catalog.is_some_and(|c| c.page == ptr.page))
+            && let Some(slot) = published.slot(ptr.page)
+        {
+            // A taken slot just leaves this node to the cache.
+            slot.set((*ptr, Arc::clone(&node))).ok();
+        }
+        Ok(node)
+    }
+
+    fn pinned(&self, ptr: &NodePtr) -> Option<&Arc<Node>> {
+        let (held, node) = self.snapshot.published.slot(ptr.page)?.get()?;
+        (held.page == ptr.page && held.crc == ptr.crc).then_some(node)
     }
 }
 
 impl fmt::Debug for ReadTxn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadTxn")
-            .field("txn", &self.snapshot.meta.txn)
+            .field("txn", &self.snapshot.published.meta.txn)
             .finish_non_exhaustive()
     }
 }

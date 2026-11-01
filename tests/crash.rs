@@ -15,7 +15,7 @@ mod common;
 use common::{Model, TABLE, contents, random_key, random_op, random_value};
 use tachyon_db::{Db, Durability, Options, io::Memory};
 
-const ROUNDS: usize = if cfg!(miri) { 2 } else { 150 };
+const ROUNDS: usize = 150;
 
 #[test]
 fn recovers_a_committed_state() {
@@ -88,7 +88,7 @@ fn recovers_a_committed_state() {
         assert_eq!(contents(&db), next);
         db.check_integrity().unwrap();
     }
-    assert!(cfg!(miri) || (kept_latest && fell_back));
+    assert!(kept_latest && fell_back);
 }
 
 /// Creation writes the header last, so a file without one never stored

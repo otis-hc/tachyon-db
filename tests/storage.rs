@@ -26,7 +26,7 @@ fn value() -> Vec<u8> {
 /// bytes of a fixed-width leaf, including all tree overhead.
 #[test]
 fn ascending_inserts_pack_pages() {
-    let rows = if cfg!(miri) { 500 } else { 20_000 };
+    let rows = 20_000;
     let db = Db::open_with(Memory::new(), Options::default()).unwrap();
     db.write(|tx| {
         let mut table = tx.open(ROWS)?;
@@ -45,12 +45,12 @@ fn ascending_inserts_pack_pages() {
 /// inserts; blobs survive it.
 #[test]
 fn copy_to_compacts() {
-    let rows = if cfg!(miri) { 300 } else { 20_000 };
+    let rows = 20_000;
     let db = Db::open_with(Memory::new(), Options::default()).unwrap();
     let mut keys: Vec<u64> = (0..rows).map(|_| rand::random()).collect();
     keys.sort_unstable();
     keys.dedup();
-    for chunk in keys.chunks(if cfg!(miri) { 40 } else { 2000 }) {
+    for chunk in keys.chunks(2000) {
         db.write(|tx| {
             let mut table = tx.open(ROWS)?;
             table.extend(chunk.iter().map(|&key| (key, value())))?;
@@ -82,4 +82,64 @@ fn copy_to_compacts() {
     );
     assert_eq!(new.open(BLOBS).unwrap().get(1).unwrap().unwrap(), blob);
     assert!(copy.stats().unwrap().file_bytes < db.stats().unwrap().file_bytes);
+}
+
+/// A copy into smaller pages re-stores values by the target's limits, and
+/// reports keys it cannot hold.
+#[test]
+fn copy_to_crosses_page_sizes() {
+    const LONG: TableDef<[u8], ()> = TableDef::new("long");
+
+    let wide = Options {
+        page_size: 65536,
+        ..Options::default()
+    };
+    let db = Db::open_with(Memory::new(), wide).unwrap();
+    let mut large = vec![0; rand::random_range(5_000..30_000)];
+    rand::fill(&mut large[..]);
+    db.write(|tx| tx.open(ROWS)?.insert(1, &large)).unwrap();
+
+    let narrow = Db::open_with(Memory::new(), Options::default()).unwrap();
+    db.copy_to(&narrow).unwrap();
+    narrow.check_integrity().unwrap();
+    assert_eq!(
+        narrow.begin_read().open(ROWS).unwrap().get(1).unwrap(),
+        Some(large)
+    );
+
+    db.write(|tx| tx.open(LONG)?.insert([7u8; 8000], ()))
+        .unwrap();
+    let narrow = Db::open_with(Memory::new(), Options::default()).unwrap();
+    assert!(matches!(
+        db.copy_to(&narrow),
+        Err(tachyon_db::Error::KeyTooLarge { .. })
+    ));
+}
+
+/// Files that were never a database are refused, however short.
+#[test]
+fn open_leaves_foreign_files_alone() {
+    let bytes = vec![rand::random_range(1..=255); rand::random_range(1..20)];
+    let mem = Memory::from_bytes(bytes.clone());
+    assert!(Db::open_with(mem.clone(), Options::default()).is_err());
+    assert_eq!(mem.to_bytes(), bytes);
+}
+
+/// The check reads the disk, not the cache that would hide damage to it.
+#[test]
+fn check_integrity_sees_past_the_cache() {
+    use tachyon_db::io::{IoBackend, PageWrite};
+
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), Options::default()).unwrap();
+    db.write(|tx| tx.open(ROWS)?.insert(1, value())).unwrap();
+    db.check_integrity().unwrap();
+    let page = u64::from(Options::default().page_size);
+    let garbage = |offset| PageWrite {
+        offset,
+        data: vec![rand::random_range(1..=255); 4096],
+    };
+    let offsets = (3 * page..mem.size().unwrap()).step_by(4096);
+    mem.write_batch(offsets.map(garbage).collect()).unwrap();
+    assert!(db.check_integrity().is_err());
 }

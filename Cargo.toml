@@ -1,28 +1,22 @@
 [package]
 name = "tachyon-db"
-description = "Embedded single-file copy-on-write key-value store, with io_uring and tokio support"
+description = "Embedded single-file copy-on-write key-value store, with tokio support"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.89"
 license = "0BSD"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 readme = "README.md"
-keywords = ["database", "embedded", "key-value", "io-uring", "storage"]
+keywords = ["database", "embedded", "key-value", "storage"]
 categories = ["database-implementations"]
 publish = false
 
 [features]
-default = ["uring"]
-# io_uring commit batches on Linux; falls back to positional I/O at runtime.
-uring = ["dep:io-uring"]
 # `AsyncDb`: runs transactions on tokio's blocking pool.
 tokio = ["dep:tokio"]
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-io-uring = { version = "0.7", optional = true } # tokio-rs/io-uring
 
 [dev-dependencies]
 rand = "0.10"
@@ -43,7 +37,7 @@ unused = { level = "deny", priority = -1 }
 missing_docs = "deny"
 missing_debug_implementations = "deny"
 unreachable_pub = "deny"
-# The only exception is the io_uring backend, granted per item with `#[allow(unsafe_code, reason = "...")]`.
+# Only `deny` as tests/alloc.rs needs a global allocator; lib.rs forbids it outright.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "forbid"
 elided_lifetimes_in_paths = "forbid"

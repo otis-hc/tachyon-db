@@ -58,6 +58,7 @@ pub(crate) fn inline(value: &[u8]) -> Vec<u8> {
     out
 }
 
+#[inline]
 pub(crate) fn decode(stored: &[u8]) -> Result<Stored<'_>> {
     match stored.split_first() {
         Some((&INLINE, value)) => Ok(Stored::Inline(value)),
@@ -83,6 +84,7 @@ pub(crate) fn release(ws: &mut WriteSet, stored: &[u8]) -> Result<()> {
 
 /// A blob's bytes, checking their checksum; `None` for an inline value,
 /// which is `stored` past its tag.
+#[inline]
 pub(crate) fn load_blob(pager: &Pager, stored: &[u8]) -> Result<Option<Vec<u8>>> {
     match decode(stored)? {
         Stored::Inline(_) => Ok(None),
@@ -91,6 +93,7 @@ pub(crate) fn load_blob(pager: &Pager, stored: &[u8]) -> Result<Option<Vec<u8>>>
 }
 
 /// The value's bytes, reading blobs fully and checking their checksum.
+#[inline]
 pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
     match decode(stored)? {
         Stored::Inline(value) => Ok(Cow::Borrowed(value)),
@@ -145,6 +148,8 @@ impl BlobRef {
         Ok(out)
     }
 
+    // Out of line, so the inline case stays cheap to reach in `decode`.
+    #[inline(never)]
     fn decode(body: &[u8]) -> Result<Self> {
         let mut r = Reader::new(body);
         let (len, crc, txn, count) = (r.u64()?, r.u32()?, r.u64()?, r.u16()?);

@@ -1,21 +1,39 @@
 //! Full integrity check: every checksum, entry counts, and an exact
 //! account of every page.
 
+use std::sync::Arc;
+
 use super::WriteTxn;
 use crate::{
     Error, Result,
+    alloc::store,
     blob::{self, Stored},
-    btree::{self, Node},
+    btree::{self, Node, Source},
     catalog::TableMeta,
     num::add,
-    pager::meta::FIRST_DATA_PAGE,
+    pager::{NodePtr, Pager, meta::FIRST_DATA_PAGE},
 };
+
+/// Reads past the page cache, which would hide damage on disk.
+struct Disk<'a>(&'a Pager);
+
+impl Source for Disk<'_> {
+    fn pager(&self) -> &Pager {
+        self.0
+    }
+
+    fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
+        Node::decode(self.0.read_checked(ptr)?).map(Arc::new)
+    }
+}
 
 impl WriteTxn {
     /// Runs on a fresh transaction, so the state is exactly the last commit.
     pub(crate) fn check_integrity(&self) -> Result<()> {
         let st = self.st()?;
         let state = st.state.as_ref().ok_or(Error::Poisoned)?;
+        let disk = Disk(&self.db.pager);
+        store::load(disk.0, state.meta.freelist, state.meta.next_page)?;
         let mut used = vec![(0, FIRST_DATA_PAGE)];
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
         used.extend(st.ws.alloc.unused());
@@ -23,7 +41,7 @@ impl WriteTxn {
         let mut tables = Vec::new();
         let mut budget = st.ws.alloc.next_page();
         if let Some(catalog) = st.catalog {
-            btree::walk(self, catalog, &mut budget, &|_| true, &mut |ptr, node| {
+            btree::walk(&disk, catalog, &mut budget, &|_| true, &mut |ptr, node| {
                 used.push((ptr.page, 1));
                 if let Node::Leaf(leaf) = node {
                     for (_, value) in leaf.entries() {
@@ -37,7 +55,7 @@ impl WriteTxn {
             let mut entries = 0u64;
             if let Some(root) = table.root {
                 let mut blobs = Vec::new();
-                btree::walk(self, root, &mut budget, &|_| true, &mut |ptr, node| {
+                btree::walk(&disk, root, &mut budget, &|_| true, &mut |ptr, node| {
                     used.push((ptr.page, 1));
                     if let Node::Leaf(leaf) = node {
                         for (_, value) in leaf.entries() {

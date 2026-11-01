@@ -1,7 +1,7 @@
 //! Compaction by copying: rewriting a snapshot in key order into a new
 //! database packs every page and leaves no free space behind.
 
-use std::{io::Read, ops::Bound};
+use std::{borrow::Cow, io::Read, ops::Bound};
 
 use super::Db;
 use crate::{
@@ -24,8 +24,10 @@ impl Db {
     /// meanwhile; their changes are not copied.
     ///
     /// # Errors
-    /// [`Error::InvalidOptions`] if `target` holds tables, or I/O failures
-    /// and corruption. A failed copy can leave `target` partly filled.
+    /// [`Error::InvalidOptions`] if `target` holds tables,
+    /// [`Error::KeyTooLarge`] for a key longer than `target`'s pages allow,
+    /// or I/O failures and corruption. A failed copy can leave `target`
+    /// partly filled.
     pub fn copy_to(&self, target: &Self) -> Result<()> {
         if !target.begin_read().list_tables()?.is_empty() {
             return Err(Error::InvalidOptions("copy target is not empty"));
@@ -56,28 +58,32 @@ impl Db {
                 }
             }
         }
-        Ok(())
+        target.sync()
     }
 }
 
 /// Returns the bytes copied.
 fn copy_entry(snapshot: &Snapshot, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u64> {
     let value = entry.value();
-    let (stored, size) = match blob::decode(value)? {
-        Stored::Inline(_) => (value.into(), to_u64(value.len())),
-        Stored::Blob(source) => (copy_blob(snapshot.clone(), tx, value)?.into(), source.len),
+    tx.check_key(entry.key())?;
+    let (stored, size): (Cow<'_, [u8]>, _) = match blob::decode(value)? {
+        // Stored again, as `target` may have smaller pages.
+        Stored::Inline(_) => (tx.store_value(table, value)?, to_u64(value.len())),
+        Stored::Blob(source) => (
+            copy_blob(snapshot.clone(), tx, table, value)?.into(),
+            source.len,
+        ),
     };
-    let stored: std::borrow::Cow<'_, [u8]> = stored;
     tx.put(table, entry.key(), &stored)?;
     Ok(size.saturating_add(to_u64(entry.key().len())))
 }
 
 /// Streams a blob across, so its size does not matter here.
-fn copy_blob(snapshot: Snapshot, tx: &WriteTxn, stored: &[u8]) -> Result<Vec<u8>> {
+fn copy_blob(snapshot: Snapshot, tx: &WriteTxn, table: usize, stored: &[u8]) -> Result<Vec<u8>> {
     let mut reader = BlobReader::new(snapshot, stored)?;
     let mut writer = ExtentWriter::new();
     let mut buf = vec![0; BUF];
-    tx.blob_start()?;
+    tx.blob_start(table)?;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
