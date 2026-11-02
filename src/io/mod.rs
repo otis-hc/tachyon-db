@@ -7,6 +7,7 @@
 mod memory;
 #[cfg(any(unix, windows))]
 mod posix;
+mod protected;
 
 use std::{fmt, io};
 
@@ -15,6 +16,7 @@ pub use memory::Memory;
 pub use posix::Posix;
 #[cfg(unix)]
 pub(crate) use posix::sync_parent_dir;
+pub(crate) use protected::{Protected, whole_pages};
 
 /// One positional write. It owns its buffer, so a backend can keep it in flight
 /// without borrowing from the caller.

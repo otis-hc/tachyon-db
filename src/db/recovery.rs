@@ -5,6 +5,9 @@
 //! on disk with some of its pages missing. That meta is trusted only if every
 //! page written since the last durable state matches its checksum. If one
 //! doesn't, the other slot holds the durable state, and that is what opens.
+//!
+//! A commit that fails its checks can't be told from one damaged after it was
+//! durable, so opening never fails over it, but [`Recovery`] reports it.
 
 use std::{cmp::Reverse, io};
 
@@ -15,47 +18,126 @@ use crate::{
     blob::{self, Stored},
     btree::{self, Node},
     catalog::TableMeta,
+    io::PageWrite,
     pager::{
         Meta, NodePtr, Pager,
-        meta::{FIRST_DATA_PAGE, meta_page},
+        meta::{FIRST_DATA_PAGE, meta_pages},
     },
 };
 
-pub(super) fn recover(pager: &Pager) -> Result<WriterState> {
+/// What an open gave up; see [`Db::recovery`](crate::Db::recovery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Recovery {
+    /// The commit the database opened at.
+    pub restored_txn: u64,
+    /// The newer commit that failed its checks. `None` if all that's known
+    /// is that a meta slot couldn't be read, so a commit may be gone.
+    pub discarded_txn: Option<u64>,
+    /// What was wrong.
+    pub reason: String,
+}
+
+pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
     let mut candidates = Vec::new();
+    let mut unreadable = None;
     for slot in [false, true] {
-        match pager.read_page(meta_page(slot)) {
-            Ok(page) => {
-                if let Ok(meta) = Meta::from_page(pager.crypt(), slot, page) {
-                    candidates.push((slot, meta));
-                }
+        let (mut readable, mut failure) = (false, None);
+        for page in meta_pages(slot) {
+            match pager.read_page(page) {
+                // A slot no commit has written yet.
+                Ok(bytes) if bytes.iter().all(|&b| b == 0) => {}
+                Ok(bytes) => match Meta::from_page(pager.crypt(), page, bytes) {
+                    Ok(meta) => {
+                        candidates.push((slot, meta));
+                        readable = true;
+                    }
+                    Err(e) => failure = Some(e),
+                },
+                Err(e) if is_torn(&e) => {}
+                // A write cut off by a power loss can leave an unreadable sector.
+                Err(e) => failure = Some(e),
             }
-            Err(e) if is_torn(&e) => {}
-            Err(e) => return Err(e),
+        }
+        // One copy is all a slot needs.
+        if !readable {
+            unreadable = failure.or(unreadable);
         }
     }
+    if candidates.is_empty() {
+        return match unreadable {
+            Some(e) => Err(e),
+            None if pager.file_pages()? <= FIRST_DATA_PAGE => unfinished_create(pager),
+            None => Err(Error::Corruption("no valid meta slot")),
+        };
+    }
     candidates.sort_by_key(|(_, meta)| Reverse(meta.txn));
-    let mut last_error = Error::Corruption("no valid meta slot");
+    let mut discarded = None;
+    let mut last_error = None;
     for (slot, meta) in candidates {
         match verify(pager, &meta) {
             Ok((alloc, freelist_pages)) => {
                 // What was read may still sit in volatile caches; make it the
                 // durable base before any commit builds on it.
                 pager.sync()?;
-                return Ok(WriterState {
-                    meta,
-                    latest_slot: slot,
-                    durable_txn: meta.txn,
-                    durable_slot: slot,
-                    alloc,
-                    freelist_pages,
-                });
+                let reason = last_error.or(unreadable).map(|e: Error| e.to_string());
+                return Ok((
+                    WriterState {
+                        meta,
+                        latest_slot: slot,
+                        durable_txn: meta.txn,
+                        durable_slot: slot,
+                        alloc,
+                        freelist_pages,
+                    },
+                    reason.map(|reason| Recovery {
+                        restored_txn: meta.txn,
+                        discarded_txn: discarded,
+                        reason,
+                    }),
+                ));
             }
-            Err(e) if is_torn(&e) => last_error = e,
+            // A write cut off by a power loss can leave an unreadable sector
+            // here too, and the older slot doesn't need that page.
+            Err(e) if is_torn(&e) || matches!(e, Error::Io(_)) => {
+                discarded = Some(meta.txn);
+                last_error = Some(e);
+            }
             Err(e) => return Err(e),
         }
     }
-    Err(last_error)
+    Err(last_error.unwrap_or(Error::Corruption("no valid meta slot")))
+}
+
+/// Finishes a file [`create`](super::create) left without a meta, which holds
+/// no commit, as a file with a commit has pages past the metas.
+fn unfinished_create(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
+    let meta = Meta::empty();
+    let mut writes = Vec::new();
+    for page in meta_pages(false) {
+        writes.push(PageWrite {
+            offset: pager.offset(page)?,
+            data: meta.to_page(pager.crypt(), page, pager.page_size())?,
+        });
+    }
+    pager.write(writes)?;
+    pager.sync()?;
+    let (alloc, freelist_pages) = verify(pager, &meta)?;
+    Ok((
+        WriterState {
+            meta,
+            latest_slot: false,
+            durable_txn: 0,
+            durable_slot: false,
+            alloc,
+            freelist_pages,
+        },
+        Some(Recovery {
+            restored_txn: 0,
+            discarded_txn: None,
+            reason: "the file ended before its first meta slot".to_owned(),
+        }),
+    ))
 }
 
 /// Damage a crash can cause, as opposed to a failing device.

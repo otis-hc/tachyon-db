@@ -9,6 +9,11 @@ cargo fmt --all --check
 for features in "" --all-features "--features glomar,aws-lc-rs,rustcrypto,tokio"; do
     cargo clippy --all-targets $features
 done
+# Default features too: links to feature-gated items must still resolve.
+for features in "" --all-features; do
+    cargo doc --no-deps $features
+done
+cargo doc --no-deps --all-features --document-private-items
 cargo test --all-features
 cargo test --features glomar,aws-lc-rs,rustcrypto,tokio
 

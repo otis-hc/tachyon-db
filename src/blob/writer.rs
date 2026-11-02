@@ -1,13 +1,10 @@
 //! Streaming writes: a value goes to fresh extents through one fixed-size
 //! buffer, so its size never reaches memory.
 
-use std::mem;
-
-use super::{BlobRef, Extent, inline, max_extents};
+use super::{BlobRef, Extent, inline, max_extents, page_seed, seal_crc_pages};
 use crate::{
-    Result,
+    Error, Result,
     btree::{WriteSet, max_inline},
-    checksum,
     crypto::{self, Wiped},
     io::PageWrite,
     num::{add, to_u64},
@@ -50,14 +47,10 @@ impl ExtentWriter {
             .checked_div(pager.page_size())
             .unwrap_or(0)
             .saturating_mul(payload);
-        let sealed = pager.crypt().is_some();
         while !data.is_empty() {
             let room = limit.saturating_sub(self.buf.len());
             let (head, rest) = data.split_at(room.min(data.len()));
             self.buf.extend_from_slice(head);
-            if let (false, Check::Crc(crc)) = (sealed, &mut self.blob.check) {
-                *crc = checksum::update(*crc, head);
-            }
             self.blob.len = add(self.blob.len, to_u64(head.len()))?;
             data = rest;
             if self.buf.len() >= limit {
@@ -99,13 +92,18 @@ impl ExtentWriter {
                 Check::Crc(_) => crypt.random_id()?,
             };
             self.blob.check = Check::Tag(id);
-            let sealed =
-                crypto::seal_blob_pages(&*crypt.blob_key(&id)?, self.pages, &self.buf, payload)?;
-            self.buf.clear();
-            sealed
+            crypto::seal_blob_pages(&*crypt.blob_key(&id)?, self.pages, &self.buf, payload)?
         } else {
-            mem::replace(&mut *self.buf, Vec::with_capacity(CHUNK))
+            let Check::Crc(mut whole) = self.blob.check else {
+                return Err(Error::Corruption("blob of the wrong kind"));
+            };
+            let first = self.blob.extents.first().map_or(start, |e| e.start);
+            let seed = page_seed(ws.txn, first);
+            let sealed = seal_crc_pages(seed, self.pages, &self.buf, payload, &mut whole);
+            self.blob.check = Check::Crc(whole);
+            sealed
         };
+        self.buf.clear();
         self.pages = add(self.pages, to_u64(count))?;
         ws.modified = true;
         pager.write(vec![PageWrite {

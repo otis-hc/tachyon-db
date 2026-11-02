@@ -1,6 +1,6 @@
-//! What encryption costs: the `read` and `write` workloads on a plain file
-//! and on every provider and cipher in the build. Without an encryption
-//! feature, only the plain file runs:
+//! What encryption costs: the `read` and `write` workloads, streamed blobs and
+//! decrypting backups, on a plain file and on every provider and cipher in the
+//! build. Without an encryption feature, only the plain file runs:
 //!
 //! ```sh
 //! cargo bench --bench encryption --features glomar,aws-lc-rs,rustcrypto
@@ -16,10 +16,10 @@ mod common;
 #[path = "common/engine.rs"]
 mod engine;
 
-use common::{CACHE_BYTES, Scratch, group};
-use criterion::{Criterion, criterion_group, criterion_main};
-use engine::{Tachyon, commit, get, load, scan, write_batch};
-use tachyon_db::{Db, Encryption, EncryptionKey, Options, Provider};
+use common::{CACHE_BYTES, Group, Scratch, elements, group};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use engine::{Engine, Tachyon, blob_read, blob_write, commit, get, load, scan, write_batch};
+use tachyon_db::{BackupMode, Db, Encryption, EncryptionKey, Options, Provider};
 
 fn encrypted(scratch: &Scratch) -> Vec<Tachyon> {
     let suites = Provider::ALL
@@ -43,6 +43,19 @@ fn encrypted(scratch: &Scratch) -> Vec<Tachyon> {
         .collect()
 }
 
+/// Goes through `Db::copy_to`, as only stored pages can leave without it.
+fn backup_plaintext(group: &mut Group<'_>, engine: &Tachyon) {
+    group.throughput(elements(1));
+    group.bench_function(BenchmarkId::new("Backup-Plaintext", engine.name()), |b| {
+        b.iter(|| {
+            engine
+                .db
+                .backup(std::io::sink(), BackupMode::Plaintext)
+                .unwrap();
+        });
+    });
+}
+
 fn bench(c: &mut Criterion) {
     let mut group = group(c, "Encryption");
     let scratch = Scratch::new();
@@ -59,6 +72,9 @@ fn bench(c: &mut Criterion) {
     for engine in &engines {
         write_batch(&mut group, engine);
         commit(&mut group, engine);
+        blob_write(&mut group, engine);
+        blob_read(&mut group, engine);
+        backup_plaintext(&mut group, engine);
     }
 
     group.finish();

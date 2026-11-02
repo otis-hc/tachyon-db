@@ -2,7 +2,7 @@
 
 use super::NodePtr;
 use crate::{
-    Error, Result,
+    Error, Protection, Result,
     bytes::{Put, Reader},
     checksum::crc32c,
     crypto::{Crypt, META_OVERHEAD, Wiped},
@@ -10,16 +10,25 @@ use crate::{
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
 const META_MAGIC: [u8; 8] = *b"TACHMETA";
-const FORMAT_VERSION: u32 = 3;
-pub(crate) const HEADER_LEN: usize = 20;
-pub(crate) const FIRST_DATA_PAGE: u64 = 3;
+const FORMAT_VERSION: u32 = 5;
+pub(crate) const HEADER_LEN: usize = 24;
+/// Where page 0 holds the header, in the first 4 KiB, which every page size
+/// has. A file is unusable without one, so one must survive.
+pub(crate) const HEADER_COPIES: [usize; 4] = [0, 1024, 2048, 3072];
+pub(crate) const FIRST_DATA_PAGE: u64 = 5;
 pub(crate) const MIN_PAGE_SIZE: u32 = 4096;
-pub(crate) const MAX_PAGE_SIZE: u32 = 65536;
-/// Encoded meta in a plain file, without the padding to a page.
-pub(crate) const META_LEN: usize = 8 + 24 + 2 * (1 + NodePtr::LEN) + 4;
+const MAX_PAGE_SIZE: u32 = 65536;
 
-pub(crate) const fn meta_page(slot: bool) -> u64 {
-    if slot { 2 } else { 1 }
+/// The two copies of a meta slot, written in one batch.
+pub(crate) const fn meta_pages(slot: bool) -> [u64; 2] {
+    if slot { [2, 4] } else { [1, 3] }
+}
+
+/// What the file header records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Header {
+    pub(crate) page_size: u32,
+    pub(crate) protection: Protection,
 }
 
 pub(crate) fn check_page_size(size: u32) -> Result<()> {
@@ -36,23 +45,24 @@ pub(crate) fn is_plain_header(buf: &[u8]) -> bool {
     buf.starts_with(&MAGIC)
 }
 
-pub(crate) fn encode_header(page_size: u32) -> Vec<u8> {
+pub(crate) fn encode_header(header: Header) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN);
     out.extend_from_slice(&MAGIC);
     out.put_u32(FORMAT_VERSION);
-    out.put_u32(page_size);
+    out.put_u32(header.page_size);
+    out.put_u32(header.protection.id());
     out.put_u32(crc32c(&out));
     out
 }
 
-/// Returns the page size.
-pub(crate) fn decode_header(buf: &[u8]) -> Result<u32> {
+pub(crate) fn decode_header(buf: &[u8]) -> Result<Header> {
     let mut r = Reader::new(buf);
     if r.take(MAGIC.len())? != MAGIC {
         return Err(Error::Corruption("not a tachyon-db file"));
     }
     let version = r.u32()?;
     let page_size = r.u32()?;
+    let protection = r.u32()?;
     let body = buf.get(..HEADER_LEN.saturating_sub(4)).unwrap_or_default();
     if r.u32()? != crc32c(body) {
         return Err(Error::Corruption("header checksum mismatch"));
@@ -61,7 +71,12 @@ pub(crate) fn decode_header(buf: &[u8]) -> Result<u32> {
         return Err(Error::Corruption("unsupported format version"));
     }
     check_page_size(page_size).map_err(|_| Error::Corruption("bad page size in header"))?;
-    Ok(page_size)
+    let protection =
+        Protection::from_id(protection).ok_or(Error::Corruption("unknown protection in header"))?;
+    Ok(Header {
+        page_size,
+        protection,
+    })
 }
 
 /// A committed state: the roots of everything live in the file.
@@ -101,27 +116,27 @@ impl Meta {
         out
     }
 
-    /// The whole page for `slot`.
+    /// The whole of meta page `page`.
     pub(crate) fn to_page(
         self,
         crypt: Option<&Crypt>,
-        slot: bool,
+        page: u64,
         page_size: usize,
     ) -> Result<Vec<u8>> {
         crypt.map_or_else(
             || Ok(self.encode(page_size)),
             |crypt| {
                 let plain = self.encode(page_size.saturating_sub(META_OVERHEAD));
-                crypt.seal_meta(meta_page(slot), plain)
+                crypt.seal_meta(page, plain)
             },
         )
     }
 
-    pub(crate) fn from_page(crypt: Option<&Crypt>, slot: bool, page: Vec<u8>) -> Result<Self> {
-        let mut page = Wiped(page);
+    pub(crate) fn from_page(crypt: Option<&Crypt>, page: u64, bytes: Vec<u8>) -> Result<Self> {
+        let mut bytes = Wiped(bytes);
         match crypt {
-            None => Self::decode(&page),
-            Some(crypt) => Self::decode(crypt.open_meta(meta_page(slot), &mut page)?),
+            None => Self::decode(&bytes),
+            Some(crypt) => Self::decode(crypt.open_meta(page, &mut bytes)?),
         }
     }
 

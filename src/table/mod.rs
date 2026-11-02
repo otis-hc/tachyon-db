@@ -20,6 +20,7 @@ pub use write::{BlobWriter, TableMut};
 use crate::{
     AsValue, BlobReader, Key, ReadTxn, Result, Value, blob,
     btree::{self, Source},
+    crypto::wipe,
     pager::NodePtr,
 };
 
@@ -277,11 +278,13 @@ thread_local! {
 }
 
 /// Runs `f` on a buffer the thread keeps, so encoding needs no allocation
-/// past the first. A nested call just gets a fresh one.
+/// past the first. A nested call just gets a fresh one. Wiped after each use,
+/// or the thread would keep plaintext long after the database is gone.
 fn with_buf<R>(cell: &'static LocalKey<Cell<Vec<u8>>>, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     let mut buf = cell.try_with(Cell::take).unwrap_or_default();
     buf.clear();
     let out = f(&mut buf);
+    wipe(&mut buf);
     if buf.capacity() <= MAX_KEPT {
         cell.try_with(|kept| kept.set(buf)).ok();
     }

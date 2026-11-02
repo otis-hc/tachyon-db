@@ -19,7 +19,7 @@ use crate::{
     btree::Node,
     checksum::crc32c,
     crypto::{Crypt, TAG_LEN, Wiped},
-    io::{IoBackend, PageWrite},
+    io::{IoBackend, PageWrite, Protected},
     num::{mul, to_u64},
 };
 
@@ -50,20 +50,19 @@ impl Hasher for PageHasher {
     }
 }
 
+/// What ends each page of a plain blob, as a tag ends those of an encrypted one.
+pub(crate) const BLOB_CRC_LEN: usize = 4;
+
 pub(crate) struct Pager {
-    io: Box<dyn IoBackend>,
+    io: Protected,
     page_size: usize,
     cache: cache::Cache,
     crypt: Option<Crypt>,
 }
 
 impl Pager {
-    pub(crate) fn new(
-        io: Box<dyn IoBackend>,
-        page_size: usize,
-        cache_bytes: usize,
-        crypt: Option<Crypt>,
-    ) -> Self {
+    pub(crate) fn new(io: Protected, cache_bytes: usize, crypt: Option<Crypt>) -> Self {
+        let page_size = io.payload();
         Self {
             io,
             page_size,
@@ -77,7 +76,11 @@ impl Pager {
     }
 
     pub(crate) fn io(&self) -> &dyn IoBackend {
-        &*self.io
+        &self.io
+    }
+
+    pub(crate) const fn protected(&self) -> &Protected {
+        &self.io
     }
 
     /// Whole pages in the file.
@@ -136,11 +139,12 @@ impl Pager {
 
     /// Bytes of a blob each of its pages holds.
     pub(crate) const fn blob_payload(&self) -> usize {
-        if self.crypt.is_some() {
-            self.page_size.saturating_sub(TAG_LEN)
+        let trailer = if self.crypt.is_some() {
+            TAG_LEN
         } else {
-            self.page_size
-        }
+            BLOB_CRC_LEN
+        };
+        self.page_size.saturating_sub(trailer)
     }
 
     pub(crate) fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {

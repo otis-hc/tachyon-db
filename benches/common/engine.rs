@@ -3,15 +3,17 @@
 #![allow(dead_code, reason = "each bench uses a subset")]
 
 use std::hint::black_box;
+use std::io::{self, Write};
 
 use criterion::{BatchSize, BenchmarkId};
 use redb::{ReadableDatabase, TableDefinition};
 use rusqlite::OptionalExtension;
-use tachyon_db::Db;
+use tachyon_db::io::Memory;
+use tachyon_db::{Db, Options, Protection};
 
 use crate::common::{
-    BATCH, Group, KEYS, LOAD_BATCH, SCAN, Scratch, VALUE_LEN, elements, open_redb, open_sqlite,
-    open_tachyon, should_run, shuffled,
+    BATCH, BLOB_LEN, Group, KEYS, LOAD_BATCH, PAGE, SCAN, Scratch, VALUE_LEN, bytes, elements,
+    open_redb, open_sqlite, open_tachyon, should_run, shuffled,
 };
 
 pub(crate) type Row = (u64, [u8; VALUE_LEN]);
@@ -87,8 +89,61 @@ pub(crate) fn commit(group: &mut Group<'_>, engine: &dyn Engine) {
     });
 }
 
+/// A durable commit that streams a new version of a blob.
+pub(crate) fn blob_write(group: &mut Group<'_>, engine: &Tachyon) {
+    let blob = random_blob();
+    group.throughput(bytes(BLOB_LEN));
+    group.bench_function(BenchmarkId::new("Blob-Write-1M", engine.name()), |b| {
+        b.iter(|| engine.put_blob(WRITTEN_BLOB, &blob));
+    });
+}
+
+pub(crate) fn blob_read(group: &mut Group<'_>, engine: &Tachyon) {
+    engine.put_blob(READ_BLOB, &random_blob());
+    group.throughput(bytes(BLOB_LEN));
+    group.bench_function(BenchmarkId::new("Blob-Read-1M", engine.name()), |b| {
+        b.iter(|| black_box(engine.stream_blob(READ_BLOB)));
+    });
+}
+
+fn random_blob() -> Vec<u8> {
+    let mut blob = vec![0; BLOB_LEN];
+    rand::fill(&mut blob[..]);
+    blob
+}
+
+/// An in-memory database loaded with every key, so that damaging its image
+/// costs no disk I/O, and the handle on it.
+pub(crate) fn loaded(options: &Options) -> (Memory, Tachyon) {
+    let disk = Memory::new();
+    let engine = Tachyon::new(Db::open_with(disk.clone(), options.clone()).unwrap(), "");
+    load(&engine);
+    (disk, engine)
+}
+
+/// What a kill can leave behind: the metas of a commit, but none of its pages.
+pub(crate) fn killed_image(options: &Options) -> Vec<u8> {
+    let (disk, engine) = loaded(options);
+    let mut image = disk.to_bytes();
+    engine.write(&rows(BATCH));
+    let committed = disk.to_bytes();
+
+    let mirrored = options.protection == Protection::Mirror;
+    let is_meta = |page| (1..=4).contains(&page) || (mirrored && (257..=260).contains(&page));
+    let pages = image.chunks_mut(PAGE).zip(committed.chunks(PAGE));
+    for (index, (page, newer)) in pages.enumerate() {
+        if is_meta(index) {
+            page.copy_from_slice(newer);
+        }
+    }
+    image
+}
+
+const WRITTEN_BLOB: u64 = 0;
+const READ_BLOB: u64 = 1;
+
 pub(crate) struct Tachyon {
-    db: Db,
+    pub(crate) db: Db,
     name: String,
 }
 
@@ -100,6 +155,22 @@ impl Tachyon {
     pub(crate) fn new(db: Db, name: impl Into<String>) -> Self {
         let name = name.into();
         Self { db, name }
+    }
+
+    fn put_blob(&self, key: u64, blob: &[u8]) {
+        let tx = self.db.begin_write().unwrap();
+        let mut table = tx.table::<u64, [u8]>("blobs").unwrap();
+        let mut writer = table.writer(key).unwrap();
+        writer.write_all(blob).unwrap();
+        writer.finish().unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn stream_blob(&self, key: u64) -> u64 {
+        let rx = self.db.begin_read();
+        let table = rx.table::<u64, [u8]>("blobs").unwrap();
+        let mut reader = table.reader(key).unwrap().unwrap();
+        io::copy(&mut reader, &mut io::sink()).unwrap()
     }
 }
 

@@ -29,6 +29,9 @@ rustcrypto = [
     "dep:sha2",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 aes-gcm-siv = { version = "0.12", default-features = false, features = ["aes"], optional = true }
@@ -62,6 +65,14 @@ harness = false
 
 [[bench]]
 name = "encryption"
+harness = false
+
+[[bench]]
+name = "protection"
+harness = false
+
+[[bench]]
+name = "maintenance"
 harness = false
 
 [[bench]]

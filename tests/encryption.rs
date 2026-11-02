@@ -19,6 +19,8 @@ use tachyon_db::{
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 const PAGE: usize = 4096;
+/// Past the header and the two copies of each meta slot.
+const FIRST_DATA_PAGE: usize = 5;
 
 fn every_cipher() -> impl Iterator<Item = Encryption> {
     Provider::ALL.iter().flat_map(|&provider| {
@@ -248,7 +250,7 @@ fn tampering_is_detected() {
         let pages = file.len().div_ceil(PAGE);
         for _ in 0..pages.min(40) {
             let mut bad = file.clone();
-            let page = rand::random_range(3..pages);
+            let page = rand::random_range(FIRST_DATA_PAGE..pages);
             let byte = rand::random_range(0..PAGE);
             page_of_mut(&mut bad, page)[byte] ^= 1 << rand::random_range(0..8);
             let reopened = Db::open_with(Memory::from_bytes(bad), options(&encryption));
@@ -287,7 +289,7 @@ fn replayed_pages_are_detected() {
 
         // Old pages under the new metas.
         let mut replayed = mem.to_bytes();
-        for page in 3..old.len().div_ceil(PAGE) {
+        for page in FIRST_DATA_PAGE..old.len().div_ceil(PAGE) {
             let source = page * PAGE..(page + 1) * PAGE;
             replayed[source.clone()].copy_from_slice(&old[source]);
         }
@@ -312,7 +314,10 @@ fn blob_pages_do_not_move() {
         })
         .unwrap();
         // Swap two adjacent data pages of the first blob.
-        let (a, b) = (3 * PAGE as u64, 4 * PAGE as u64);
+        let (a, b) = (
+            FIRST_DATA_PAGE as u64 * PAGE as u64,
+            (FIRST_DATA_PAGE as u64 + 1) * PAGE as u64,
+        );
         let (mut first, mut second) = (vec![0; PAGE], vec![0; PAGE]);
         mem.read_at(a, &mut first).unwrap();
         mem.read_at(b, &mut second).unwrap();

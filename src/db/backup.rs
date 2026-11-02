@@ -1,5 +1,8 @@
-//! Backups. A backup is the image of a database file holding one snapshot:
-//! header, one meta slot, and the snapshot's pages exactly as stored, in order.
+//! Backups. A backup holds one snapshot: page 0, one meta slot, and the
+//! snapshot's pages as the pager stores them, in order. What the file's
+//! [`Protection`](crate::Protection) adds stays behind, so a backup of a
+//! protected file is smaller than it and carries repaired pages, and a restore
+//! adds it back.
 //!
 //! Copying stored pages means no key is needed, which matters as an open
 //! [`Db`] keeps only derived keys, and an encrypted database is never decrypted
@@ -19,12 +22,15 @@ use crate::io::Posix;
 use crate::{
     Durability, Error, Options, Result,
     alloc::store,
-    io::{IoBackend, PageWrite},
-    num::{add, overflow, to_u64},
-    pager::{Pager, meta::FIRST_DATA_PAGE},
+    io::{IoBackend, PageWrite, Protected, whole_pages},
+    num::{add, to_u64, usize_from},
+    pager::{
+        Pager,
+        meta::{FIRST_DATA_PAGE, MIN_PAGE_SIZE, meta_pages},
+    },
 };
 
-/// Bytes held in memory while streaming; a multiple of every page size.
+/// Bytes held in memory while streaming.
 const BUF: usize = 1 << 20;
 
 /// What a backup of an encrypted database contains.
@@ -76,7 +82,7 @@ impl Db {
     /// the free list doesn't load. `out` may have received part of a backup.
     pub fn backup(&self, out: impl Write, mode: BackupMode) -> Result<()> {
         if self.leaves_as_plaintext(mode) {
-            let plain = Self::in_memory(self.plain_options()?)?;
+            let plain = Self::in_memory(self.plain_options())?;
             self.copy_to(&plain)?;
             plain.write_image(out)
         } else {
@@ -89,6 +95,7 @@ impl Db {
     ///
     /// The file is built in `path` with `.tmp` added to its name. With
     /// [`BackupMode::Plaintext`], that holds decrypted data until it's renamed.
+    /// On Unix only the owner can read it, whatever the database's own mode.
     ///
     /// # Errors
     /// Fails as [`backup`](Self::backup) does, and with
@@ -99,7 +106,7 @@ impl Db {
     pub fn backup_to(&self, path: impl AsRef<Path>, mode: BackupMode) -> Result<()> {
         write_new_file(path.as_ref(), |tmp| {
             if self.leaves_as_plaintext(mode) {
-                self.copy_to(&Self::open(tmp, self.plain_options()?)?)
+                self.copy_to(&Self::open(tmp, self.plain_options())?)
             } else {
                 let mut file = fs::OpenOptions::new().write(true).open(tmp)?;
                 self.write_image(&mut file)?;
@@ -153,22 +160,38 @@ impl Db {
         if backend.size()? != 0 {
             return Err(Error::InvalidOptions("restore target is not empty"));
         }
-        let mut offset = 0;
+        let mut first = Vec::new();
+        let least = u64::from(MIN_PAGE_SIZE);
+        backup.by_ref().take(least).read_to_end(&mut first)?;
+        if to_u64(first.len()) < least {
+            return Err(Error::Corruption("not a backup"));
+        }
+        let (header, _, _) = super::parse_header(&first, options.encryption.as_ref())?;
+        let rest = u64::from(header.page_size).saturating_sub(least);
+        backup.by_ref().take(rest).read_to_end(&mut first)?;
+        backend.write_batch(vec![PageWrite {
+            offset: 0,
+            data: first,
+        }])?;
+
+        let io = Protected::new(Box::new(backend), header);
+        let payload = io.payload();
+        let unit = whole_pages(BUF, payload);
+        let mut offset = to_u64(payload);
         loop {
-            let mut data = Vec::with_capacity(BUF);
-            let read = backup.by_ref().take(to_u64(BUF)).read_to_end(&mut data)?;
+            let mut data = Vec::with_capacity(unit);
+            let read = backup.by_ref().take(to_u64(unit)).read_to_end(&mut data)?;
             if read == 0 {
                 break;
             }
-            backend.write_batch(vec![PageWrite { offset, data }])?;
+            if whole_pages(read, payload) != read {
+                return Err(Error::Corruption("backup ends inside a page"));
+            }
+            io.write_batch(vec![PageWrite { offset, data }])?;
             offset = add(offset, to_u64(read))?;
         }
-        backend.sync()?;
-        // A stream that holds no database would otherwise open as a new one.
-        let (db, created) = Self::with_backend(Box::new(backend), options)?;
-        if created {
-            return Err(Error::Corruption("not a backup"));
-        }
+        io.sync()?;
+        let (db, _) = Self::with_backend(io.into_inner(), options)?;
         db.check_integrity()?;
         Ok(db)
     }
@@ -177,12 +200,14 @@ impl Db {
         mode == BackupMode::Plaintext && self.inner.pager.crypt().is_some()
     }
 
-    fn plain_options(&self) -> Result<Options> {
-        Ok(Options {
-            page_size: u32::try_from(self.inner.pager.page_size()).map_err(|_| overflow())?,
+    fn plain_options(&self) -> Options {
+        let header = self.inner.pager.protected().header();
+        Options {
+            page_size: header.page_size,
+            protection: header.protection,
             durability: Durability::Eventual,
             ..Options::default()
-        })
+        }
     }
 
     fn write_image(&self, mut out: impl Write) -> Result<()> {
@@ -193,11 +218,19 @@ impl Db {
         let mut free: Vec<_> = alloc.unused().collect();
         free.sort_unstable();
 
-        out.write_all(&pager.read_page(0)?)?;
-        out.write_all(&meta.to_page(pager.crypt(), false, pager.page_size())?)?;
-        write_zeros(&mut out, pager, 1)?;
+        let io = pager.protected();
+        let mut first = vec![0; usize_from(io.header().page_size)];
+        io.raw().read_at(0, &mut first)?;
+        out.write_all(&first)?;
+        for page in 1..FIRST_DATA_PAGE {
+            if meta_pages(false).contains(&page) {
+                out.write_all(&meta.to_page(pager.crypt(), page, pager.page_size())?)?;
+            } else {
+                write_zeros(&mut out, pager, 1)?;
+            }
+        }
 
-        let mut buf = vec![0; BUF];
+        let mut buf = vec![0; whole_pages(BUF, pager.page_size())];
         let mut page = FIRST_DATA_PAGE;
         for (start, pages) in free {
             if start < page {
@@ -221,7 +254,8 @@ fn copy_pages(
     let (mut offset, end) = (pager.offset(range.start)?, pager.offset(range.end)?);
     while offset < end {
         let left = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
-        let chunk = buf.get_mut(..left.min(BUF)).unwrap_or_default();
+        let unit = buf.len();
+        let chunk = buf.get_mut(..left.min(unit)).unwrap_or_default();
         pager.io().read_at(offset, chunk)?;
         out.write_all(chunk)?;
         offset = add(offset, to_u64(chunk.len()))?;
@@ -242,8 +276,8 @@ fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
     let tmp = path.with_added_extension("tmp");
-    drop(fs::File::create_new(&tmp)?);
-    let result = fill(&tmp).and_then(|()| Ok(fs::rename(&tmp, path)?));
+    drop(create_private(&tmp)?);
+    let result = fill(&tmp).and_then(|()| publish(&tmp, path));
     if result.is_err() {
         drop(fs::remove_file(&tmp));
     }
@@ -251,4 +285,25 @@ fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result
     #[cfg(unix)]
     crate::io::sync_parent_dir(path)?;
     Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Moves `tmp` to `path` unless something has appeared there meanwhile. Only
+/// a hard link can do that atomically, and only where one is allowed, so some
+/// file systems and Android fall back on the check [`write_new_file`] made.
+#[cfg(any(unix, windows))]
+fn publish(tmp: &Path, path: &Path) -> Result<()> {
+    match fs::hard_link(tmp, path) {
+        Ok(()) => Ok(fs::remove_file(tmp)?),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(_) => Ok(fs::rename(tmp, path)?),
+    }
 }

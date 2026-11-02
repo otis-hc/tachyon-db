@@ -345,6 +345,12 @@ pub const fn variant_tag(names: &[&str], name: &str) -> u8 {
 
 /// Appends the list encoding of `items`.
 fn write_list<T: Field>(items: &[T], out: &mut Vec<u8>) {
+    const {
+        assert!(
+            !matches!(T::WIDTH, Some(0)),
+            "a list of zero-width elements stores nothing to read its length from"
+        );
+    }
     if T::WIDTH.is_some() {
         return T::write_fixed(items, out);
     }
@@ -641,6 +647,9 @@ pub const fn checked_bytes<T: Field>(bytes: &[u8]) -> Result<&[u8]> {
 /// [`TypeMismatch`](crate::Error::TypeMismatch) instead of misreading the data.
 /// There's no schema migration: to change a record, copy the data to a new
 /// table.
+///
+/// A list of elements with no bytes at all, such as `Vec<[u8; 0]>` or a list of
+/// a record without fields, doesn't compile, as it would store no length.
 ///
 /// ```
 /// use tachyon_db::{Db, Options, TableDef, record};

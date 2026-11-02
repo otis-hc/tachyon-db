@@ -10,7 +10,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use tachyon_db::{Db, Options};
+use tachyon_db::{Db, Encryption, EncryptionKey, Options, Protection, Provider, io::Memory};
 
 fn write_blob(db: &Db, key: u64, data: &[u8]) {
     let tx = db.begin_write().unwrap();
@@ -103,4 +103,64 @@ fn streams_and_reuses_space() {
     );
     drop(db);
     std::fs::remove_file(&path).unwrap();
+}
+
+/// A damaged page fails every read that touches it, wherever the read starts
+/// and however often it's retried, and the pages around it still read.
+#[test]
+fn damage_fails_every_read_of_its_page() {
+    const PAGE: usize = 4096;
+    const PIECE: usize = 2048;
+    let keyed = Provider::ALL.first().map(|&provider| Options {
+        encryption: Some(Encryption::new(
+            EncryptionKey::new(rand::random()),
+            provider,
+        )),
+        ..Options::default()
+    });
+    for mut options in std::iter::once(Options::default()).chain(keyed) {
+        // The other modes would repair the damage.
+        options.protection = Protection::None;
+        let mem = Memory::new();
+        let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+        let mut data = vec![0; 100 * PAGE];
+        rand::fill(&mut data[..]);
+        db.write(|tx| tx.table::<u64, [u8]>("blobs")?.insert(1, data.as_slice()))
+            .unwrap();
+        // So the blob is older than the commit recovery checks.
+        for key in 2..4 {
+            db.write(|tx| tx.table::<u64, [u8]>("blobs")?.insert(key, &[0][..]))
+                .unwrap();
+        }
+        drop(db);
+
+        let mut image = mem.to_bytes();
+        let damaged = rand::random_range(40..60);
+        image[(5 + damaged) * PAGE + rand::random_range(0..PAGE)] ^= 1;
+        let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
+        let rx = db.begin_read();
+        let table = rx.table::<u64, [u8]>("blobs").unwrap();
+        let mut reader = table.reader(1).unwrap().unwrap();
+
+        let mut failed = 0;
+        let mut piece = [0; PIECE];
+        for (i, want) in data.as_chunks::<PIECE>().0.iter().enumerate() {
+            let at = u64::try_from(i * PIECE).unwrap();
+            reader.seek(SeekFrom::Start(at)).unwrap();
+            if reader.read_exact(&mut piece).is_ok() {
+                assert_eq!(piece, *want);
+            } else {
+                failed += 1;
+                // A retry can batch its pages differently and stop short of
+                // the damage, but it must not be served what failed.
+                reader.seek(SeekFrom::Start(at)).unwrap();
+                if reader.read_exact(&mut piece).is_ok() {
+                    assert_eq!(piece, *want);
+                }
+            }
+        }
+        assert!(failed > 0);
+        assert!(table.get(1).is_err());
+        assert!(db.check_integrity().is_err());
+    }
 }

@@ -50,6 +50,8 @@
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
 //! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::copy_to`] |
+//! | See what a crash cost | [`Db::recovery`] |
+//! | Survive a failing disk | [`Protection`], [`Options::protection`] |
 //! | Back up and restore | [`Db::backup`], [`Db::backup_to`], [`Db::restore`] |
 //!
 //! # Durability
@@ -63,9 +65,17 @@
 //! [`Durability::Eventual`] it skips the fsync, so a crash can lose recent
 //! commits but never corrupts the file; [`Db::sync`] makes them durable.
 //!
+//! A commit damaged on the disk after it was durable can't be told from one a
+//! crash cut short, so that too opens at the previous commit. See
+//! [`Db::recovery`].
+//!
 //! If a commit fails after it has started writing, the handle is poisoned and
 //! later transactions fail with [`Error::Poisoned`]. Reopening the file
 //! recovers the last committed state.
+//!
+//! Checksums detect damage to committed pages. Repairing it is opt-in: flipped
+//! bits with [`Protection::Ecc`], and whole lost pages with
+//! [`Protection::Mirror`].
 //!
 //! # Disk space
 //!
@@ -90,7 +100,10 @@
 //! | `aws-lc-rs` | Encryption with `aws-lc-rs` |
 //! | `aws-lc-rs-fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |
 //! | `rustcrypto` | Encryption with the `RustCrypto` crates |
+//!
 
+// `AsyncDb` doesn't exist without `tokio`, so its links point at the feature table.
+#![cfg_attr(not(feature = "tokio"), doc = "[`AsyncDb`]: #cargo-features")]
 #![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(
     test,
@@ -118,6 +131,7 @@ mod catalog;
 mod checksum;
 mod crypto;
 mod db;
+mod ecc;
 mod error;
 pub mod io;
 mod num;
@@ -132,9 +146,9 @@ mod types;
 pub use async_db::AsyncDb;
 pub use blob::BlobReader;
 pub use crypto::{Cipher, Encryption, EncryptionKey, Provider};
-pub use db::{BackupMode, Db, Stats};
+pub use db::{BackupMode, Db, Recovery, Stats};
 pub use error::{Error, Result};
-pub use options::{Durability, Options};
+pub use options::{Durability, Options, Protection};
 pub use record::{Field, List};
 pub use table::{BlobWriter, Range, Ref, Refs, Table, TableDef, TableMut};
 pub use txn::{ReadTxn, WriteTxn};

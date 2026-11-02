@@ -6,6 +6,7 @@ mod copy;
 mod recovery;
 
 pub use backup::BackupMode;
+pub use recovery::Recovery;
 
 use std::{
     fmt,
@@ -19,11 +20,11 @@ use crate::{
     Durability, Encryption, Error, Options, ReadTxn, Result, WriteTxn,
     alloc::Allocator,
     crypto::{self, Crypt},
-    io::{IoBackend, Memory, PageWrite},
-    num::{Padded, lock, mul, read, to_u64, to_usize, write},
+    io::{IoBackend, Memory, PageWrite, Protected},
+    num::{Padded, lock, read, to_u64, to_usize, usize_from, write},
     pager::{
         Meta, Pager,
-        meta::{self, HEADER_LEN, MAX_PAGE_SIZE, META_LEN, MIN_PAGE_SIZE, meta_page},
+        meta::{self, HEADER_COPIES, HEADER_LEN, Header, meta_pages},
     },
     txn::Published,
 };
@@ -65,6 +66,7 @@ pub(crate) struct Inner {
     /// referenced are pinned by readers (or are `latest`).
     published: Mutex<Vec<Weak<Published>>>,
     poisoned: AtomicBool,
+    recovery: Option<Recovery>,
 }
 
 /// How a database file's space is used; see [`Db::stats`].
@@ -79,7 +81,14 @@ pub struct Stats {
     /// healthy file holds up to one large transaction's worth of these.
     /// [`Db::copy_to`] leaves them behind.
     pub free_bytes: u64,
+    /// Pages this handle has found damaged and repaired. Anything above zero
+    /// means the storage is losing data; see [`Protection`](crate::Protection).
+    pub repaired_pages: u64,
 }
+
+/// The first bytes of a new file reach the disk alone, so a crash leaves a
+/// whole header or none: disks keep or lose a sector whole.
+const HEADER_SECTOR: usize = 512;
 
 /// State owned by whichever transaction is writing.
 pub(crate) struct WriterState {
@@ -99,7 +108,8 @@ impl Db {
     /// Opens the database file at `path`, creating it if it doesn't exist.
     ///
     /// If the last process crashed mid-commit, this rolls back to the last
-    /// commit that reached the disk in one piece. The file stays locked until
+    /// commit that reached the disk in one piece, which
+    /// [`recovery`](Self::recovery) reports. The file stays locked until
     /// the last clone of the handle is dropped.
     ///
     /// ```no_run
@@ -115,7 +125,7 @@ impl Db {
     /// Fails with [`Error::Io`] if the file can't be read or another handle
     /// has it locked, with [`Error::InvalidOptions`] for options it can't
     /// use, with [`Error::Corruption`] for a file that isn't a tachyon-db
-    /// database, and with [`Error::WrongKey`] for an encrypted file the key
+    /// database, which is left as it was, and with [`Error::WrongKey`] for an encrypted file the key
     /// doesn't open.
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
@@ -154,29 +164,20 @@ impl Db {
         meta::check_page_size(options.page_size)?;
         // Not kept: from here on only derived keys stay in memory.
         let encryption = options.encryption.take();
-        let created = io.size()? == 0 || unfinished(&*io)?;
-        let (page_size, crypt) = if created {
-            let crypt = create(&*io, options.page_size, encryption.as_ref())?;
-            (options.page_size, crypt)
-        } else if let Some(encryption) = &encryption {
-            let mut header = [0; crypto::HEADER_LEN];
-            io.read_at(0, &mut header)?;
-            if meta::is_plain_header(&header) {
-                return Err(Error::InvalidOptions("the file is not encrypted"));
-            }
-            let (crypt, page_size) = Crypt::open(encryption, &header)?;
-            (page_size, Some(crypt))
+        let created = unfinished(&*io)?;
+        let (io, crypt) = if created {
+            create(io, &options, encryption.as_ref())?
         } else {
-            let mut header = [0; HEADER_LEN];
-            io.read_at(0, &mut header)?;
-            (meta::decode_header(&header)?, None)
+            let (header, crypt) = read_header(&*io, encryption.as_ref())?;
+            (Protected::new(io, header), crypt)
         };
-        let pager = Pager::new(io, to_usize(page_size.into())?, options.cache_bytes, crypt);
-        let state = recovery::recover(&pager)?;
+        let pager = Pager::new(io, options.cache_bytes, crypt);
+        let (state, recovery) = recovery::recover(&pager)?;
+        let repaired = recovery.is_some();
         let db = Self {
-            inner: Arc::new(Inner::new(pager, options, state)),
+            inner: Arc::new(Inner::new(pager, options, state, recovery)),
         };
-        Ok((db, created))
+        Ok((db, created || repaired))
     }
 
     /// Starts a read-only transaction on the latest committed state.
@@ -290,6 +291,7 @@ impl Db {
         Ok(Stats {
             file_bytes,
             free_bytes,
+            repaired_pages: self.inner.pager.protected().repaired(),
         })
     }
 
@@ -297,10 +299,40 @@ impl Db {
     /// exactly once. This reads the whole database from the disk, past the
     /// page cache, and waits for the active write transaction.
     ///
+    /// Reading also repairs what [`Protection`](crate::Protection) can, so
+    /// running this now and then keeps damage from piling up on pages nobody
+    /// reads. Only what can't be repaired is reported.
+    ///
     /// # Errors
     /// Fails with [`Error::Corruption`] describing the first problem found.
     pub fn check_integrity(&self) -> Result<()> {
         self.begin_write()?.check_integrity()
+    }
+
+    /// What this open had to give up, if anything.
+    ///
+    /// A valid meta slot whose commit fails its checks looks the same whether
+    /// a crash cut that commit short or the disk damaged it afterwards. Either
+    /// way the database opens at the previous commit, and it passes
+    /// [`check_integrity`](Self::check_integrity), so this is the only sign
+    /// that a commit is gone. The next commit overwrites what's left of it.
+    ///
+    /// After a crash under [`Durability::Immediate`], this can mean a commit
+    /// that never returned. If the program knows its last commit returned, a
+    /// report here means the storage lost data.
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// assert!(db.recovery().is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn recovery(&self) -> Option<&Recovery> {
+        self.inner.recovery.as_ref()
     }
 
     /// The name of the I/O backend in use, such as `"posix"`.
@@ -319,70 +351,136 @@ impl fmt::Debug for Db {
     }
 }
 
-/// Writes an empty state, then the header, into a new file: a file
-/// without a header was never finished, which [`unfinished`] relies on.
+/// Writes the header's first sector, then the rest of the file. A file that
+/// has that sector is recognized as ours from then on, however little else
+/// arrived; [`recovery::recover`] finishes one that has no meta yet.
 fn create(
-    io: &dyn IoBackend,
-    page_size: u32,
+    io: Box<dyn IoBackend>,
+    options: &Options,
     encryption: Option<&Encryption>,
-) -> Result<Option<Crypt>> {
-    let page_size = to_usize(page_size.into())?;
-    let (crypt, header) = if let Some(encryption) = encryption {
-        let (crypt, header) = Crypt::create(encryption, page_size)?;
-        (Some(crypt), header)
-    } else {
-        let mut header = meta::encode_header(u32::try_from(page_size).unwrap_or(0));
-        header.resize(page_size, 0);
-        (None, header)
+) -> Result<(Protected, Option<Crypt>)> {
+    let header = Header {
+        page_size: options.page_size,
+        protection: options.protection,
     };
-    io.write_batch(vec![PageWrite {
-        offset: mul(meta_page(false), to_u64(page_size))?,
-        data: Meta::empty().to_page(crypt.as_ref(), false, page_size)?,
-    }])?;
-    io.sync()?;
+    let (crypt, mut sector, len) = if let Some(encryption) = encryption {
+        let (crypt, page) = Crypt::create(encryption, header)?;
+        (Some(crypt), page, crypto::HEADER_LEN)
+    } else {
+        let mut page = meta::encode_header(header);
+        page.resize(usize_from(header.page_size), 0);
+        (None, page, HEADER_LEN)
+    };
+    let held = sector.get(..len).unwrap_or_default().to_vec();
+    for offset in HEADER_COPIES.into_iter().skip(1) {
+        if let Some(copy) = sector.get_mut(offset..offset.saturating_add(len)) {
+            copy.copy_from_slice(&held);
+        }
+    }
+    let rest = sector.split_off(HEADER_SECTOR);
     io.write_batch(vec![PageWrite {
         offset: 0,
-        data: header,
+        data: sector,
     }])?;
     io.sync()?;
-    Ok(crypt)
+    let io = Protected::new(io, header);
+    io.raw().write_batch(vec![PageWrite {
+        offset: to_u64(HEADER_SECTOR),
+        data: rest,
+    }])?;
+    let page_size = io.payload();
+    let mut metas = Vec::new();
+    for page in meta_pages(false) {
+        metas.push(PageWrite {
+            offset: to_u64(page_size).saturating_mul(page),
+            data: Meta::empty().to_page(crypt.as_ref(), page, page_size)?,
+        });
+    }
+    io.write_batch(metas)?;
+    io.sync()?;
+    Ok((io, crypt))
 }
 
-/// Whether [`create`] was interrupted: no header, no more than it writes,
-/// and no meta slot holding a commit at any page size. Then nothing was
-/// ever stored and the file can be created again.
-fn unfinished(io: &dyn IoBackend) -> Result<bool> {
-    let size = io.size()?;
-    if size > mul(2, MAX_PAGE_SIZE.into())? {
-        return Ok(false);
-    }
-    let mut header = [0; HEADER_LEN];
-    let head = header
-        .get_mut(..to_usize(size.min(to_u64(HEADER_LEN)))?)
+/// Reads whichever copy of the header survives, and restores the others.
+fn read_header(
+    io: &dyn IoBackend,
+    encryption: Option<&Encryption>,
+) -> Result<(Header, Option<Crypt>)> {
+    let size = io.size()?.min(u64::from(meta::MIN_PAGE_SIZE));
+    let mut head = vec![0; to_usize(size)?];
+    io.read_at(0, &mut head)?;
+    let (header, crypt, offset) = parse_header(&head, encryption)?;
+    let len = if crypt.is_some() {
+        crypto::HEADER_LEN
+    } else {
+        HEADER_LEN
+    };
+    let good = head
+        .get(offset..offset.saturating_add(len))
         .unwrap_or_default();
-    io.read_at(0, head)?;
-    if header != [0; HEADER_LEN] {
-        return Ok(false);
+    let writes = HEADER_COPIES
+        .into_iter()
+        .filter(|&copy| head.get(copy..copy.saturating_add(len)) != Some(good))
+        .map(|copy| PageWrite {
+            offset: to_u64(copy),
+            data: good.to_vec(),
+        })
+        .collect::<Vec<_>>();
+    // Best effort: this copy is enough to run on.
+    if !writes.is_empty() {
+        drop(io.write_batch(writes));
     }
-    let mut page_size = u64::from(MIN_PAGE_SIZE);
-    while page_size <= MAX_PAGE_SIZE.into() {
-        for slot in [false, true] {
-            let offset = mul(meta_page(slot), page_size)?;
-            let mut buf = [0; META_LEN];
-            if offset.saturating_add(to_u64(META_LEN)) <= size {
-                io.read_at(offset, &mut buf)?;
-                if Meta::decode(&buf).is_ok_and(|m| m.txn > 0) {
-                    return Ok(false);
-                }
+    Ok((header, crypt))
+}
+
+/// The first valid header in `head`, with its offset. An error is the first
+/// copy's, which is what a file that was never ours deserves.
+pub(crate) fn parse_header(
+    head: &[u8],
+    encryption: Option<&Encryption>,
+) -> Result<(Header, Option<Crypt>, usize)> {
+    let mut first_error = None;
+    for offset in HEADER_COPIES {
+        let Some(copy) = head.get(offset..) else {
+            break;
+        };
+        let attempt = if let Some(encryption) = encryption {
+            if meta::is_plain_header(copy) {
+                return Err(Error::InvalidOptions("the file is not encrypted"));
+            }
+            copy.first_chunk()
+                .ok_or(Error::Corruption("truncated header"))
+                .and_then(|sealed| Crypt::open(encryption, sealed))
+                .map(|(crypt, header)| (header, Some(crypt)))
+        } else {
+            meta::decode_header(copy).map(|header| (header, None))
+        };
+        match attempt {
+            Ok((header, crypt)) => return Ok((header, crypt, offset)),
+            Err(e) => {
+                first_error.get_or_insert(e);
             }
         }
-        page_size = page_size.saturating_mul(2);
     }
-    Ok(true)
+    Err(first_error.unwrap_or(Error::Corruption("not a tachyon-db file")))
+}
+
+/// Whether the file is empty, or is all that [`create`]'s first write can
+/// leave if a crash lost its data but kept its size. Anything else isn't new,
+/// and must never be written over.
+fn unfinished(io: &dyn IoBackend) -> Result<bool> {
+    let size = io.size()?;
+    if size > to_u64(HEADER_SECTOR) {
+        return Ok(false);
+    }
+    let mut sector = [0; HEADER_SECTOR];
+    let head = sector.get_mut(..to_usize(size)?).unwrap_or_default();
+    io.read_at(0, head)?;
+    Ok(head.iter().all(|&b| b == 0))
 }
 
 impl Inner {
-    fn new(pager: Pager, options: Options, state: WriterState) -> Self {
+    fn new(pager: Pager, options: Options, state: WriterState, recovery: Option<Recovery>) -> Self {
         let latest = Arc::new(Published::new(state.meta));
         Self {
             pager,
@@ -392,6 +490,7 @@ impl Inner {
             writer: Mutex::new(Some(state)),
             writer_free: Condvar::new(),
             poisoned: AtomicBool::new(false),
+            recovery,
         }
     }
 

@@ -15,6 +15,9 @@ pub enum Error {
     /// Stored data failed a checksum or structural check. The message says
     /// which one.
     Corruption(&'static str),
+    /// A change failed part-way, so this transaction can't commit and has to
+    /// be dropped. The database itself is fine.
+    TransactionFailed,
     /// An earlier commit failed part-way, so this handle can't tell what
     /// reached the disk. Reopen the database to recover its last commit.
     Poisoned,
@@ -59,6 +62,9 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Corruption(what) => write!(f, "database corruption: {what}"),
+            Self::TransactionFailed => {
+                f.write_str("a change failed part-way; drop this transaction")
+            }
             Self::Poisoned => f.write_str("an earlier commit failed; reopen the database"),
             Self::KeyTooLarge { len, max } => write!(f, "key of {len} bytes exceeds {max}"),
             Self::TableNotFound(name) => write!(f, "table {name:?} does not exist"),

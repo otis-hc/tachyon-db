@@ -61,7 +61,8 @@ before it splits. Ascending keys fill pages completely.
 The crate itself has no `unsafe`, which `lib.rs` forbids, and no dependencies
 unless you turn on a feature. Crash recovery is tested by cutting the power on
 a simulated disk, where each unsynced write survives whole, torn or not at all,
-and the same tests run against encrypted files.
+then flipping bits in every page, and by killing a real process mid-commit. The
+same tests run against encrypted files.
 
 ## Tables
 
@@ -195,14 +196,15 @@ This goes further than a per-page MAC, as in SQLCipher:
 - **There's a key per commit, per blob and per meta write**, derived with HKDF,
   so no key nears the amount its cipher may seal over a file's lifetime.
 - **Blobs are authenticated page by page**, so a seek in `BlobReader` still
-  returns only authentic bytes. Plain blobs verify only when read in full.
+  returns only authentic bytes.
 
 > [!WARNING]
 > Some things are out of reach:
 >
 > - **Rollback of the whole file.** Restoring an entire older copy gives a valid
->   older database, and nothing inside a file can tell. Damaging the newest meta
->   slot likewise falls back to the previous one, as a crash would.
+>   older database, and nothing inside a file can tell. Damaging the newest
+>   commit likewise falls back to the previous one, as a crash would, which
+>   `Db::recovery` reports.
 > - **Memory.** Keys and cached pages are plaintext in RAM. Keys, nodes and blob
 >   buffers are wiped when dropped, on a best-effort basis: values you read are
 >   yours to wipe, short-lived key copies aren't covered, and swap and core dumps
@@ -258,6 +260,28 @@ No feature is on by default:
 The encryption providers are dependencies with their own `unsafe`, and AWS-LC is
 C. Without their features, none of that gets built.
 
+## Surviving a failing disk
+
+Checksums always detect damage. `Options::protection`, fixed when a file is
+created, decides whether it can also be repaired:
+
+| `Protection` | Repairs | File size | Bulk writes |
+|---|---|---|---|
+| `None`, the default | Nothing: damage is an error | 1x | 1x |
+| `Ecc` | 16 bad bytes in each of a page's 16 columns, and any 240-byte burst | 1.15x | 1.5 to 2.5x slower |
+| `Mirror` | The same, and a whole lost page | 2.3x | 2.0 to 3.5x slower |
+
+The figures are for 4 KiB pages. Reading healthy pages and single fsynced commits
+cost about the same in every mode. Any 16 bad bytes in a page are always repaired,
+and far more usually are, as long as no column takes more than 16.
+
+A repaired page is rewritten in place. `Db::stats` counts these in
+`repaired_pages`, and a count that rises means the disk is failing. Damage is only
+found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
+repairs, everything live. `Ecc` can't repair a page that can't be read at all,
+which then fails its reads, or costs the last commit if it's part of that commit.
+`Mirror` keeps both copies on one disk, so it's no substitute for a backup.
+
 ## How it stays consistent
 
 - Committed pages are never modified. A write transaction copies the pages it
@@ -267,12 +291,20 @@ C. Without their features, none of that gets built.
   commit writes all its pages and the meta slot in one unordered batch, then
   syncs once.
 - Blobs carry their own CRC32C and the transaction that wrote them, so they
-  share the commit's single sync.
+  share the commit's single sync. Each blob page also ends in a CRC32C of
+  itself, or a tag, so a read of any part of a blob is checked.
 - On open, the newer of the two meta slots is used only if every page and blob
-  written since the last durable commit verifies. Otherwise the older slot, which
-  is durable, is used.
+  written since the last durable commit reads and verifies. Otherwise the older slot, which
+  is durable, is used, and `Db::recovery` says so: a commit cut short by a crash
+  and one damaged later look the same, and the older state passes
+  `check_integrity`, so check it if your data can't afford to lose a commit
+  silently.
 - The free list is stored as a snapshot plus each commit's changes, so a commit
   writes what it changed rather than the whole list.
+- Page 0 holds four copies of the header and each meta slot is written twice, so
+  either survives losing a copy.
+- Each protected page also carries its own CRC32C and 16 interleaved RS(255, 223)
+  codewords. The code runs only if the CRC fails, and the CRC checks its result.
 - Pages freed by a transaction are reused only after every reader has moved past
   it and it's durable.
 

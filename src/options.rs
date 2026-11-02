@@ -26,7 +26,8 @@ use crate::Encryption;
 #[non_exhaustive]
 pub enum Durability {
     /// [`commit`](crate::WriteTxn::commit) returns after an fsync, so no crash
-    /// can lose a commit that has returned.
+    /// can lose a commit that has returned. Storage that damages it later can,
+    /// which [`Db::recovery`](crate::Db::recovery) reports.
     #[default]
     Immediate,
     /// [`commit`](crate::WriteTxn::commit) skips the fsync. A crash can lose
@@ -37,15 +38,65 @@ pub enum Durability {
     Eventual,
 }
 
+/// What a file spends on surviving storage that damages it, fixed when the file
+/// is created.
+///
+/// Checksums always detect damage. These modes are about repairing it, without
+/// losing data or a commit. Reads of healthy pages cost next to nothing in any
+/// mode; the price is space and the time to encode writes.
+///
+/// A repaired page is rewritten where it is. [`Db::stats`](crate::Db::stats)
+/// counts them, so a rising count is the sign of a failing disk, and
+/// [`Db::check_integrity`](crate::Db::check_integrity) repairs everything it
+/// reads, which keeps damage from piling up in pages nobody reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Protection {
+    /// No repair and no overhead: damage is an error.
+    #[default]
+    None,
+    /// About 13% of each page is Reed-Solomon parity. That repairs up to 16 bad
+    /// bytes in each of a page's 16 columns (at 4 KiB) and any burst of 240
+    /// bytes, but not a page that can't be read at all.
+    Ecc,
+    /// [`Ecc`](Self::Ecc), and a second copy of every page 1 MiB away (at
+    /// 4 KiB), which also survives losing a whole page. Files are about 2.3
+    /// times the size of [`None`](Self::None) and every write happens twice.
+    /// Both copies are on one disk, so this is no substitute for a backup.
+    Mirror,
+}
+
+impl Protection {
+    pub(crate) const fn id(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Ecc => 1,
+            Self::Mirror => 2,
+        }
+    }
+
+    pub(crate) const fn from_id(id: u32) -> Option<Self> {
+        match id {
+            0 => Some(Self::None),
+            1 => Some(Self::Ecc),
+            2 => Some(Self::Mirror),
+            _ => None,
+        }
+    }
+}
+
 /// How to open a database.
 ///
-/// `page_size` and the cipher are fixed when the file is created, and are read
+/// `page_size`, `protection` and the cipher are fixed when the file is created, and are read
 /// back from the file on later opens. The other options apply to one open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Page size in bytes for new files, a power of two from 4 KiB to 64 KiB.
-    /// Keys and values stored in a leaf are limited to a fraction of it.
+    /// Keys and values stored in a leaf are limited to a fraction of what
+    /// [`protection`](Self::protection) leaves of it.
     pub page_size: u32,
+    /// How new files survive damage.
+    pub protection: Protection,
     /// How much memory cached pages may use, in bytes.
     pub cache_bytes: usize,
     /// When commits reach stable storage.
@@ -62,6 +113,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             page_size: 4096,
+            protection: Protection::None,
             cache_bytes: 16 << 20,
             durability: Durability::Immediate,
             encryption: None,

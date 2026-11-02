@@ -4,7 +4,7 @@
 //! live above it, in [`table`](crate::table) and [`blob`](crate::blob).
 
 mod cursor;
-mod node;
+pub(crate) mod node;
 mod write;
 
 use std::sync::Arc;
@@ -53,6 +53,11 @@ pub(crate) trait Source {
     /// `ptr`'s node, if it can be borrowed without touching shared state.
     fn pinned(&self, _ptr: &NodePtr) -> Option<&Arc<Node>> {
         None
+    }
+
+    /// Pages a walk of this source can meet, which bounds a [`Cursor`].
+    fn page_limit(&self) -> u64 {
+        u64::MAX
     }
 
     /// A write transaction's change counter for a table; see [`Range`](crate::Range).

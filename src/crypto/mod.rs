@@ -49,7 +49,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Error, Result, pager::meta};
+use crate::{
+    Error, Result,
+    pager::meta::{self, Header},
+};
 
 /// Bound into every derived key.
 const DOMAIN: &[u8] = b"tachyon-db encryption v1";
@@ -350,17 +353,16 @@ fn header_key(secret: &dyn Extracted) -> Result<Box<dyn PageKey>> {
 
 impl Crypt {
     /// Keys a new file, returning them with its first page.
-    pub(crate) fn create(enc: &Encryption, page_size: usize) -> Result<(Self, Vec<u8>)> {
+    pub(crate) fn create(enc: &Encryption, file: Header) -> Result<(Self, Vec<u8>)> {
         let backend = enc.provider.backend(enc.cipher)?;
-        let mut page = vec![0; page_size];
+        let mut page = vec![0; crate::num::usize_from(file.page_size)];
         backend.random(&mut page)?;
         let (salt, rest) = page.split_at_mut(SALT_LEN);
         let secret = backend.extract(salt, &enc.key.0.0);
         let (tag_out, rest) = rest.split_at_mut(TAG_LEN);
         let body = rest.get_mut(..BODY_LEN).ok_or_else(too_short)?;
         let (header, cipher_id) = body.split_at_mut(meta::HEADER_LEN);
-        let size = u32::try_from(page_size).map_err(|_| crate::num::overflow())?;
-        header.copy_from_slice(&meta::encode_header(size));
+        header.copy_from_slice(&meta::encode_header(file));
         cipher_id.fill(enc.cipher.id());
         tag_out.copy_from_slice(&header_key(&*secret)?.seal(0, body)?);
         let crypt = Self {
@@ -372,8 +374,8 @@ impl Crypt {
     }
 
     /// Keys an existing file from the start of its first page, returning
-    /// them with the page size.
-    pub(crate) fn open(enc: &Encryption, page: &[u8; HEADER_LEN]) -> Result<(Self, u32)> {
+    /// them with its header.
+    pub(crate) fn open(enc: &Encryption, page: &[u8; HEADER_LEN]) -> Result<(Self, Header)> {
         let backend = enc.provider.backend(HEADER_CIPHER)?;
         let (salt, rest) = page.split_at(SALT_LEN);
         let (tag, sealed) = rest.split_at(TAG_LEN);
@@ -385,7 +387,7 @@ impl Crypt {
             .open(0, &tag, &mut body)
             .map_err(|_| Error::WrongKey)?;
         let (header, cipher_id) = body.split_at(meta::HEADER_LEN);
-        let page_size = meta::decode_header(header)?;
+        let file = meta::decode_header(header)?;
         let cipher = cipher_id
             .first()
             .and_then(|&id| Cipher::from_id(id))
@@ -396,7 +398,7 @@ impl Crypt {
             cipher,
             secret,
         };
-        Ok((crypt, page_size))
+        Ok((crypt, file))
     }
 
     /// The key of every node and free-list page written by `txn`.

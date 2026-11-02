@@ -13,7 +13,6 @@ use crate::{
     btree::{self, Node, Source, WriteSet, max_entry, max_inline},
     catalog::TableMeta,
     db::{Inner, WriterState},
-    num::{mul, to_u64},
     pager::{NodePtr, Pager},
 };
 
@@ -76,9 +75,7 @@ pub(super) struct OpenTable {
 impl TxState {
     pub(super) const fn check_failed(&self) -> Result<()> {
         if self.failed {
-            return Err(Error::Corruption(
-                "transaction failed part-way and cannot continue",
-            ));
+            return Err(Error::TransactionFailed);
         }
         Ok(())
     }
@@ -279,14 +276,14 @@ impl WriteTxn {
     /// Bytes in the file, and those that hold nothing live.
     pub(crate) fn space(&self) -> Result<(u64, u64)> {
         let pager = &self.db.pager;
-        let page_size = to_u64(pager.page_size());
+        let io = pager.protected();
         let st = self.st()?;
-        let file = pager.io().size()?;
-        let live_end = mul(st.ws.alloc.next_page(), page_size)?;
+        let file = io.raw().size()?;
+        let live_end = io.stored_bytes(st.ws.alloc.next_page());
         let unused: u64 = st.ws.alloc.unused().map(|(_, pages)| pages).sum();
         let free = file
             .saturating_sub(live_end)
-            .saturating_add(mul(unused, page_size)?);
+            .saturating_add(io.stored_bytes(unused));
         Ok((file, free))
     }
 
@@ -420,6 +417,10 @@ impl Source for WriteTxn {
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
         self.st()?.ws.load(&self.db.pager, ptr)
+    }
+
+    fn page_limit(&self) -> u64 {
+        self.st().map_or(u64::MAX, |st| st.ws.alloc.next_page())
     }
 
     fn table_generation(&self, index: usize) -> Option<u64> {

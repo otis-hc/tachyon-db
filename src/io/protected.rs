@@ -1,0 +1,442 @@
+//! Repairing what the storage damages, between the pager and the backend.
+//!
+//! Above this layer a page is just smaller. Below it, a page is
+//! `payload | crc32c | padding | parity`, read as a matrix of `stripes` columns
+//! and [`CODEWORD`] rows: each column is one Reed-Solomon codeword, so damage
+//! that's contiguous on disk spreads over all of them.
+//!
+//! A read checks the CRC and touches the code only if that fails. The CRC then
+//! checks the repair, since a page damaged past the code's limit can decode
+//! into a wrong one. What can't be repaired is passed up as it is, for the
+//! pager's checks to refuse.
+//!
+//! Repaired pages are rewritten where they are, which breaks no promise of
+//! copy-on-write: the bytes are the ones committed, and a crash during the
+//! rewrite leaves no more damage than was there.
+//!
+//! [`Protection::Mirror`] also keeps each page a group's distance away, so
+//! that damage to a region of the disk doesn't take both copies.
+
+use std::{
+    fmt, io,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::{IoBackend, PageWrite};
+use crate::{
+    Protection,
+    checksum::crc32c,
+    ecc::{self, CODEWORD, MESSAGE},
+    num::{to_u64, usize_from},
+    pager::meta::Header,
+};
+
+const CRC_LEN: usize = 4;
+/// Pages in a mirror group, whose copies fill the next group's space.
+const GROUP_PAGES: u64 = 256;
+const GROUP_SHIFT: u32 = GROUP_PAGES.trailing_zeros();
+const COPY_BIT: u64 = GROUP_PAGES;
+
+/// Codeword columns in a page.
+const fn stripes(page_size: usize) -> usize {
+    match page_size.checked_div(CODEWORD) {
+        Some(stripes) => stripes,
+        None => 0,
+    }
+}
+
+/// What a page of `header` holds above this layer.
+fn payload(header: Header) -> usize {
+    let page_size = usize_from(header.page_size);
+    match header.protection {
+        Protection::None => page_size,
+        Protection::Ecc | Protection::Mirror => stripes(page_size)
+            .saturating_mul(MESSAGE)
+            .saturating_sub(CRC_LEN),
+    }
+}
+
+/// A backend, with [`Protection`] applied to everything but page 0, which the
+/// caller writes in full through [`raw`](Self::raw).
+pub(crate) struct Protected {
+    backend: Box<dyn IoBackend>,
+    header: Header,
+    page_size: usize,
+    payload: usize,
+    repaired: AtomicU64,
+}
+
+impl fmt::Debug for Protected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Protected")
+            .field("backend", &self.backend)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+fn misaligned() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "protected I/O must cover whole pages",
+    )
+}
+
+impl Protected {
+    pub(crate) fn new(backend: Box<dyn IoBackend>, header: Header) -> Self {
+        Self {
+            backend,
+            header,
+            page_size: usize_from(header.page_size),
+            payload: payload(header),
+            repaired: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> Box<dyn IoBackend> {
+        self.backend
+    }
+
+    pub(crate) fn raw(&self) -> &dyn IoBackend {
+        &*self.backend
+    }
+
+    pub(crate) const fn header(&self) -> Header {
+        self.header
+    }
+
+    pub(crate) const fn payload(&self) -> usize {
+        self.payload
+    }
+
+    /// Pages repaired since this handle was opened.
+    pub(crate) fn repaired(&self) -> u64 {
+        self.repaired.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the file that `pages` pages take up.
+    pub(crate) fn stored_bytes(&self, pages: u64) -> u64 {
+        let copies = if self.header.protection == Protection::Mirror {
+            2
+        } else {
+            1
+        };
+        pages
+            .saturating_mul(to_u64(self.page_size))
+            .saturating_mul(copies)
+    }
+
+    /// Where the first copy of `page` is, in pages.
+    const fn place(&self, page: u64) -> u64 {
+        match self.header.protection {
+            Protection::None | Protection::Ecc => page,
+            Protection::Mirror => {
+                ((page >> GROUP_SHIFT) << (GROUP_SHIFT + 1)) | (page & (GROUP_PAGES - 1))
+            }
+        }
+    }
+
+    fn offset_of(&self, placed: u64) -> io::Result<u64> {
+        placed
+            .checked_mul(to_u64(self.page_size))
+            .ok_or_else(misaligned)
+    }
+
+    /// The page at the start of `offset`, which must be on a page boundary.
+    fn page_at(&self, offset: u64) -> io::Result<u64> {
+        let payload = to_u64(self.payload);
+        let page = offset.checked_div(payload).ok_or_else(misaligned)?;
+        if page.checked_mul(payload) == Some(offset) {
+            Ok(page)
+        } else {
+            Err(misaligned())
+        }
+    }
+
+    /// Turns a payload into the page that holds it.
+    fn seal(&self, payload: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32c(payload).to_le_bytes());
+        out.resize(start.saturating_add(self.page_size), 0);
+        let Some(block) = out.get_mut(start..) else {
+            return;
+        };
+        let stripes = stripes(self.page_size);
+        for stripe in 0..stripes {
+            let message = block.iter().skip(stripe).step_by(stripes).take(MESSAGE);
+            let parity = ecc::encode(message.copied());
+            let first = MESSAGE.saturating_mul(stripes).saturating_add(stripe);
+            for (byte, p) in block.iter_mut().skip(first).step_by(stripes).zip(parity) {
+                *byte = p;
+            }
+        }
+    }
+
+    fn intact(&self, block: &[u8]) -> bool {
+        let (payload, rest) = block.split_at(self.payload.min(block.len()));
+        rest.first_chunk() == Some(&crc32c(payload).to_le_bytes())
+    }
+
+    /// Repairs `block` in place if it's damaged, returning whether it holds
+    /// the page now, and whether it had to be repaired.
+    fn restore(&self, block: &mut [u8]) -> (bool, bool) {
+        if self.intact(block) {
+            return (true, false);
+        }
+        let stripes = stripes(self.page_size);
+        for stripe in 0..stripes {
+            let mut word = [0; CODEWORD];
+            let column = block.iter().skip(stripe).step_by(stripes);
+            for (w, &b) in word.iter_mut().zip(column) {
+                *w = b;
+            }
+            if ecc::decode(&mut word) {
+                let column = block.iter_mut().skip(stripe).step_by(stripes);
+                for (b, w) in column.zip(word) {
+                    *b = w;
+                }
+            }
+        }
+        (self.intact(block), true)
+    }
+
+    /// Reads one copy, repairing it on the disk if needed.
+    fn read_copy(&self, offset: u64, block: &mut [u8]) -> io::Result<bool> {
+        self.backend.read_at(offset, block)?;
+        let (good, changed) = self.restore(block);
+        if good && changed {
+            self.write_back(offset, block);
+        }
+        Ok(good)
+    }
+
+    /// Best effort: the page was read, so a failure here loses nothing yet.
+    fn write_back(&self, offset: u64, block: &[u8]) {
+        self.repaired.fetch_add(1, Ordering::Relaxed);
+        drop(self.backend.write_batch(vec![PageWrite {
+            offset,
+            data: block.to_vec(),
+        }]));
+    }
+
+    fn read_page(&self, page: u64, block: &mut [u8]) -> io::Result<()> {
+        let placed = self.place(page);
+        let offset = self.offset_of(placed)?;
+        let first = self.read_copy(offset, block);
+        if matches!(first, Ok(true)) || self.header.protection != Protection::Mirror {
+            return first.map(drop);
+        }
+        let mut other = vec![0; self.page_size];
+        let copy = self.offset_of(placed | COPY_BIT)?;
+        if matches!(self.read_copy(copy, &mut other), Ok(true)) {
+            block.copy_from_slice(&other);
+            self.write_back(offset, block);
+            return Ok(());
+        }
+        first.map(drop)
+    }
+}
+
+impl IoBackend for Protected {
+    /// Pages this layer can address, as bytes above it.
+    fn size(&self) -> io::Result<u64> {
+        let size = self.backend.size()?;
+        if self.header.protection == Protection::None {
+            return Ok(size);
+        }
+        let mut pages = size.checked_div(to_u64(self.page_size)).unwrap_or(0);
+        if self.header.protection == Protection::Mirror {
+            let group = (pages >> (GROUP_SHIFT + 1)) << GROUP_SHIFT;
+            let within = pages & (2 * GROUP_PAGES - 1);
+            pages = group.saturating_add(within.min(GROUP_PAGES));
+        }
+        Ok(pages.saturating_mul(to_u64(self.payload)))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.header.protection == Protection::None {
+            return self.backend.read_at(offset, buf);
+        }
+        let first = self.page_at(offset)?;
+        let mut block = vec![0; self.page_size];
+        for (page, out) in (first..).zip(buf.chunks_mut(self.payload)) {
+            self.read_page(page, &mut block)?;
+            let held = block.get(..out.len()).ok_or_else(misaligned)?;
+            out.copy_from_slice(held);
+        }
+        Ok(())
+    }
+
+    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+        if self.header.protection == Protection::None {
+            return self.backend.write_batch(writes);
+        }
+        let mut sealed = Vec::with_capacity(writes.len());
+        for write in writes {
+            let first = self.page_at(write.offset)?;
+            let count = write.data.len().div_ceil(self.payload);
+            if count.checked_mul(self.payload) != Some(write.data.len()) {
+                return Err(misaligned());
+            }
+            let mut data = Vec::with_capacity(count.saturating_mul(self.page_size));
+            for payload in write.data.chunks(self.payload) {
+                self.seal(payload, &mut data);
+            }
+            if self.header.protection == Protection::Mirror {
+                for (page, block) in (first..).zip(data.chunks(self.page_size)) {
+                    let placed = self.place(page);
+                    for at in [placed, placed | COPY_BIT] {
+                        sealed.push(PageWrite {
+                            offset: self.offset_of(at)?,
+                            data: block.to_vec(),
+                        });
+                    }
+                }
+            } else {
+                sealed.push(PageWrite {
+                    offset: self.offset_of(first)?,
+                    data,
+                });
+            }
+        }
+        self.backend.write_batch(sealed)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.backend.sync()
+    }
+
+    fn name(&self) -> &'static str {
+        self.backend.name()
+    }
+}
+
+/// Bytes of a stream that fit in `size` whole payloads, for buffers.
+pub(crate) fn whole_pages(size: usize, payload: usize) -> usize {
+    size.checked_div(payload)
+        .unwrap_or(0)
+        .saturating_mul(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{io::Memory, pager::meta::Header};
+
+    fn protected(protection: Protection) -> (Memory, Protected) {
+        let memory = Memory::new();
+        let header = Header {
+            page_size: 4096,
+            protection,
+        };
+        (memory.clone(), Protected::new(Box::new(memory), header))
+    }
+
+    fn write_random(io: &Protected) -> Vec<u8> {
+        let mut data = vec![0; io.payload()];
+        rand::fill(&mut data[..]);
+        let write = PageWrite {
+            offset: to_u64(io.payload()),
+            data: data.clone(),
+        };
+        io.write_batch(vec![write]).unwrap();
+        data
+    }
+
+    fn read(io: &Protected) -> Vec<u8> {
+        let mut out = vec![0; io.payload()];
+        io.read_at(to_u64(io.payload()), &mut out).unwrap();
+        out
+    }
+
+    fn damage(memory: &Memory, offset: usize, bytes: &[u8]) {
+        memory
+            .write_batch(vec![PageWrite {
+                offset: to_u64(offset),
+                data: bytes.to_vec(),
+            }])
+            .unwrap();
+    }
+
+    /// Up to the code's limit in every column, anywhere in the page, and the
+    /// repair reaches the disk.
+    #[test]
+    fn repairs_scattered_flips_and_heals_the_disk() {
+        let (memory, io) = protected(Protection::Ecc);
+        let data = write_random(&io);
+        let healthy = memory.to_bytes();
+        let columns = stripes(4096);
+        for column in 0..columns {
+            let rows = rand::seq::index::sample(&mut rand::rng(), CODEWORD, 16);
+            for row in rows {
+                let at = 4096 + row * columns + column;
+                damage(
+                    &memory,
+                    at,
+                    &[memory.to_bytes()[at] ^ (1 << rand::random_range(0..8))],
+                );
+            }
+        }
+        assert_eq!(read(&io), data);
+        assert_eq!(io.repaired(), 1);
+        assert_eq!(memory.to_bytes(), healthy);
+    }
+
+    #[test]
+    fn repairs_a_burst() {
+        let (memory, io) = protected(Protection::Ecc);
+        let data = write_random(&io);
+        let mut burst = [0; 240];
+        rand::fill(&mut burst[..]);
+        damage(&memory, 4096 + rand::random_range(0..3800), &burst);
+        assert_eq!(read(&io), data);
+    }
+
+    /// Beyond repair it hands back something the pager's check refuses, and
+    /// never a page that passes for intact.
+    #[test]
+    fn a_ruined_page_is_passed_up_unrepaired() {
+        let (memory, io) = protected(Protection::Ecc);
+        let data = write_random(&io);
+        let mut ruin = [0; 2048];
+        rand::fill(&mut ruin[..]);
+        damage(&memory, 4096, &ruin);
+        assert_ne!(read(&io), data);
+        assert_eq!(io.repaired(), 0);
+    }
+
+    #[test]
+    fn a_mirror_replaces_a_ruined_page() {
+        let (memory, io) = protected(Protection::Mirror);
+        let data = write_random(&io);
+        let mut ruin = [0; 4096];
+        rand::fill(&mut ruin[..]);
+        damage(&memory, 4096, &ruin);
+        assert_eq!(read(&io), data);
+        assert_eq!(io.repaired(), 1);
+        assert_eq!(
+            memory.to_bytes()[4096..8192],
+            memory.to_bytes()[257 * 4096..258 * 4096]
+        );
+    }
+
+    #[test]
+    fn places_copies_apart_without_overlap() {
+        let (_, io) = protected(Protection::Mirror);
+        let mut seen = std::collections::BTreeSet::new();
+        for page in 0..4 * GROUP_PAGES {
+            assert!(seen.insert(io.place(page)));
+            assert!(seen.insert(io.place(page) | COPY_BIT));
+        }
+    }
+
+    #[test]
+    fn none_adds_nothing() {
+        let (memory, io) = protected(Protection::None);
+        let data = write_random(&io);
+        assert_eq!(io.payload(), 4096);
+        assert_eq!(memory.size().unwrap(), 8192);
+        assert_eq!(memory.to_bytes()[4096..], data);
+    }
+}

@@ -9,7 +9,7 @@ use crate::{
     btree,
     db::Inner,
     io::PageWrite,
-    pager::{Meta, meta::meta_page},
+    pager::{Meta, meta::meta_pages},
 };
 
 impl WriteTxn {
@@ -86,10 +86,12 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         freelist,
     };
     let slot = !state.durable_slot;
-    writes.push(PageWrite {
-        offset: pager.offset(meta_page(slot))?,
-        data: meta.to_page(pager.crypt(), slot, pager.page_size())?,
-    });
+    for page in meta_pages(slot) {
+        writes.push(PageWrite {
+            offset: pager.offset(page)?,
+            data: meta.to_page(pager.crypt(), page, pager.page_size())?,
+        });
+    }
     pager.write(writes)?;
     let durable = db.options.durability == Durability::Immediate;
     if durable {

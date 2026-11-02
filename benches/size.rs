@@ -1,7 +1,7 @@
 //! Disk space per workload, printed as a Markdown table: what each file
 //! weighs after a batched load, how much of that is live, and the file after
-//! every row is rewritten in small transactions. For tachyon-db, also what a
-//! packed copy of the file takes.
+//! every row is rewritten in small transactions. For tachyon-db, also what each
+//! `Protection` costs, and what a packed copy and a backup of the file take.
 //!
 //! Values are random, so they measure the engines' structures rather than
 //! how well something compresses.
@@ -19,13 +19,13 @@ mod common;
 use account::random_account;
 use common::{
     BATCH, KEYS, LARGE_VALUE_KEYS, LOAD_BATCH, Scratch, open_redb, open_sqlite, open_tachyon,
-    should_run, shuffled,
+    options, should_run, shuffled,
 };
 use redb::TableDefinition;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use tachyon_db::{Db, Options, Value};
+use tachyon_db::{BackupMode, Db, Options, Protection, Value};
 
 type Pair = (Vec<u8>, Vec<u8>);
 
@@ -42,21 +42,35 @@ trait DiskUse {
     }
 }
 
-struct Tachyon(Db, PathBuf);
+struct Tachyon {
+    db: Db,
+    path: PathBuf,
+    name: &'static str,
+}
 
 impl Tachyon {
     fn open(path: PathBuf) -> Self {
-        Self(open_tachyon(&path), path)
+        let db = open_tachyon(&path);
+        Self {
+            db,
+            path,
+            name: "Tachyon",
+        }
+    }
+
+    fn protected(path: PathBuf, protection: Protection, name: &'static str) -> Self {
+        let db = Db::open(&path, options(protection)).unwrap();
+        Self { db, path, name }
     }
 }
 
 impl DiskUse for Tachyon {
     fn name(&self) -> &'static str {
-        "Tachyon"
+        self.name
     }
 
     fn put(&self, batch: &[Pair]) {
-        let tx = self.0.begin_write().unwrap();
+        let tx = self.db.begin_write().unwrap();
         let mut table = tx.table::<[u8], [u8]>("kv").unwrap();
         for (key, value) in batch {
             table.insert(key, value).unwrap();
@@ -65,11 +79,11 @@ impl DiskUse for Tachyon {
     }
 
     fn file_bytes(&self) -> u64 {
-        fs::metadata(&self.1).unwrap().len()
+        fs::metadata(&self.path).unwrap().len()
     }
 
     fn live_bytes(&self) -> Option<u64> {
-        let stats = self.0.stats().unwrap();
+        let stats = self.db.stats().unwrap();
         Some(stats.file_bytes - stats.free_bytes)
     }
 }
@@ -148,6 +162,16 @@ fn engines(scratch: &Scratch) -> Vec<Box<dyn DiskUse>> {
     let mut engines: Vec<Box<dyn DiskUse>> = Vec::new();
     if should_run("tachyon") {
         engines.push(Box::new(Tachyon::open(scratch.file("tachyon.db"))));
+        engines.push(Box::new(Tachyon::protected(
+            scratch.file("tachyon-ecc.db"),
+            Protection::Ecc,
+            "Tachyon, `Protection::Ecc`",
+        )));
+        engines.push(Box::new(Tachyon::protected(
+            scratch.file("tachyon-mirror.db"),
+            Protection::Mirror,
+            "Tachyon, `Protection::Mirror`",
+        )));
     }
     if should_run("sqlite") {
         engines.push(Box::new(Sqlite::open(scratch.file("sqlite.db"))));
@@ -216,16 +240,24 @@ fn per_row(bytes: u64, rows: u64) -> String {
     format!("{whole}.{:02}", hundredths - whole * 100)
 }
 
-/// The file `Db::copy_to` writes from a table loaded with `rows`.
-fn packed_bytes(scratch: &Scratch, rows: &[Pair]) -> u64 {
+/// What `Db::copy_to` and `Db::backup` make of a table loaded with `rows`.
+fn copies(scratch: &Scratch, rows: &[Pair]) -> [(&'static str, u64); 2] {
     let source = Tachyon::open(scratch.file("copy-source.db"));
     for chunk in rows.chunks(LOAD_BATCH) {
         source.put(chunk);
     }
     let packed = scratch.file("packed.db");
     let target = Db::open(&packed, Options::default()).unwrap();
-    source.0.copy_to(&target).unwrap();
-    fs::metadata(&packed).unwrap().len()
+    source.db.copy_to(&target).unwrap();
+    let mut backup = Vec::new();
+    source.db.backup(&mut backup, BackupMode::AsStored).unwrap();
+    [
+        (
+            "Tachyon, after `copy_to`",
+            fs::metadata(&packed).unwrap().len(),
+        ),
+        ("Tachyon, `backup`", u64::try_from(backup.len()).unwrap()),
+    ]
 }
 
 fn main() {
@@ -273,19 +305,20 @@ fn main() {
             );
         }
         if should_run("tachyon") {
-            let bytes = packed_bytes(&scratch, &rows);
-            line(
-                &mut out,
-                &[
-                    name.to_owned(),
-                    mib(raw),
-                    "Tachyon, after `copy_to`".to_owned(),
-                    mib(bytes),
-                    mib(bytes),
-                    per_row(bytes, count),
-                    "-".to_owned(),
-                ],
-            );
+            for (copy, bytes) in copies(&scratch, &rows) {
+                line(
+                    &mut out,
+                    &[
+                        name.to_owned(),
+                        mib(raw),
+                        copy.to_owned(),
+                        mib(bytes),
+                        mib(bytes),
+                        per_row(bytes, count),
+                        "-".to_owned(),
+                    ],
+                );
+            }
         }
     }
 }

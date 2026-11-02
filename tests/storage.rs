@@ -10,7 +10,9 @@
 
 use std::io::Write;
 
-use tachyon_db::{Db, Options, TableDef, io::Memory};
+use tachyon_db::{
+    Db, Encryption, EncryptionKey, Options, Protection, Provider, TableDef, io::Memory,
+};
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 const BLOBS: TableDef<u64, [u8]> = TableDef::new("blobs");
@@ -27,7 +29,11 @@ fn value() -> Vec<u8> {
 #[test]
 fn ascending_inserts_pack_pages() {
     let rows = 20_000;
-    let db = Db::open_with(Memory::new(), Options::default()).unwrap();
+    let options = Options {
+        protection: Protection::None,
+        ..Options::default()
+    };
+    let db = Db::open_with(Memory::new(), options).unwrap();
     db.write(|tx| {
         let mut table = tx.open(ROWS)?;
         for key in 0..rows {
@@ -123,6 +129,23 @@ fn open_leaves_foreign_files_alone() {
     let mem = Memory::from_bytes(bytes.clone());
     assert!(Db::open_with(mem.clone(), Options::default()).is_err());
     assert_eq!(mem.to_bytes(), bytes);
+
+    // Not even with leading zeros, which a crash during creation can't leave
+    // on a file this long, and with or without a key.
+    let mut bytes = vec![0; 64];
+    bytes.extend((0..rand::random_range(1000..100_000)).map(|_| rand::random::<u8>()));
+    let keyed = Provider::ALL.first().map(|&provider| Options {
+        encryption: Some(Encryption::new(
+            EncryptionKey::new(rand::random()),
+            provider,
+        )),
+        ..Options::default()
+    });
+    for options in std::iter::once(Options::default()).chain(keyed) {
+        let mem = Memory::from_bytes(bytes.clone());
+        assert!(Db::open_with(mem.clone(), options).is_err());
+        assert!(mem.to_bytes() == bytes);
+    }
 }
 
 /// The check reads the disk, not the cache that would hide damage to it.

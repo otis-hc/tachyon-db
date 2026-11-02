@@ -12,7 +12,7 @@ use super::{
     with_key,
 };
 use crate::{
-    AsValue, Key, Result, Value, WriteTxn,
+    AsValue, Error, Key, Result, Value, WriteTxn,
     blob::{self, ExtentWriter},
     btree::{self, Source},
     pager::NodePtr,
@@ -27,7 +27,7 @@ const BATCH: usize = 256;
 /// Handles can be used side by side, such as iterating one table while
 /// inserting into another. If another handle changes a table in the middle of
 /// iterating it, the [`Range`] fails with
-/// [`Error::TableModified`](crate::Error::TableModified).
+/// [`Error::TableModified`].
 ///
 /// ```
 /// use tachyon_db::{Db, Options};
@@ -84,7 +84,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// was replaced. Values too large for a leaf become blobs automatically.
     ///
     /// # Errors
-    /// Fails with [`Error::KeyTooLarge`](crate::Error::KeyTooLarge) for a key
+    /// Fails with [`Error::KeyTooLarge`] for a key
     /// over a quarter of a page, or if the backend does.
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
         with_key(key, |key| {
@@ -146,7 +146,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
                 return Ok(removed);
             }
             for key in &keys {
-                self.txn.delete(self.index, key)?;
+                self.delete_found(key)?;
                 removed = removed.saturating_add(1);
             }
         }
@@ -180,7 +180,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
                 return Ok(removed);
             };
             for key in &doomed {
-                self.txn.delete(self.index, key)?;
+                self.delete_found(key)?;
                 removed = removed.saturating_add(1);
             }
             after = Bound::Excluded(last);
@@ -219,8 +219,18 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         let key = entry.key().to_vec();
         // Unshared, the nodes can be changed in place.
         drop((entry, entries));
-        self.txn.delete(self.index, &key)?;
+        self.delete_found(&key)?;
         Ok(Some(item))
+    }
+
+    /// Deletes a key a scan just found. Only keys out of order on the disk
+    /// can hide from a lookup, and a retry would find them again forever.
+    fn delete_found(&self, key: &[u8]) -> Result<()> {
+        if self.txn.delete(self.index, key)? {
+            Ok(())
+        } else {
+            Err(Error::Corruption("key found by a scan but not by a lookup"))
+        }
     }
 
     /// Returns a copy of the value stored under `key`, decoded.
@@ -316,9 +326,9 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
     /// [`Table::reader`](super::Table::reader) has an example.
     ///
     /// # Errors
-    /// Fails with [`Error::KeyTooLarge`](crate::Error::KeyTooLarge) for a key
+    /// Fails with [`Error::KeyTooLarge`] for a key
     /// over a quarter of a page, and with
-    /// [`Error::BlobWriterOpen`](crate::Error::BlobWriterOpen) if another writer
+    /// [`Error::BlobWriterOpen`] if another writer
     /// is open.
     pub fn writer(&mut self, key: impl AsValue<K>) -> Result<BlobWriter<'_>> {
         let key = encode_arg(key);

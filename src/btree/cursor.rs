@@ -3,7 +3,7 @@
 
 use std::{ops::Bound, sync::Arc};
 
-use super::{MAX_DEPTH, Node, Source, too_deep};
+use super::{MAX_DEPTH, Node, Source, spend, too_deep};
 use crate::{Result, pager::NodePtr};
 
 /// One entry of a leaf, kept alive by its node.
@@ -34,16 +34,26 @@ impl Entry {
 /// yields, or one past the entry `prev` yields.
 pub(crate) struct Cursor {
     stack: Vec<(Arc<Node>, usize)>,
+    /// Pages this cursor may still load (see [`spend`]): a scan meets each
+    /// once, but a corrupt tree sharing subtrees would repeat them endlessly.
+    budget: u64,
 }
 
 impl Cursor {
+    fn new<S: Source + ?Sized>(src: &S) -> Self {
+        Self {
+            stack: Vec::new(),
+            budget: src.page_limit(),
+        }
+    }
+
     /// Positioned so `next` yields the first entry within `start`.
     pub(crate) fn front<S: Source + ?Sized>(
         src: &S,
         root: Option<NodePtr>,
         start: Bound<&[u8]>,
     ) -> Result<Self> {
-        let mut cursor = Self { stack: Vec::new() };
+        let mut cursor = Self::new(src);
         if let Some(root) = root {
             cursor.descend(src, root, |node| match (node, start) {
                 (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
@@ -63,7 +73,7 @@ impl Cursor {
         root: Option<NodePtr>,
         end: Bound<&[u8]>,
     ) -> Result<Self> {
-        let mut cursor = Self { stack: Vec::new() };
+        let mut cursor = Self::new(src);
         if let Some(root) = root {
             cursor.descend(src, root, |node| match (node, end) {
                 (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
@@ -144,6 +154,7 @@ impl Cursor {
             if self.stack.len() > MAX_DEPTH {
                 return Err(too_deep());
             }
+            spend(&mut self.budget, 1)?;
             let node = src.node(&ptr)?;
             let index = pick(&node);
             let child = match &*node {
@@ -164,5 +175,69 @@ const fn last_position(node: &Node) -> usize {
     match node {
         Node::Branch(b) => b.children.len().saturating_sub(1),
         Node::Leaf(l) => l.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Protection,
+        btree::node::{Branch, Entries},
+        io::{Memory, PageWrite, Protected},
+        pager::{Pager, meta::Header},
+    };
+
+    struct Forged(Pager);
+
+    impl Source for Forged {
+        fn pager(&self) -> &Pager {
+            &self.0
+        }
+
+        fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
+            Node::decode(self.0.read_checked(ptr)?).map(Arc::new)
+        }
+
+        fn page_limit(&self) -> u64 {
+            16
+        }
+    }
+
+    fn store(pager: &Pager, page: u64, node: &Node) -> NodePtr {
+        let mut data = node.encode(pager.page_size()).unwrap();
+        let ptr = pager.seal(page, 1, &mut data).unwrap();
+        let offset = pager.offset(page).unwrap();
+        pager.write(vec![PageWrite { offset, data }]).unwrap();
+        ptr
+    }
+
+    /// Each level points twice at the one below, so a few pages hold 2^40
+    /// paths, which only the budget stops.
+    #[test]
+    fn shared_subtrees_cannot_stall_a_scan() {
+        let header = Header {
+            page_size: 4096,
+            protection: Protection::None,
+        };
+        let pager = Pager::new(Protected::new(Box::new(Memory::new()), header), 0, None);
+        let mut leaf = Entries::default();
+        leaf.insert(0, b"a", &[0]).unwrap();
+        let mut ptr = store(&pager, 5, &Node::Leaf(leaf));
+        for page in 6..46 {
+            let branch = Branch::new(vec![b"m".as_slice().into()], vec![ptr, ptr]).unwrap();
+            ptr = store(&pager, page, &Node::Branch(branch));
+        }
+
+        let src = Forged(pager);
+        let mut cursor = Cursor::front(&src, Some(ptr), Bound::Unbounded).unwrap_or_else(|e| {
+            assert!(matches!(e, crate::Error::Corruption(_)));
+            Cursor::new(&src)
+        });
+        let mut scanned = 0;
+        while let Ok(Some(_)) = cursor.next(&src) {
+            scanned += 1;
+        }
+        assert!(scanned <= 16, "{scanned}");
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, Throughput};
-use tachyon_db::{Db, Options};
+use tachyon_db::{Db, Options, Protection};
 
 pub(crate) type Group<'a> = BenchmarkGroup<'a, WallTime>;
 
@@ -25,6 +25,13 @@ pub(crate) const SCAN: usize = 1000;
 pub(crate) const BATCH: usize = 1000;
 /// Rows per transaction while loading a table.
 pub(crate) const LOAD_BATCH: usize = 10_000;
+
+/// Length of the blob streamed by one blob workload.
+pub(crate) const BLOB_LEN: usize = 1 << 20;
+/// `Options::default().page_size`.
+pub(crate) const PAGE: usize = 4096;
+pub(crate) const PROTECTIONS: [Protection; 3] =
+    [Protection::None, Protection::Ecc, Protection::Mirror];
 
 /// Whether `BENCH_TARGET` (comma-separated, default `tachyon`) selects
 /// `engine`: `tachyon`, `sqlite`, `redb` or `all`.
@@ -48,18 +55,26 @@ pub(crate) fn elements(count: usize) -> Throughput {
     Throughput::Elements(count.try_into().unwrap())
 }
 
+pub(crate) fn bytes(count: usize) -> Throughput {
+    Throughput::Bytes(count.try_into().unwrap())
+}
+
 /// `rows` in random order, as a bulk load would arrive.
 pub(crate) fn shuffled<T>(mut rows: Vec<T>) -> Vec<T> {
     rows.sort_by_cached_key(|_| rand::random::<u64>());
     rows
 }
 
-pub(crate) fn open_tachyon(path: &Path) -> Db {
-    let options = Options {
+pub(crate) fn options(protection: Protection) -> Options {
+    Options {
         cache_bytes: CACHE_BYTES,
+        protection,
         ..Options::default()
-    };
-    Db::open(path, options).unwrap()
+    }
+}
+
+pub(crate) fn open_tachyon(path: &Path) -> Db {
+    Db::open(path, options(Protection::default())).unwrap()
 }
 
 /// WAL with `synchronous = FULL`: an fsync per commit, like the other engines.
