@@ -351,17 +351,27 @@ impl WriteTxn {
     /// Turns a value encoded inline into its stored form: unchanged if it
     /// fits a leaf, else written out as a blob.
     pub(crate) fn store_value<'a>(&self, index: usize, inline: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+        self.st()?.table(index)?;
+        let value = inline.get(1..).unwrap_or_default();
+        if self.fits_leaf(value) {
+            return Ok(inline.into());
+        }
+        self.store_blob(index, value).map(Into::into)
+    }
+
+    pub(crate) fn fits_leaf(&self, value: &[u8]) -> bool {
+        value.len() < max_inline(self.db.pager.page_size())
+    }
+
+    /// Writes encoded `value` out as a blob and returns its stored form.
+    pub(crate) fn store_blob(&self, index: usize, value: &[u8]) -> Result<Vec<u8>> {
         let pager = &self.db.pager;
         // Checked first: `put` failing later would strand the blob's pages.
         self.st()?.table(index)?;
-        let value = inline.get(1..).unwrap_or_default();
-        if value.len() < max_inline(pager.page_size()) {
-            return Ok(inline.into());
-        }
         self.st_mut()?.mutate(|st| {
             let mut writer = ExtentWriter::new();
             writer.write(pager, &mut st.ws, value)?;
-            writer.finish(pager, &mut st.ws).map(Into::into)
+            writer.finish(pager, &mut st.ws)
         })
     }
 
@@ -403,8 +413,10 @@ impl WriteTxn {
             return Err(e);
         }
         if let Some(state) = &mut self.cell.get_mut().state {
-            state.durable_txn = state.meta.txn;
-            state.durable_slot = state.latest_slot;
+            let older_pages = state.durable_pages;
+            state.mark_durable();
+            let keep = state.meta.next_page.max(older_pages);
+            self.db.pager.trim(keep, super::commit::TRIM_SLACK);
         }
         Ok(())
     }

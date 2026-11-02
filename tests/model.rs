@@ -41,7 +41,7 @@ fn check_queries(rx: &ReadTxn, model: &Model) {
     assert_eq!(table.get(&key).unwrap().as_ref(), model.get(&key));
     let found = table.get_ref(&key).unwrap();
     assert_eq!(
-        found.as_ref().map(tachyon_db::Ref::value_bytes),
+        found.as_ref().map(|entry| entry.value_bytes().unwrap()),
         model.get(&key).map(|v| &v[..])
     );
 

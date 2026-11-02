@@ -36,7 +36,6 @@ impl WriteTxn {
         store::load(disk.0, state.meta.freelist, state.meta.next_page)?;
         let mut used = vec![(0, FIRST_DATA_PAGE)];
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
-        used.extend(st.ws.alloc.unused());
 
         let mut tables = Vec::new();
         let mut budget = st.ws.alloc.next_page();
@@ -77,6 +76,12 @@ impl WriteTxn {
             }
         }
 
+        // Best effort: the check itself has passed by this point.
+        let protected = self.db.pager.protected();
+        drop(protected.scrub(&used));
+        drop(protected.heal_head());
+
+        used.extend(st.ws.alloc.unused());
         used.sort_unstable();
         let mut expected = 0;
         for (start, pages) in used {

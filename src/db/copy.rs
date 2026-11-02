@@ -22,7 +22,9 @@ impl Db {
     /// Copies the latest committed state into `target`, an empty database,
     /// with its pages packed full.
     ///
-    /// To shrink a file, copy it to a new one and replace the old one with it.
+    /// Files give back free space at their end by themselves. To reclaim the
+    /// holes before the last page in use, copy to a new file and replace the
+    /// old one with it.
     /// `target`'s options apply, so this is also how to encrypt or decrypt a
     /// database, change its key, or change its page size. Writers can keep
     /// committing to `self` in the meantime, but those commits aren't copied.

@@ -32,6 +32,11 @@ pub trait Value {
     /// # Errors
     /// Fails with [`Error::Corruption`] if the bytes aren't a valid encoding.
     fn view(bytes: &[u8]) -> Result<Self::View<'_>>;
+    /// Exactly what [`encode`](Self::encode) would append, if `self` already
+    /// holds it in one piece, which spares large values a copy.
+    fn encoded(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// A value that can be a table's key.
@@ -64,11 +69,18 @@ pub trait KeyPart: Key + Sized {
 pub trait AsValue<T: ?Sized> {
     /// Appends the encoding of the `T` this stands for to `out`.
     fn encode_into(self, out: &mut Vec<u8>);
+    /// The encoding, if this already holds it in one piece.
+    fn encoded(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl<T: Value> AsValue<T> for T {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.encode(out);
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Value::encoded(self)
     }
 }
 
@@ -76,11 +88,17 @@ impl<T: Value + ?Sized> AsValue<T> for &T {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.encode(out);
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Value::encoded(*self)
+    }
 }
 
 impl<T: Value + ?Sized> AsValue<T> for &&T {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.encode(out);
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Value::encoded(**self)
     }
 }
 
@@ -88,11 +106,17 @@ impl AsValue<str> for String {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_str().encode(out);
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
 }
 
 impl AsValue<str> for &String {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_str().encode(out);
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
     }
 }
 
@@ -100,11 +124,17 @@ impl AsValue<[u8]> for Vec<u8> {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_slice().encode(out);
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self)
+    }
 }
 
 impl AsValue<[u8]> for &Vec<u8> {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_slice().encode(out);
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self)
     }
 }
 
@@ -112,11 +142,17 @@ impl<const N: usize> AsValue<[u8]> for [u8; N] {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_slice().encode(out);
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self)
+    }
 }
 
 impl<const N: usize> AsValue<[u8]> for &[u8; N] {
     fn encode_into(self, out: &mut Vec<u8>) {
         self.as_slice().encode(out);
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(*self)
     }
 }
 
@@ -283,6 +319,9 @@ impl Value for [u8] {
     fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
         Ok(bytes.to_vec())
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self)
+    }
 }
 impl Key for [u8] {}
 
@@ -300,6 +339,9 @@ impl Value for Vec<u8> {
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
         Ok(bytes.to_vec())
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self)
     }
 }
 impl Key for Vec<u8> {}
@@ -319,6 +361,9 @@ impl Value for str {
     fn decode(bytes: &[u8]) -> Result<String> {
         String::from_utf8(bytes.to_vec()).map_err(|_| mismatch())
     }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
 }
 impl Key for str {}
 
@@ -336,6 +381,9 @@ impl Value for String {
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
         str::decode(bytes)
+    }
+    fn encoded(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
     }
 }
 impl Key for String {}

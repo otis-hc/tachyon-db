@@ -46,6 +46,7 @@
 //! | Avoid copying what you read | [`Table::get_ref`], [`Range::refs`], [`Ref`] |
 //! | Store structures | [`record!`] |
 //! | Stream large values | [`TableMut::writer`], [`Table::reader`] |
+//! | List keys without reading values | [`Range::keys`] |
 //! | Encrypt the file | [`Encryption`], [`Options::encryption`] |
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
@@ -67,7 +68,9 @@
 //!
 //! A commit damaged on the disk after it was durable can't be told from one a
 //! crash cut short, so that too opens at the previous commit. See
-//! [`Db::recovery`].
+//! [`Db::recovery`]. Dropping the last handle is a clean close, which syncs
+//! and spares the next open checking the last commit, whose damage then shows
+//! when it's read, as with any older commit.
 //!
 //! If a commit fails after it has started writing, the handle is poisoned and
 //! later transactions fail with [`Error::Poisoned`]. Reopening the file
@@ -81,12 +84,15 @@
 //!
 //! A commit copies what it changes before it frees the old pages, so a file
 //! also holds free pages worth up to its largest transaction. Later commits
-//! reuse them, and [`Db::stats`] reports how many there are.
+//! reuse them, and [`Db::stats`] reports how many there are. Free space at the
+//! end of the file goes back to the file system a couple of commits after it's
+//! freed, and more than 1 MiB of it is needed for a commit to bother.
 //!
 //! Random inserts in many small transactions are the worst case, as each
 //! commit rewrites most of the leaves. To load a lot of data compactly, insert
-//! it in key order or in one transaction. To shrink a file, [`Db::copy_to`]
-//! writes a packed copy into an empty database.
+//! it in key order or in one transaction. Free space before the last page in
+//! use stays in the file: [`Db::copy_to`] writes a packed copy into an empty
+//! database.
 //!
 //! # Cargo features
 //!
@@ -150,6 +156,6 @@ pub use db::{BackupMode, Db, Recovery, Stats};
 pub use error::{Error, Result};
 pub use options::{Durability, Options, Protection};
 pub use record::{Field, List};
-pub use table::{BlobWriter, Range, Ref, Refs, Table, TableDef, TableMut};
+pub use table::{BlobWriter, Keys, Range, Ref, Refs, Table, TableDef, TableMut};
 pub use txn::{ReadTxn, WriteTxn};
 pub use types::{AsValue, Key, KeyPart, Value};

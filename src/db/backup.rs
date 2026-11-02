@@ -23,10 +23,10 @@ use crate::{
     Durability, Error, Options, Result,
     alloc::store,
     io::{IoBackend, PageWrite, Protected, whole_pages},
-    num::{add, to_u64, usize_from},
+    num::{add, to_u64},
     pager::{
         Pager,
-        meta::{FIRST_DATA_PAGE, MIN_PAGE_SIZE, meta_pages},
+        meta::{FIRST_DATA_PAGE, HEAD_BYTES, MIN_PAGE_SIZE, meta_pages},
     },
 };
 
@@ -50,8 +50,8 @@ impl Db {
     /// Writes a consistent backup to `out`, such as a socket or a `Vec<u8>`,
     /// in constant memory. Commits made meanwhile aren't included.
     ///
-    /// Free pages are zeroed, so deleted rows stay behind, though the backup is
-    /// as large as the file. Stored pages are copied without being checked:
+    /// Free pages are zeroed, so deleted rows stay behind, though those short of
+    /// the last page in use still take up room in the backup. Stored pages are copied without being checked:
     /// [`restore_with`](Self::restore_with) is what verifies them. The backup
     /// keeps the file from reusing pages while it runs, so a slow `out` behind
     /// a busy writer grows the file.
@@ -169,12 +169,13 @@ impl Db {
         let (header, _, _) = super::parse_header(&first, options.encryption.as_ref())?;
         let rest = u64::from(header.page_size).saturating_sub(least);
         backup.by_ref().take(rest).read_to_end(&mut first)?;
+        let head = first.get(..HEAD_BYTES).unwrap_or_default().to_vec();
         backend.write_batch(vec![PageWrite {
             offset: 0,
             data: first,
         }])?;
 
-        let io = Protected::new(Box::new(backend), header);
+        let io = Protected::new(Box::new(backend), header, head);
         let payload = io.payload();
         let unit = whole_pages(BUF, payload);
         let mut offset = to_u64(payload);
@@ -190,6 +191,7 @@ impl Db {
             io.write_batch(vec![PageWrite { offset, data }])?;
             offset = add(offset, to_u64(read))?;
         }
+        io.write_spare()?;
         io.sync()?;
         let (db, _) = Self::with_backend(io.into_inner(), options)?;
         db.check_integrity()?;
@@ -218,10 +220,11 @@ impl Db {
         let mut free: Vec<_> = alloc.unused().collect();
         free.sort_unstable();
 
-        let io = pager.protected();
-        let mut first = vec![0; usize_from(io.header().page_size)];
-        io.raw().read_at(0, &mut first)?;
-        out.write_all(&first)?;
+        // What follows the head of a large page holds nothing.
+        out.write_all(pager.protected().head())?;
+        let page_size = u64::from(pager.protected().header().page_size);
+        let tail = page_size.saturating_sub(to_u64(HEAD_BYTES));
+        io::copy(&mut io::repeat(0).take(tail), &mut out)?;
         for page in 1..FIRST_DATA_PAGE {
             if meta_pages(false).contains(&page) {
                 out.write_all(&meta.to_page(pager.crypt(), page, pager.page_size())?)?;
@@ -256,7 +259,7 @@ fn copy_pages(
         let left = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
         let unit = buf.len();
         let chunk = buf.get_mut(..left.min(unit)).unwrap_or_default();
-        pager.io().read_at(offset, chunk)?;
+        pager.read_into(offset, chunk)?;
         out.write_all(chunk)?;
         offset = add(offset, to_u64(chunk.len()))?;
     }

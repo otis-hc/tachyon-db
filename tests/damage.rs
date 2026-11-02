@@ -22,6 +22,7 @@ const PAGE: usize = 4096;
 const BAD_BYTES_PER_PAGE: usize = 16;
 /// The first mirror copy: page 1 of a file with 256 pages to a group.
 const MIRROR_DISTANCE: usize = 256;
+const FIRST_DATA_PAGE: usize = 5;
 
 /// Plain half the time, when a provider is built in.
 fn options(protection: Protection) -> Options {
@@ -57,6 +58,22 @@ fn rot(image: &mut [u8]) {
             page[at] ^= 1 << rand::random_range(0..8);
         }
     }
+}
+
+/// A database with one more commit, and the bytes from before it.
+fn committed_again(mem: &Memory, options: &Options, model: &mut Model) -> Vec<u8> {
+    let before = mem.to_bytes();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let tx = db.begin_write().unwrap();
+    for _ in 0..40 {
+        random_op(&tx, model);
+    }
+    tx.commit().unwrap();
+    before
+}
+
+fn is_first_copy(page: usize) -> bool {
+    page & (2 * MIRROR_DISTANCE - 1) < MIRROR_DISTANCE
 }
 
 /// Nothing was lost, and everything still works.
@@ -112,10 +129,9 @@ fn a_mirror_survives_whole_lost_pages() {
         let (mem, model) = filled(&options);
         let mut image = mem.to_bytes();
         let pages = image.chunks(PAGE).count();
-        for page in 1..pages {
+        for page in 0..pages {
             // Each pair loses one member, whichever group it's in.
-            let in_group = page & (2 * MIRROR_DISTANCE - 1) < MIRROR_DISTANCE;
-            if in_group && rand::random_bool(0.5) {
+            if is_first_copy(page) && rand::random_bool(0.5) {
                 let lost = if rand::random() {
                     page
                 } else {
@@ -150,6 +166,94 @@ fn one_header_copy_is_enough() {
     assert_eq!(disk.to_bytes()[..PAGE], healthy[..PAGE]);
 }
 
+/// All of page 0 can go, the only place a file's salt was, at any page size.
+/// Each of it and its spare restores the other.
+#[test]
+fn a_mirror_survives_losing_its_head() {
+    for _ in 0..ROUNDS {
+        let mut options = options(Protection::Mirror);
+        options.page_size = 4096 << rand::random_range(0..5);
+        let page = usize::try_from(options.page_size).unwrap();
+        let (mem, model) = filled(&options);
+        let healthy = mem.to_bytes();
+        let spare = MIRROR_DISTANCE * page;
+
+        for lost in [0, spare] {
+            let mut image = healthy.clone();
+            rand::fill(&mut image[lost..lost + PAGE]);
+            let disk = Memory::from_bytes(image);
+            let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+            assert_eq!(db.stats().unwrap().repaired_pages, 1);
+            assert_whole(&db, model.clone());
+            drop(db);
+            assert_eq!(
+                disk.to_bytes()[lost..lost + PAGE],
+                healthy[lost..lost + PAGE]
+            );
+        }
+    }
+}
+
+/// A sound block that isn't the one committed, as a misdirected write leaves at
+/// both ends, reads as damage that the second copy repairs.
+#[test]
+fn a_mirror_replaces_misplaced_and_stale_blocks() {
+    for _ in 0..ROUNDS {
+        let options = options(Protection::Mirror);
+        let (mem, mut model) = filled(&options);
+        let before = committed_again(&mem, &options, &mut model);
+        let mut image = mem.to_bytes();
+        let first_copies: Vec<usize> = (FIRST_DATA_PAGE..image.chunks(PAGE).len())
+            .filter(|&page| is_first_copy(page))
+            .collect();
+
+        let (source, target) = (
+            first_copies[rand::random_range(0..first_copies.len())],
+            first_copies[rand::random_range(0..first_copies.len())],
+        );
+        image.copy_within(source * PAGE..(source + 1) * PAGE, target * PAGE);
+        for &page in &first_copies {
+            let stale = before.get(page * PAGE..(page + 1) * PAGE);
+            if let Some(stale) = stale.filter(|_| rand::random_bool(0.5)) {
+                image[page * PAGE..(page + 1) * PAGE].copy_from_slice(stale);
+            }
+        }
+
+        let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
+        assert_whole(&db, model);
+    }
+}
+
+/// `check_integrity` restores second copies too, so losing every first copy
+/// afterwards costs nothing.
+#[test]
+fn integrity_checks_scrub_second_copies() {
+    for _ in 0..ROUNDS {
+        let options = options(Protection::Mirror);
+        let (mem, model) = filled(&options);
+        let mut image = mem.to_bytes();
+        for (page, block) in image.chunks_mut(PAGE).enumerate() {
+            if !is_first_copy(page) {
+                rand::fill(block);
+            }
+        }
+        let disk = Memory::from_bytes(image);
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        db.check_integrity().unwrap();
+        assert!(db.stats().unwrap().repaired_pages > 0);
+        drop(db);
+
+        let mut image = disk.to_bytes();
+        for (page, block) in image.chunks_mut(PAGE).enumerate().skip(1) {
+            if is_first_copy(page) {
+                rand::fill(block);
+            }
+        }
+        let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
+        assert_whole(&db, model);
+    }
+}
+
 /// Damage on the way in isn't carried into a backup, and a restore gets the
 /// source's protection back.
 #[test]
@@ -171,5 +275,31 @@ fn backups_leave_damage_behind() {
         rot(&mut image);
         let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
         assert_whole(&db, model);
+    }
+}
+
+/// Flips in every copy of the header cost nothing, encrypted or not, and the
+/// open puts the head back. Without parity this reads as a wrong key.
+#[test]
+fn a_header_repairs_itself() {
+    for provider in std::iter::once(None).chain(Provider::ALL.iter().copied().map(Some)) {
+        let options = Options {
+            encryption: provider.map(|p| Encryption::new(EncryptionKey::new(rand::random()), p)),
+            ..Options::default()
+        };
+        let mem = Memory::new();
+        drop(Db::open_with(mem.clone(), options.clone()).unwrap());
+        let healthy = mem.to_bytes();
+
+        let mut image = healthy.clone();
+        for copy in 0..4 {
+            for at in rand::seq::index::sample(&mut rand::rng(), 73, 16) {
+                image[copy * 1024 + at] ^= 1 << rand::random_range(0..8);
+            }
+        }
+        let damaged = Memory::from_bytes(image);
+        let db = Db::open_with(damaged.clone(), options).unwrap();
+        assert_eq!(db.recovery(), None);
+        assert!(damaged.to_bytes()[..4096] == healthy[..4096]);
     }
 }

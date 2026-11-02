@@ -192,7 +192,7 @@ impl Engine for Tachyon {
         let rx = self.db.begin_read();
         let table = rx.table::<u64, [u8]>("kv").unwrap();
         let value = table.get_ref(key).unwrap();
-        value.map(|v| v.value_bytes().len())
+        value.map(|v| v.value_bytes().unwrap().len())
     }
 
     fn scan(&self, from: u64, n: usize) -> usize {
@@ -202,7 +202,7 @@ impl Engine for Tachyon {
             .range(from..)
             .refs()
             .take(n)
-            .map(|e| e.unwrap().value_bytes().len())
+            .map(|e| e.unwrap().value_bytes().unwrap().len())
             .sum()
     }
 }

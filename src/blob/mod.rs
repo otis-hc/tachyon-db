@@ -104,16 +104,6 @@ pub(crate) fn release(ws: &mut WriteSet, stored: &[u8]) -> Result<()> {
         .try_for_each(|e| ws.alloc.free_later(ws.txn, e.start, e.pages))
 }
 
-/// A blob's bytes, checking their checksum; `None` for an inline value,
-/// which is `stored` past its tag.
-#[inline]
-pub(crate) fn load_blob(pager: &Pager, stored: &[u8]) -> Result<Option<Vec<u8>>> {
-    match decode(stored)? {
-        Stored::Inline(_) => Ok(None),
-        Stored::Blob(blob) => read_all(pager, &blob).map(Some),
-    }
-}
-
 /// The value's bytes, reading blobs fully and checking their checksum.
 #[inline]
 pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
@@ -292,22 +282,23 @@ pub(crate) fn load_pages(
         }
         let run = e.pages.saturating_sub(skip).min(to_u64(BATCH_PAGES));
         out.resize(to_usize(mul(run, to_u64(pager.page_size()))?)?, 0);
-        pager
-            .io()
-            .read_at(pager.offset(add(e.start, skip)?)?, out)?;
-        return match (blob.check, pager.crypt()) {
-            (Check::Tag(id), Some(crypt)) => {
-                crypto::open_blob_pages(&*crypt.blob_key(&id)?, first, out, pager.page_size())
+        let before = *whole;
+        return pager.read_verified(add(e.start, skip)?, out, |pages| {
+            *whole = before;
+            match (blob.check, pager.crypt()) {
+                (Check::Tag(id), Some(crypt)) => {
+                    crypto::open_blob_pages(&*crypt.blob_key(&id)?, first, pages, pager.page_size())
+                }
+                (Check::Crc(_), None) => open_crc_pages(
+                    blob.page_seed(blob.txn),
+                    first,
+                    pages,
+                    pager.page_size(),
+                    whole,
+                ),
+                _ => Err(Error::Corruption("blob of the wrong kind")),
             }
-            (Check::Crc(_), None) => open_crc_pages(
-                blob.page_seed(blob.txn),
-                first,
-                out,
-                pager.page_size(),
-                whole,
-            ),
-            _ => Err(Error::Corruption("blob of the wrong kind")),
-        };
+        });
     }
     Err(Error::Corruption("blob longer than its extents"))
 }
@@ -334,7 +325,7 @@ fn for_each_batch(pager: &Pager, blob: &BlobRef, mut f: impl FnMut(&[u8])) -> Re
     Ok(())
 }
 
-fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Vec<u8>> {
+pub(crate) fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Vec<u8>> {
     blob.check_len(pager)?;
     // Checked first, as a corrupt length must not reach the allocator.
     if blob.len > pager.io().size()? {

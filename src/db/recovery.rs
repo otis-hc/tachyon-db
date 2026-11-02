@@ -8,6 +8,9 @@
 //!
 //! A commit that fails its checks can't be told from one damaged after it was
 //! durable, so opening never fails over it, but [`Recovery`] reports it.
+//!
+//! A clean close rewrites the last commit's slot to say it's durable, which
+//! leaves this nothing to check for it. The other slot stays as it was.
 
 use std::{cmp::Reverse, io};
 
@@ -18,7 +21,6 @@ use crate::{
     blob::{self, Stored},
     btree::{self, Node},
     catalog::TableMeta,
-    io::PageWrite,
     pager::{
         Meta, NodePtr, Pager,
         meta::{FIRST_DATA_PAGE, meta_pages},
@@ -64,14 +66,14 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
             unreadable = failure.or(unreadable);
         }
     }
+    // A file only gets its header once its metas are durable, so this is damage.
     if candidates.is_empty() {
-        return match unreadable {
-            Some(e) => Err(e),
-            None if pager.file_pages()? <= FIRST_DATA_PAGE => unfinished_create(pager),
-            None => Err(Error::Corruption("no valid meta slot")),
-        };
+        return Err(unreadable.unwrap_or(Error::Corruption("no valid meta slot")));
     }
-    candidates.sort_by_key(|(_, meta)| Reverse(meta.txn));
+    // A crash during a clean close leaves the slot's copies disagreeing on
+    // what's durable, not on what's committed.
+    candidates.sort_by_key(|(_, meta)| Reverse((meta.txn, meta.durable_txn)));
+    candidates.dedup_by_key(|(_, meta)| meta.txn);
     let mut discarded = None;
     let mut last_error = None;
     for (slot, meta) in candidates {
@@ -87,6 +89,7 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
                         latest_slot: slot,
                         durable_txn: meta.txn,
                         durable_slot: slot,
+                        durable_pages: meta.next_page,
                         alloc,
                         freelist_pages,
                     },
@@ -107,37 +110,6 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
         }
     }
     Err(last_error.unwrap_or(Error::Corruption("no valid meta slot")))
-}
-
-/// Finishes a file [`create`](super::create) left without a meta, which holds
-/// no commit, as a file with a commit has pages past the metas.
-fn unfinished_create(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
-    let meta = Meta::empty();
-    let mut writes = Vec::new();
-    for page in meta_pages(false) {
-        writes.push(PageWrite {
-            offset: pager.offset(page)?,
-            data: meta.to_page(pager.crypt(), page, pager.page_size())?,
-        });
-    }
-    pager.write(writes)?;
-    pager.sync()?;
-    let (alloc, freelist_pages) = verify(pager, &meta)?;
-    Ok((
-        WriterState {
-            meta,
-            latest_slot: false,
-            durable_txn: 0,
-            durable_slot: false,
-            alloc,
-            freelist_pages,
-        },
-        Some(Recovery {
-            restored_txn: 0,
-            discarded_txn: None,
-            reason: "the file ended before its first meta slot".to_owned(),
-        }),
-    ))
 }
 
 /// Damage a crash can cause, as opposed to a failing device.

@@ -14,7 +14,7 @@ use std::{
 };
 
 pub use guard::Ref;
-pub use range::{Range, Refs};
+pub use range::{Keys, Range, Refs};
 pub use write::{BlobWriter, TableMut};
 
 use crate::{
@@ -127,7 +127,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     }
 
     /// Returns the entry under `key`, read in place from the cached page. This
-    /// allocates nothing unless the value is too large to lie on a leaf.
+    /// allocates nothing, and a value too large to lie on a leaf is read when
+    /// it's first asked for.
     ///
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
@@ -146,7 +147,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     }
 
     /// Iterates over the entries with keys in `range`, in key order. Call
-    /// `.rev()` for descending, or [`refs`](Range::refs) to read them in place.
+    /// `.rev()` for descending, [`refs`](Range::refs) to read them in place, or
+    /// [`keys`](Range::keys) to leave values unread.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'t, K, V> {
         Range::new(self.txn, Ok(self.root), &range)
@@ -326,7 +328,7 @@ fn get_ref<K: Key + ?Sized, V: Value + ?Sized>(
     key: &[u8],
 ) -> Result<Option<Ref<K, V>>> {
     btree::get(src, root, key)?
-        .map(|entry| Ref::new(src.pager(), entry))
+        .map(|entry| Ref::new(src, entry))
         .transpose()
 }
 

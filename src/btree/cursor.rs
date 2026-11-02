@@ -220,7 +220,11 @@ mod tests {
             page_size: 4096,
             protection: Protection::None,
         };
-        let pager = Pager::new(Protected::new(Box::new(Memory::new()), header), 0, None);
+        let pager = Pager::new(
+            Protected::new(Box::new(Memory::new()), header, Vec::new()),
+            0,
+            None,
+        );
         let mut leaf = Entries::default();
         leaf.insert(0, b"a", &[0]).unwrap();
         let mut ptr = store(&pager, 5, &Node::Leaf(leaf));

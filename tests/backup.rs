@@ -200,7 +200,9 @@ fn a_damaged_backup_is_refused() {
 
     assert!(restore(&[]).is_err());
     assert!(restore(&vec![0; 8192]).is_err());
-    assert!(restore(&backup[..backup.len() - 4096]).is_err());
+    for pages in 1..backup.chunks(4096).len() {
+        assert!(restore(&backup[..pages * 4096]).is_err());
+    }
 
     let mut flipped = backup.clone();
     let last = flipped.len() - 1;

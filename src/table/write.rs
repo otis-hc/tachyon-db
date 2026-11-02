@@ -89,6 +89,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
         with_key(key, |key| {
             self.txn.check_key(key)?;
+            if let Some(bytes) = value.encoded().filter(|b| !self.txn.fits_leaf(b)) {
+                let stored = self.txn.store_blob(self.index, bytes)?;
+                return self.txn.put(self.index, key, &stored);
+            }
             with_buf(&VALUE_BUF, |inline| {
                 inline.push(blob::INLINE);
                 value.encode_into(inline);

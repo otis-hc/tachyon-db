@@ -151,7 +151,9 @@ changing them fails with `TypeMismatch` instead of misreading the data.
 ## Encryption
 
 Enable a provider and pass a key. Every page is then encrypted before it leaves
-the process, and the file has no recognizable header, so all of it looks random.
+the process, and the file has no recognizable header. Under `Protection::None` all
+of it looks random. `Ecc` and `Mirror` store parity over the ciphertext, which
+leaves the structure of their pages recognizable, and a mirror has zero-filled holes.
 
 ```rust,no_run
 use tachyon_db::{Db, Encryption, EncryptionKey, Options, Provider};
@@ -269,7 +271,7 @@ created, decides whether it can also be repaired:
 |---|---|---|---|
 | `None`, the default | Nothing: damage is an error | 1x | 1x |
 | `Ecc` | 16 bad bytes in each of a page's 16 columns, and any 240-byte burst | 1.15x | 1.5 to 2.5x slower |
-| `Mirror` | The same, and a whole lost page | 2.3x | 2.0 to 3.5x slower |
+| `Mirror` | The same, and a whole lost page, or a sound block that isn't the one committed | 2.3x | 2.0 to 3.5x slower |
 
 The figures are for 4 KiB pages. Reading healthy pages and single fsynced commits
 cost about the same in every mode. Any 16 bad bytes in a page are always repaired,
@@ -278,8 +280,11 @@ and far more usually are, as long as no column takes more than 16.
 A repaired page is rewritten in place. `Db::stats` counts these in
 `repaired_pages`, and a count that rises means the disk is failing. Damage is only
 found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
-repairs, everything live. `Ecc` can't repair a page that can't be read at all,
-which then fails its reads, or costs the last commit if it's part of that commit.
+repairs, everything live, both copies of it under `Mirror`. `Ecc` can't repair a
+page that can't be read at all, which then fails its reads, or costs the last commit
+if it's part of that commit. Page 0 is the exception that costs more: only `Mirror`
+has a copy of it elsewhere, so under `None` and `Ecc` losing all of its first 4 KiB
+makes the file unopenable, and for an encrypted file the data is gone with its salt.
 `Mirror` keeps both copies on one disk, so it's no substitute for a backup.
 
 ## How it stays consistent
@@ -299,14 +304,27 @@ which then fails its reads, or costs the last commit if it's part of that commit
   and one damaged later look the same, and the older state passes
   `check_integrity`, so check it if your data can't afford to lose a commit
   silently.
+- A new file gets its header only after its metas are durable. A crash before that
+  starts over, and a file with a header but no meta is damaged, so it's refused
+  rather than taken for a new one.
+- A commit copies before it frees, so even a delete needs free space: on a full disk
+  it can fail. The database then needs reopening, and has lost nothing committed.
 - The free list is stored as a snapshot plus each commit's changes, so a commit
   writes what it changed rather than the whole list.
-- Page 0 holds four copies of the header and each meta slot is written twice, so
-  either survives losing a copy.
-- Each protected page also carries its own CRC32C and 16 interleaved RS(255, 223)
-  codewords. The code runs only if the CRC fails, and the CRC checks its result.
+- Page 0 holds four copies of the header, each an RS(255, 223) codeword in every
+  mode, so one repairs up to 16 bad bytes alone. Each meta slot is written twice,
+  so it survives losing a copy. A mirror keeps a spare of page 0 as well.
+- Each protected page also carries its own CRC32C, which covers its page number,
+  and 16 interleaved RS(255, 223) codewords. The code runs only if the CRC fails,
+  and the CRC checks its result.
 - Pages freed by a transaction are reused only after every reader has moved past
   it and it's durable.
+- Free space at the end of the file is cut off after a durable commit, never
+  below what either meta slot reaches, so falling back on the older one always
+  works. Holes before the last page in use stay until `Db::copy_to`.
+- A clean close rewrites the last commit's meta slot, one copy at a time, to say
+  that commit is durable, so the next open checks nothing. After a kill, recovery
+  checks the last commit in full, blobs included.
 
 ## License
 

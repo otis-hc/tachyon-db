@@ -133,6 +133,10 @@ impl Source for ReadTxn {
         self.snapshot.published.meta.next_page
     }
 
+    fn snapshot(&self) -> Option<&Snapshot> {
+        Some(&self.snapshot)
+    }
+
     fn pinned(&self, ptr: &NodePtr) -> Option<&Arc<Node>> {
         let (held, node) = self.snapshot.published.slot(ptr.page)?.get()?;
         (held.page == ptr.page && held.check == ptr.check).then_some(node)

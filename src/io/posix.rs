@@ -68,6 +68,10 @@ impl IoBackend for Posix {
         self.file.sync_data()
     }
 
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
     fn name(&self) -> &'static str {
         "posix"
     }

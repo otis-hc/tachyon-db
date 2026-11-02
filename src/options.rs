@@ -41,8 +41,9 @@ pub enum Durability {
 /// What a file spends on surviving storage that damages it, fixed when the file
 /// is created.
 ///
-/// Checksums always detect damage. These modes are about repairing it, without
-/// losing data or a commit. Reads of healthy pages cost next to nothing in any
+/// Checksums always detect damage, and every file's header can repair its own,
+/// whatever the mode. These modes are about repairing the rest, without losing
+/// data or a commit. Reads of healthy pages cost next to nothing in any
 /// mode; the price is space and the time to encode writes.
 ///
 /// A repaired page is rewritten where it is. [`Db::stats`](crate::Db::stats)
@@ -57,10 +58,13 @@ pub enum Protection {
     None,
     /// About 13% of each page is Reed-Solomon parity. That repairs up to 16 bad
     /// bytes in each of a page's 16 columns (at 4 KiB) and any burst of 240
-    /// bytes, but not a page that can't be read at all.
+    /// bytes, but not a page that can't be read at all. Losing the first 4 KiB
+    /// of the file whole makes it unopenable, along with all of its data if
+    /// it's encrypted.
     Ecc,
     /// [`Ecc`](Self::Ecc), and a second copy of every page 1 MiB away (at
-    /// 4 KiB), which also survives losing a whole page. Files are about 2.3
+    /// 4 KiB), which also survives losing a whole page, the first one included,
+    /// or finding a sound block where another should be. Files are about 2.3
     /// times the size of [`None`](Self::None) and every write happens twice.
     /// Both copies are on one disk, so this is no substitute for a backup.
     Mirror,

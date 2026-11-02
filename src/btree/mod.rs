@@ -13,7 +13,7 @@ pub(crate) use cursor::{Cursor, Entry};
 pub(crate) use node::Node;
 pub(crate) use write::{WriteSet, flush, insert, remove};
 
-use crate::{Error, Result, pager::NodePtr, pager::Pager};
+use crate::{Error, Result, pager::NodePtr, pager::Pager, txn::Snapshot};
 
 /// Bounds descent on corrupt input, where pointers could form a cycle.
 /// Even at the minimum fan-out of two, real trees stay far shallower.
@@ -58,6 +58,11 @@ pub(crate) trait Source {
     /// Pages a walk of this source can meet, which bounds a [`Cursor`].
     fn page_limit(&self) -> u64 {
         u64::MAX
+    }
+
+    /// The committed state this source reads, which a write transaction isn't.
+    fn snapshot(&self) -> Option<&Snapshot> {
+        None
     }
 
     /// A write transaction's change counter for a table; see [`Range`](crate::Range).

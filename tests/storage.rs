@@ -166,3 +166,33 @@ fn check_integrity_sees_past_the_cache() {
     mem.write_batch(offsets.map(garbage).collect()).unwrap();
     assert!(db.check_integrity().is_err());
 }
+
+/// A real file gives its tail back once deleted blobs are out of both meta
+/// slots, and stays sound.
+#[test]
+fn a_file_shrinks_after_a_delete() {
+    let path = std::env::temp_dir().join(format!("tachyon-trim-{:x}.db", rand::random::<u64>()));
+    let db = Db::open(&path, Options::default()).unwrap();
+    let small = |n: u64| {
+        db.write(|tx| tx.open(ROWS)?.insert(0, n.to_le_bytes()).map(drop))
+            .unwrap();
+    };
+    small(0);
+    small(1);
+    let mut blob = vec![0; 8 << 20];
+    rand::fill(&mut blob[..]);
+    db.write(|tx| tx.open(BLOBS)?.insert(1, &blob).map(drop))
+        .unwrap();
+    small(2);
+    let full = std::fs::metadata(&path).unwrap().len();
+    db.write(|tx| tx.open(BLOBS)?.remove(1).map(drop)).unwrap();
+    (3..7).for_each(small);
+    assert!(std::fs::metadata(&path).unwrap().len() < full >> 1);
+    db.check_integrity().unwrap();
+    drop(db);
+    Db::open(&path, Options::default())
+        .unwrap()
+        .check_integrity()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+}

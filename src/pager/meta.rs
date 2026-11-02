@@ -6,18 +6,25 @@ use crate::{
     bytes::{Put, Reader},
     checksum::crc32c,
     crypto::{Crypt, META_OVERHEAD, Wiped},
+    ecc::{self, CODEWORD, MESSAGE},
 };
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
 const META_MAGIC: [u8; 8] = *b"TACHMETA";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 7;
 pub(crate) const HEADER_LEN: usize = 24;
 /// Where page 0 holds the header, in the first 4 KiB, which every page size
-/// has. A file is unusable without one, so one must survive.
+/// has. A file is unusable without one, so one must survive. Each copy is an
+/// RS codeword of its first [`MESSAGE`] bytes, in every mode: reading the header
+/// is what tells a file's mode, so the code can't depend on it.
 pub(crate) const HEADER_COPIES: [usize; 4] = [0, 1024, 2048, 3072];
+/// Bytes at the start of a file that matter, whatever its page size.
+pub(crate) const HEAD_BYTES: usize = 4096;
 pub(crate) const FIRST_DATA_PAGE: u64 = 5;
 pub(crate) const MIN_PAGE_SIZE: u32 = 4096;
 const MAX_PAGE_SIZE: u32 = 65536;
+/// Every page size a file can have.
+pub(crate) const PAGE_SIZES: [u32; 5] = [MIN_PAGE_SIZE, 8192, 16384, 32768, MAX_PAGE_SIZE];
 
 /// The two copies of a meta slot, written in one batch.
 pub(crate) const fn meta_pages(slot: bool) -> [u64; 2] {
@@ -38,6 +45,23 @@ pub(crate) fn check_page_size(size: u32) -> Result<()> {
         Err(Error::InvalidOptions(
             "page size must be a power of two from 4 KiB to 64 KiB",
         ))
+    }
+}
+
+/// Writes the first copy in `head`, with its parity, over all four.
+pub(crate) fn spread_header(head: &mut [u8]) {
+    let mut word = [0; CODEWORD];
+    for (w, &b) in word.iter_mut().zip(head.iter()) {
+        *w = b;
+    }
+    let parity = ecc::encode(word.iter().copied().take(MESSAGE));
+    for (w, p) in word.iter_mut().skip(MESSAGE).zip(parity) {
+        *w = p;
+    }
+    for offset in HEADER_COPIES {
+        if let Some(copy) = head.get_mut(offset..offset.saturating_add(CODEWORD)) {
+            copy.copy_from_slice(&word);
+        }
     }
 }
 

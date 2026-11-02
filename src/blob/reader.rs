@@ -21,6 +21,33 @@ use crate::{
 ///
 /// The reader holds its transaction's snapshot, so it stays valid on its own,
 /// and keeps that snapshot's pages from being reused for as long as it lives.
+/// While one stays open, a writer replacing large values grows the file by each
+/// of them. For long-lived streams such as video, open a short reader per range
+/// request instead of keeping one per client: a seek costs next to nothing, so
+/// this reads no slower, and later requests see the newest value.
+///
+/// ```
+/// use std::io::{Read, Seek, SeekFrom};
+/// use tachyon_db::{Db, Options, Result};
+///
+/// fn read_range(db: &Db, key: &str, start: u64, out: &mut [u8]) -> Result<()> {
+///     let rx = db.begin_read();
+///     if let Some(mut reader) = rx.table::<str, [u8]>("videos")?.reader(key)? {
+///         reader.seek(SeekFrom::Start(start))?;
+///         reader.read_exact(out)?;
+///     }
+///     Ok(())
+/// }
+///
+/// # fn main() -> Result<()> {
+/// let db = Db::in_memory(Options::default())?;
+/// db.write(|tx| tx.table::<str, [u8]>("videos")?.insert("a.mkv", vec![7; 1 << 20]).map(drop))?;
+/// let mut range = [0; 4096];
+/// read_range(&db, "a.mkv", 65_536, &mut range)?;
+/// assert_eq!(range, [7; 4096]);
+/// # Ok(())
+/// # }
+/// ```
 pub struct BlobReader {
     snapshot: Snapshot,
     data: Data,

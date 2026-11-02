@@ -144,6 +144,18 @@ impl IoBackend for Memory {
         Ok(())
     }
 
+    /// At once and for good, the worst a crash can make of it.
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len).map_err(io::Error::other)?;
+        let mut state = lock(&self.state);
+        state.data.truncate(len);
+        if let Some(durable) = &mut state.durable {
+            durable.truncate(len);
+        }
+        drop(state);
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "memory"
     }

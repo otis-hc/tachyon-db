@@ -9,14 +9,30 @@ mod memory;
 mod posix;
 mod protected;
 
-use std::{fmt, io};
+use std::{fmt, io, thread, time::Duration};
 
 pub use memory::Memory;
 #[cfg(any(unix, windows))]
 pub use posix::Posix;
 #[cfg(unix)]
 pub(crate) use posix::sync_parent_dir;
-pub(crate) use protected::{Protected, whole_pages};
+pub(crate) use protected::{Protected, spare_offset, stored_pages, whole_pages};
+
+/// Tries of a read, and the wait between them. A read error can be passing,
+/// and giving up on one can cost a durable commit.
+const READ_TRIES: usize = 4;
+const READ_RETRY_WAIT: Duration = Duration::from_millis(10);
+
+/// [`IoBackend::read_at`], tried again unless it read past the end.
+pub(crate) fn read_retrying(io: &dyn IoBackend, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    for _ in 1..READ_TRIES {
+        match io.read_at(offset, buf) {
+            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => thread::sleep(READ_RETRY_WAIT),
+            done => return done,
+        }
+    }
+    io.read_at(offset, buf)
+}
 
 /// One positional write. It owns its buffer, so a backend can keep it in flight
 /// without borrowing from the caller.
@@ -60,6 +76,16 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     /// Fails if the storage does, after which nothing is known about the
     /// durability of earlier writes.
     fn sync(&self) -> io::Result<()>;
+
+    /// Shrinks the storage to `len` bytes, which the engine only asks for once
+    /// nothing past `len` is needed. It doesn't have to be durable, and storage
+    /// that can't shrink can leave this as it is: the file just stays longer.
+    ///
+    /// # Errors
+    /// Fails if the storage does, which costs nothing but the space.
+    fn truncate(&self, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Returns a short name for diagnostics, such as `"posix"`.
     fn name(&self) -> &'static str;

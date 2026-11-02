@@ -74,10 +74,37 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
     }
 
     /// Reads entries in place instead of decoding them. Each [`Ref`] keeps its
-    /// page alive, and only values too large to lie on a leaf allocate.
+    /// page alive, and a value too large to lie on a leaf is read only if it's
+    /// asked for, except in a write transaction; see [`Ref`].
     #[must_use]
     pub const fn refs(self) -> Refs<'t, K, V> {
         Refs(self)
+    }
+
+    /// Yields only the keys, which never reads a value, so large values cost
+    /// nothing here.
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// db.write(|tx| {
+    ///     let mut files = tx.table::<str, [u8]>("files")?;
+    ///     files.insert("a.mkv", vec![0; 1 << 20])?;
+    ///     files.insert("b.mkv", vec![0; 1 << 20])?;
+    ///     Ok(())
+    /// })?;
+    ///
+    /// let rx = db.begin_read();
+    /// let names = rx.table::<str, [u8]>("files")?.iter().keys();
+    /// assert_eq!(names.collect::<Result<Vec<_>, _>>()?, ["a.mkv", "b.mkv"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn keys(self) -> Keys<'t, K, V> {
+        Keys(self)
     }
 
     /// Fails iteration once the table's generation moves on.
@@ -195,8 +222,8 @@ pub struct Refs<'t, K: Key + ?Sized, V: Value + ?Sized>(Range<'t, K, V>);
 
 impl<K: Key + ?Sized, V: Value + ?Sized> Refs<'_, K, V> {
     fn wrap(&mut self, entry: Result<Option<Entry>>) -> Option<Result<Ref<K, V>>> {
-        let pager = self.0.src.pager();
-        let item = entry.and_then(|e| e.map(|e| Ref::new(pager, e)).transpose());
+        let src = self.0.src;
+        let item = entry.and_then(|e| e.map(|e| Ref::new(src, e)).transpose());
         self.0.done |= item.is_err();
         item.transpose()
     }
@@ -221,6 +248,39 @@ impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Refs<'_, K, V> 
 impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Refs<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Refs").field(&self.0).finish()
+    }
+}
+
+/// A [`Range`] that yields only keys; see [`Range::keys`].
+pub struct Keys<'t, K: Key + ?Sized, V: Value + ?Sized>(Range<'t, K, V>);
+
+impl<K: Key + ?Sized, V: Value + ?Sized> Keys<'_, K, V> {
+    fn decode(&mut self, entry: Result<Option<Entry>>) -> Option<Result<K::Owned>> {
+        let item = entry.and_then(|e| e.map(|e| K::decode(e.key())).transpose());
+        self.0.done |= item.is_err();
+        item.transpose()
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> Iterator for Keys<'_, K, V> {
+    type Item = Result<K::Owned>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.0.next_entry();
+        self.decode(entry)
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Keys<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let entry = self.0.next_back_entry();
+        self.decode(entry)
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Keys<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Keys").field(&self.0).finish()
     }
 }
 
