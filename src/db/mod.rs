@@ -1,8 +1,11 @@
 //! [`Db`], the handle to an open database, and the state its transactions
 //! share.
 
+mod backup;
 mod copy;
 mod recovery;
+
+pub use backup::BackupMode;
 
 use std::{
     fmt,

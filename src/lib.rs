@@ -50,6 +50,7 @@
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
 //! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::copy_to`] |
+//! | Back up and restore | [`Db::backup`], [`Db::backup_to`], [`Db::restore`] |
 //!
 //! # Durability
 //!
@@ -131,7 +132,7 @@ mod types;
 pub use async_db::AsyncDb;
 pub use blob::BlobReader;
 pub use crypto::{Cipher, Encryption, EncryptionKey, Provider};
-pub use db::{Db, Stats};
+pub use db::{BackupMode, Db, Stats};
 pub use error::{Error, Result};
 pub use options::{Durability, Options};
 pub use record::{Field, List};

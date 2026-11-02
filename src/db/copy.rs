@@ -26,6 +26,7 @@ impl Db {
     /// `target`'s options apply, so this is also how to encrypt or decrypt a
     /// database, change its key, or change its page size. Writers can keep
     /// committing to `self` in the meantime, but those commits aren't copied.
+    /// For a backup, see [`backup`](Self::backup).
     ///
     /// ```
     /// use tachyon_db::{Db, Options};

@@ -270,7 +270,9 @@ fn encode_arg<T: ?Sized>(value: impl AsValue<T>) -> Vec<u8> {
 const MAX_KEPT: usize = 1 << 20;
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local, reason = "false positive on Android")]
     static KEY_BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    #[allow(clippy::missing_const_for_thread_local, reason = "false positive on Android")]
     static VALUE_BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 

@@ -210,6 +210,34 @@ This goes further than a per-page MAC, as in SQLCipher:
 > - **File metadata.** Someone watching the file can see its size and which pages
 >   change when. Freed pages keep their old ciphertext until they're reused.
 
+## Backups
+
+A backup is a consistent snapshot, taken while writers keep committing. It goes to
+a file or to any `io::Write`, in constant memory, and restoring verifies all of it.
+
+```rust,no_run
+use std::{fs::File, net::TcpStream};
+use tachyon_db::{BackupMode, Db, Options};
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::open("app.db", Options::default())?;
+
+    db.backup_to("app.db.bak", BackupMode::AsStored)?;
+    db.backup(TcpStream::connect("10.0.0.2:9000")?, BackupMode::AsStored)?;
+
+    let restored = Db::restore(File::open("app.db.bak")?, "new.db", Options::default())?;
+    Ok(())
+}
+```
+
+`BackupMode::AsStored` copies pages as stored, so an encrypted database stays
+encrypted under the same key and is never decrypted on the way out. Restoring needs
+that key. Free pages are zeroed, so deleted rows don't travel with the backup.
+`BackupMode::Plaintext` is the opt-in for a decrypted copy that opens without a key.
+
+Changing the key of a database doesn't touch earlier backups: they still open under
+the old key.
+
 ## Configuration
 
 `Options` sets the page size for new files (4 KiB by default, up to 64 KiB), the
