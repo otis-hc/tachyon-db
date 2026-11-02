@@ -1,6 +1,16 @@
-//! An embedded, single-file key-value store: a copy-on-write B+tree with
-//! typed tables, structures read in place (see [`record!`]), snapshot
-//! readers, streaming blobs of any size, and one fsync per commit.
+//! An embedded key-value store in pure Rust: one file, one copy-on-write
+//! B+tree, and typed tables that can be read without allocating.
+//!
+//! **Nobody independent has audited this code yet, and while it's on 0.x any
+//! release may break the API.**
+//!
+//! A database holds any number of named tables. One write transaction runs at
+//! a time, next to any number of readers, and each reader keeps the snapshot
+//! it started on without ever blocking or being blocked. Values can be plain
+//! bytes, strings, numbers, structures declared with [`record!`], or blobs far
+//! larger than memory, which are streamed.
+//!
+//! # Example
 //!
 //! ```
 //! use std::io::{Read, Write};
@@ -25,6 +35,60 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Where things are
+//!
+//! | Need | Look at |
+//! |---|---|
+//! | Open a database | [`Db::open`], [`Options`] |
+//! | Read | [`Db::begin_read`], [`ReadTxn`], [`Table`] |
+//! | Write | [`Db::begin_write`], [`WriteTxn`], [`TableMut`] |
+//! | Avoid copying what you read | [`Table::get_ref`], [`Range::refs`], [`Ref`] |
+//! | Store structures | [`record!`] |
+//! | Stream large values | [`TableMut::writer`], [`Table::reader`] |
+//! | Encrypt the file | [`Encryption`], [`Options::encryption`] |
+//! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
+//! | Store it somewhere other than a file | [`io::IoBackend`] |
+//! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::copy_to`] |
+//!
+//! # Durability
+//!
+//! Committed pages are never modified. A write transaction copies the pages it
+//! changes, so a reader keeps seeing the pages of its snapshot, and a crash at
+//! any moment leaves the previous commit intact.
+//!
+//! With [`Durability::Immediate`], the default, [`WriteTxn::commit`] returns
+//! once one fsync has covered everything the commit wrote. With
+//! [`Durability::Eventual`] it skips the fsync, so a crash can lose recent
+//! commits but never corrupts the file; [`Db::sync`] makes them durable.
+//!
+//! If a commit fails after it has started writing, the handle is poisoned and
+//! later transactions fail with [`Error::Poisoned`]. Reopening the file
+//! recovers the last committed state.
+//!
+//! # Disk space
+//!
+//! A commit copies what it changes before it frees the old pages, so a file
+//! also holds free pages worth up to its largest transaction. Later commits
+//! reuse them, and [`Db::stats`] reports how many there are.
+//!
+//! Random inserts in many small transactions are the worst case, as each
+//! commit rewrites most of the leaves. To load a lot of data compactly, insert
+//! it in key order or in one transaction. To shrink a file, [`Db::copy_to`]
+//! writes a packed copy into an empty database.
+//!
+//! # Cargo features
+//!
+//! Nothing is enabled by default, and without these features the crate has no
+//! runtime dependencies.
+//!
+//! | Feature | What it adds |
+//! |---|---|
+//! | `tokio` | [`AsyncDb`], which runs transactions on tokio's blocking pool |
+//! | `glomar` | Encryption with `glomar` |
+//! | `aws-lc-rs` | Encryption with `aws-lc-rs` |
+//! | `aws-lc-rs-fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |
+//! | `rustcrypto` | Encryption with the `RustCrypto` crates |
 
 #![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(
@@ -39,6 +103,10 @@
     )
 )]
 
+#[cfg(all(doctest, feature = "glomar"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 mod alloc;
 #[cfg(feature = "tokio")]
 mod async_db;
@@ -47,6 +115,7 @@ mod btree;
 mod bytes;
 mod catalog;
 mod checksum;
+mod crypto;
 mod db;
 mod error;
 pub mod io;
@@ -61,6 +130,7 @@ mod types;
 #[cfg(feature = "tokio")]
 pub use async_db::AsyncDb;
 pub use blob::BlobReader;
+pub use crypto::{Cipher, Encryption, EncryptionKey, Provider};
 pub use db::{Db, Stats};
 pub use error::{Error, Result};
 pub use options::{Durability, Options};

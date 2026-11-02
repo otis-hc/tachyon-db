@@ -1,55 +1,101 @@
 # Tachyon DB
 
-An embedded, single-file key-value store in pure Rust: a copy-on-write
-B+tree with typed tables, structures read in place without allocating,
-compact leaves, snapshot readers that never block, blobs of any size
-streamed in constant memory, and one fsync per commit.
+[![docs.rs](https://img.shields.io/docsrs/tachyon-db)](https://docs.rs/tachyon-db)
+[![MSRV](https://img.shields.io/crates/msrv/tachyon-db)](https://crates.io/crates/tachyon-db)
+[![License](https://img.shields.io/crates/l/tachyon-db)](https://crates.io/crates/tachyon-db)
 
-**Status: early, unaudited, file format not frozen.**
+> [!CAUTION]
+> Nobody independent has audited this code yet, and while it's on 0.x any
+> release may break the API.
 
-```rust
-use std::io::Write;
+An embedded key-value store in pure Rust. A database is one file holding typed
+tables in a copy-on-write B+tree, with one writer, any number of readers that
+never wait, and one fsync per commit.
+
+```rust,no_run
+use std::fs::File;
+use std::io;
 use tachyon_db::{Db, Options};
 
-let db = Db::open("app.db", Options::default())?;
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::open("app.db", Options::default())?;
 
-let tx = db.begin_write()?;
-tx.table::<str, u64>("counters")?.insert("visits", 1)?;
-let mut avatars = tx.table::<u64, [u8]>("avatars")?;
-let mut w = avatars.writer(user_id)?;
-std::io::copy(&mut file, &mut w)?;
-w.finish()?;
-tx.commit()?;
+    let tx = db.begin_write()?;
+    tx.table::<str, u64>("counters")?.insert("visits", 1)?;
+    tx.table::<u64, str>("posts")?.insert(150, "Hello")?;
 
-let rx = db.begin_read();
-let visits = rx.table::<str, u64>("counters")?.get("visits")?;
-for entry in rx.table::<u64, [u8]>("posts")?.range(100u64..200).rev() {
-    let (id, post) = entry?;
+    // A blob of any size, streamed in constant memory.
+    let mut avatars = tx.table::<u64, [u8]>("avatars")?;
+    let mut writer = avatars.writer(7)?;
+    io::copy(&mut File::open("avatar.png")?, &mut writer)?;
+    writer.finish()?;
+    tx.commit()?;
+
+    let rx = db.begin_read();
+    let visits = rx.table::<str, u64>("counters")?.get("visits")?;
+    println!("{visits:?}");
+
+    let posts = rx.table::<u64, str>("posts")?;
+    for entry in posts.range(100u64..200).rev() {
+        let (id, post) = entry?;
+        println!("{id}: {post}");
+    }
+    Ok(())
 }
 ```
 
-Keys are integers, `bool`, strings, byte strings, or tuples of these, such
-as `(u64, String)`; tuple keys sort element by element. Several tables can
-be open at once in a write transaction, e.g. to build an index while
-iterating its source:
+## Why use it
+
+It's for programs that want storage inside the process, looked up by key, with
+Rust types rather than SQL. If you need ad hoc queries, joins or other tools
+reading the file, use SQLite.
+
+Reads don't have to copy anything. `get_ref` and `range(..).refs()` hand out
+`&str` and `&[u8]` straight from the cached page, and [records](#records) go
+further, reading one field of a stored structure without decoding the others.
+
+Files stay small for a copy-on-write store. A leaf keeps its keys' common prefix
+once and stores lengths as varints, and an overfull leaf shares with a sibling
+before it splits. Ascending keys fill pages completely.
+
+The crate itself has no `unsafe`, which `lib.rs` forbids, and no dependencies
+unless you turn on a feature. Crash recovery is tested by cutting the power on
+a simulated disk, where each unsynced write survives whole, torn or not at all,
+and the same tests run against encrypted files.
+
+## Tables
+
+Keys are integers, `bool`, strings, byte strings, or tuples of these, such as
+`(u64, String)`. Tuple keys sort element by element. Any number of tables can
+be open in a write transaction, for instance to build an index while iterating
+its source:
 
 ```rust
-let tx = db.begin_write()?;
-let users = tx.table::<u64, str>("users")?;
-let mut by_name = tx.table::<(String, u64), ()>("users_by_name")?;
-for entry in &users {
-    let (id, name) = entry?;
-    by_name.insert((name, id), ())?;
+use tachyon_db::{Db, Options};
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::in_memory(Options::default())?;
+
+    let tx = db.begin_write()?;
+    let mut users = tx.table::<u64, str>("users")?;
+    users.insert(7, "Ada")?;
+
+    let mut by_name = tx.table::<(String, u64), ()>("users_by_name")?;
+    for entry in &users {
+        let (id, name) = entry?;
+        by_name.insert((name, id), ())?;
+    }
+    tx.commit()?;
+    Ok(())
 }
-tx.commit()?;
 ```
 
 Write tables also have `extend`, `remove_range`, `retain`, `pop_first` and
 `pop_last`.
 
-## Structures
+## Records
 
-`record!` declares a struct or enum and a view that reads it in place:
+`record!` declares a struct or enum, and a view that reads it in place:
 
 ```rust
 use tachyon_db::{Db, Options, TableDef, record};
@@ -65,106 +111,147 @@ record! {
 
 const USERS: TableDef<u64, User> = TableDef::new("users");
 
-let db = Db::open("app.db", Options::default())?;
-db.write(|tx| tx.open(USERS)?.insert(user.id, &user))?;
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::in_memory(Options::default())?;
+    let user = User {
+        id: 7,
+        name: "Ada".to_owned(),
+        tags: vec!["admin".to_owned()],
+    };
+    db.write(|tx| tx.open(USERS)?.insert(user.id, &user))?;
 
-let rx = db.begin_read();
-let users = rx.open(USERS)?;
-if let Some(entry) = users.get_ref(7)? {  // no allocation
-    let user = entry.value()?;            // UserRef<'_>
-    println!("{} {}", user.id(), user.name()?);
-}
-for entry in users.range(100u64..200).refs() {
-    let entry = entry?;
-    println!("{}", entry.value()?.name()?);
+    let rx = db.begin_read();
+    let users = rx.open(USERS)?;
+
+    // No allocation: `view` is a `UserRef<'_>` over the cached page.
+    if let Some(entry) = users.get_ref(7)? {
+        let view = entry.value()?;
+        println!("{} {}", view.id(), view.name()?);
+    }
+    for entry in users.range(0u64..100).refs() {
+        println!("{}", entry?.value()?.name()?);
+    }
+    Ok(())
 }
 ```
 
-`get_ref` and `range(..).refs()` work on every value type, handing out
-`&str` and `&[u8]` from the cached page; `get` and plain iteration decode
-owned values. A `Ref` keeps its page alive by itself. Only values too large
-for a leaf (over half a page) are read into memory.
-
 Records take the idea of `rkyv`, a flat buffer read through relative offsets,
-without its `unsafe`: fields are decoded by safe code, so nothing needs
-alignment or padding, and each field is checked as it is read, so reading one
-field of a large record costs the same as of a small one. Fixed fields sit at
-constant offsets, the last variable field needs no offset, and offsets are as
-wide as the record's length needs: a `{ id: u64, name: String }` costs its
-8 bytes plus the name. See [`src/record.rs`](src/record.rs) for the encoding.
+without its `unsafe`. Fields are decoded by safe code, so nothing needs alignment
+or padding, and each one is checked as it's read, so reading one field of a large
+record costs the same as reading it from a small one.
+
+They're also compact. Fixed fields sit at constant offsets, offsets are only as
+wide as the record's length needs, and a `{ id: u64, name: String }` costs its
+8 bytes plus the name. [`src/record.rs`](src/record.rs) has the full encoding.
+
 A record's name and fields are stored with its tables, so opening one after
-changing them fails with `TypeMismatch` instead of misreading data.
+changing them fails with `TypeMismatch` instead of misreading the data.
 
-## Features
+## Encryption
 
-| Feature | Default | What |
-|---|---|---|
-| `tokio` | no | `AsyncDb`: transactions on tokio's blocking pool |
+Enable a provider and pass a key. Every page is then encrypted before it leaves
+the process, and the file has no recognizable header, so all of it looks random.
 
-The crate contains no `unsafe` code: `lib.rs` forbids it.
+```rust,no_run
+use tachyon_db::{Db, Encryption, EncryptionKey, Options, Provider};
 
-## Disk space
+fn main() -> tachyon_db::Result<()> {
+    // Keep these 32 bytes safe: the file can't be opened without them.
+    let key = EncryptionKey::new(rand::random());
+    let db = Db::open("app.db", Options {
+        encryption: Some(Encryption::new(key, Provider::Glomar)),
+        ..Options::default()
+    })?;
+    Ok(())
+}
+```
 
-Leaves store their keys' common prefix once and lengths as varints, and an
-overfull leaf shares with a sibling, or splits two leaves into three, before
-adding a half-empty page. Ascending keys fill pages completely.
+`EncryptionKey::new` takes 32 bytes and uses them as they are, with no stretching.
+They must be fully random, such as from a key store or a CSPRNG, and that's your
+responsibility: run a password through a memory-hard KDF first. `Db::copy_to` into
+a new database encrypts, decrypts or changes the key.
 
-A commit copies what it changes before freeing the old pages, so a file
-also holds up to the size of its largest transaction in free pages, which
-later commits reuse. `Db::stats` reports them. To load a lot of data small,
-insert it in key order or in one transaction; to shrink a file, `Db::copy_to`
-writes a packed copy into an empty database.
+| Cipher | `glomar` | `aws-lc-rs` | `aws-lc-rs-fips` | `rustcrypto` |
+|---|:---:|:---:|:---:|:---:|
+| `Aes256GcmSiv` (RFC 8452) | ✓ | ✓ | | ✓ |
+| `Aes256CtrHmacSha512` | ✓ | ✓ | ✓ | ✓ |
+
+GCM-SIV is the default and the fastest. `Aes256CtrHmacSha512` uses the page's
+truncated HMAC-SHA-512 as the IV of AES-256-CTR. It's the only one
+`aws-lc-rs-fips` offers, as GCM-SIV isn't an approved service of that module.
+Its primitives are approved, but the composition itself isn't a validated mode.
+
+All providers write the same bytes, so a file opens under any provider that has
+its cipher, which the file records.
+
+This goes further than a per-page MAC, as in SQLCipher:
+
+- **Pointers carry the page's tag**, so tags form a Merkle tree rooted at the
+  meta page. Putting an old, genuine version of a page back in its place is
+  detected, and encryption costs no space in pages.
+- **There are no stored nonces.** All ciphers are SIV, where the tag is the IV.
+  A crash rolls back a transaction and reuses its id for different data, which
+  would be fatal to confidentiality with counter-based GCM and is harmless here.
+- **There's a key per commit, per blob and per meta write**, derived with HKDF,
+  so no key nears the amount its cipher may seal over a file's lifetime.
+- **Blobs are authenticated page by page**, so a seek in `BlobReader` still
+  returns only authentic bytes. Plain blobs verify only when read in full.
+
+> [!WARNING]
+> Some things are out of reach:
+>
+> - **Rollback of the whole file.** Restoring an entire older copy gives a valid
+>   older database, and nothing inside a file can tell. Damaging the newest meta
+>   slot likewise falls back to the previous one, as a crash would.
+> - **Memory.** Keys and cached pages are plaintext in RAM. Keys, nodes and blob
+>   buffers are wiped when dropped, on a best-effort basis: values you read are
+>   yours to wipe, short-lived key copies aren't covered, and swap and core dumps
+>   are the operating system's to protect.
+> - **File metadata.** Someone watching the file can see its size and which pages
+>   change when. Freed pages keep their old ciphertext until they're reused.
+
+## Configuration
+
+`Options` sets the page size for new files (4 KiB by default, up to 64 KiB), the
+page cache (16 MiB) and when commits reach the disk. `Durability::Immediate`, the
+default, fsyncs every commit. `Durability::Eventual` skips that until you call
+`Db::sync`, so a crash can lose recent commits but can't corrupt the file.
+
+No feature is on by default:
+
+| Feature | What it adds |
+|---|---|
+| `tokio` | `AsyncDb`, which runs transactions on tokio's blocking pool |
+| `glomar` | Encryption with [`glomar`](https://crates.io/crates/glomar) |
+| `aws-lc-rs` | Encryption with [`aws-lc-rs`](https://crates.io/crates/aws-lc-rs) |
+| `aws-lc-rs-fips` | Encryption with the AWS-LC FIPS module; the build needs CMake and Go |
+| `rustcrypto` | Encryption with the RustCrypto crates |
+
+The encryption providers are dependencies with their own `unsafe`, and AWS-LC is
+C. Without their features, none of that gets built.
 
 ## How it stays consistent
 
-- Committed pages are never modified. A write transaction copies the pages
-  it changes to free pages; readers keep reading the old ones.
-- Every pointer carries the CRC32C (RFC 3720) of the page it points to and
-  the transaction that wrote it. A commit writes all its pages and the meta
-  slot in one unordered batch, then syncs once.
-- Blobs carry their own CRC32C and the transaction that wrote them, so
-  they share the commit's single sync.
-- On open, the newer of the two meta slots is used only if every page and
-  blob written since the last durable commit verifies; otherwise the older
-  slot, which is durable, is used.
-- The free list is stored as a snapshot plus each commit's changes, so a
-  commit writes what it changed rather than the whole list.
-- Pages freed by a transaction are reused only after every reader has
-  moved past it and it is durable.
+- Committed pages are never modified. A write transaction copies the pages it
+  changes to free pages, and readers keep reading the old ones.
+- Every pointer carries the CRC32C (RFC 3720) of the page it points to, or its
+  authentication tag in an encrypted file, and the transaction that wrote it. A
+  commit writes all its pages and the meta slot in one unordered batch, then
+  syncs once.
+- Blobs carry their own CRC32C and the transaction that wrote them, so they
+  share the commit's single sync.
+- On open, the newer of the two meta slots is used only if every page and blob
+  written since the last durable commit verifies. Otherwise the older slot, which
+  is durable, is used.
+- The free list is stored as a snapshot plus each commit's changes, so a commit
+  writes what it changed rather than the whole list.
+- Pages freed by a transaction are reused only after every reader has moved past
+  it and it's durable.
 
-## Benchmarks
+## License
 
-`cargo bench --bench compare` runs the same workloads on tachyon-db,
-SQLite (WAL, `synchronous = FULL`) and redb, with every engine fsyncing each
-commit on a 16 MiB cache: point reads, 1000-entry range scans, 1000-row write
-transactions and single-row commits over 100,000 `u64 -> [u8; 100]` entries,
-then reading one field of a structure, then disk space. The space report alone
-is `cargo bench --bench compare -- size`.
-
-One run on a 4-core VM (reads are in place for tachyon-db and redb):
-
-| | tachyon-db | SQLite | redb |
-|---|---|---|---|
-| `get` | 0.64 us | 3.0 us | 1.05 us |
-| `scan_1000` | 44 us | 131 us | 91 us |
-| 1 field of a record | 0.59 us | 3.0 us | 0.92 us |
-| 1 field over 1000 records | 55 us | 102 us | 98 us |
-| 1000-row commit | 23 ms | 26 ms | 21 ms |
-| 1-row commit | 2.2 ms | 5.2 ms | 1.9 ms |
-
-The redb record rows store tachyon-db's own record bytes, so they compare the
-engines; SQLite stores real columns.
-
-MiB on disk for 100,000 rows (20,000 for the KiB rows) of incompressible
-values, loaded in commits of 10,000 rows. Random order is the worst case for
-copy-on-write, each commit rewriting almost every leaf:
-
-| Workload | Raw | tachyon-db | of which live | packed by `copy_to` | SQLite | redb |
-|---|---|---|---|---|---|---|
-| `u64 -> 8 B`, random | 1.5 | 2.7 | 1.4 | 1.1 | 2.3 | 16.0 |
-| `u64 -> 100 B`, random | 10.2 | 23.1 | 12.2 | 10.2 | 12.6 | 64.2 |
-| `u64 -> 100 B`, ascending | 10.2 | 10.2 | 10.2 | 10.2 | 12.6 | 32.1 |
-| `u64 -> 1.5 KiB`, random | 29.4 | 65.5 | 45.2 | 39.6 | 89.4 | 128.5 |
-| `u64 -> 3 KiB`, random | 58.7 | 79.4 | 79.0 | 78.8 | 89.4 | 128.5 |
-| long URL keys `-> 100 B`, random | 13.5 | 25.9 | 13.8 | 11.4 | 16.4 | 64.2 |
-| `u64 ->` 76 B record, random | 7.4 | 16.7 | 8.8 | 7.2 | 9.2 | 32.1 |
+Licensed under either [0BSD](https://opensource.org/license/0bsd) or
+[Apache-2.0](https://opensource.org/license/apache-2-0), at your option. Unless
+you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this crate shall be licensed as above, without any additional
+terms or conditions.

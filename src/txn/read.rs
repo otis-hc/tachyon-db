@@ -1,4 +1,5 @@
-//! Read transactions: a pinned committed state.
+//! Read transactions. A reader pins one committed state, which keeps its pages
+//! from being reused until the last thing reading them is gone.
 
 use std::{
     fmt,
@@ -49,11 +50,12 @@ pub(crate) struct Snapshot {
     pub(crate) published: Arc<Published>,
 }
 
-/// A consistent, read-only view of the database as of its start.
+/// A consistent, read-only view of the database as it was when the transaction
+/// started.
 ///
-/// Readers never block the writer or each other. A reader held open for a
-/// long time keeps the pages it can see from being reused, so the file
-/// grows meanwhile.
+/// Readers never block the writer or each other. The catch is that a reader
+/// keeps every page it can see from being reused, so the file grows for as
+/// long as a reader stays open behind a busy writer. Keep them short.
 pub struct ReadTxn {
     snapshot: Snapshot,
 }
@@ -68,11 +70,11 @@ impl ReadTxn {
         }
     }
 
-    /// Opens table `name`.
+    /// Opens table `name` with key type `K` and value type `V`.
     ///
     /// # Errors
-    /// [`Error::TableNotFound`], or [`Error::TypeMismatch`] if it was created
-    /// with other key or value types.
+    /// Fails with [`Error::TableNotFound`] if there's no such table, and with
+    /// [`Error::TypeMismatch`] if it was created with other key or value types.
     pub fn table<K: Key + ?Sized, V: Value + ?Sized>(&self, name: &str) -> Result<Table<'_, K, V>> {
         let catalog = self.snapshot.published.meta.catalog;
         let (root, len) = btree::find(self, catalog, name.as_bytes(), |leaf, i| {
@@ -85,7 +87,7 @@ impl ReadTxn {
     /// Opens the table `def` declares.
     ///
     /// # Errors
-    /// As for [`table`](Self::table).
+    /// Fails as [`table`](Self::table) does.
     pub fn open<K: Key + ?Sized, V: Value + ?Sized>(
         &self,
         def: TableDef<K, V>,
@@ -93,10 +95,10 @@ impl ReadTxn {
         self.table(def.name())
     }
 
-    /// Names of all tables, sorted.
+    /// The names of all tables, in sorted order.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn list_tables(&self) -> Result<Vec<String>> {
         super::list_tables(self, self.snapshot.published.meta.catalog)
     }
@@ -129,7 +131,7 @@ impl Source for ReadTxn {
 
     fn pinned(&self, ptr: &NodePtr) -> Option<&Arc<Node>> {
         let (held, node) = self.snapshot.published.slot(ptr.page)?.get()?;
-        (held.page == ptr.page && held.crc == ptr.crc).then_some(node)
+        (held.page == ptr.page && held.check == ptr.check).then_some(node)
     }
 }
 

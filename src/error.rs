@@ -1,19 +1,22 @@
-//! The crate-wide error type.
+//! The error type every fallible call returns.
 
 use std::{fmt, io};
 
-/// Result alias used across the crate.
+/// A [`Result`](std::result::Result) with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Errors returned by tachyon-db.
+/// Everything that can go wrong in tachyon-db.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The storage backend failed.
+    /// The storage backend failed. A second handle on a locked file ends up
+    /// here too, as [`io::ErrorKind::WouldBlock`].
     Io(io::Error),
-    /// Stored data failed a checksum or structural check.
+    /// Stored data failed a checksum or structural check. The message says
+    /// which one.
     Corruption(&'static str),
-    /// An earlier commit failed part-way; reopen the database to recover.
+    /// An earlier commit failed part-way, so this handle can't tell what
+    /// reached the disk. Reopen the database to recover its last commit.
     Poisoned,
     /// An encoded key or table name is longer than a quarter of a page.
     KeyTooLarge {
@@ -22,7 +25,8 @@ pub enum Error {
         /// Largest accepted length.
         max: usize,
     },
-    /// No table has this name.
+    /// No table has this name. Only a read transaction can get this for a
+    /// table that was never created, as a write transaction creates it.
     TableNotFound(String),
     /// The table exists with different key or value types.
     TypeMismatch {
@@ -33,13 +37,21 @@ pub enum Error {
         /// `key -> value` types it was opened with.
         requested: String,
     },
-    /// The options cannot be used, e.g. an unsupported page size.
+    /// The options can't be used, such as an unsupported page size. The
+    /// message says why.
     InvalidOptions(&'static str),
     /// Another handle changed the table a [`Range`](crate::Range) was
     /// iterating in the same write transaction.
     TableModified,
-    /// A [`BlobWriter`](crate::BlobWriter) is open; finish or drop it first.
+    /// A [`BlobWriter`](crate::BlobWriter) is open, which rules out other
+    /// changes to the transaction. Finish or drop it first.
     BlobWriterOpen,
+    /// The key doesn't open this file, or it isn't an encrypted database. An
+    /// encrypted file has no marker, so the two can't be told apart.
+    WrongKey,
+    /// The encryption provider failed, or refused to run, as `aws-lc-rs` does
+    /// if it can't enter FIPS mode.
+    Crypto(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -58,6 +70,8 @@ impl fmt::Display for Error {
             Self::InvalidOptions(what) => write!(f, "invalid options: {what}"),
             Self::TableModified => f.write_str("table changed by another handle during iteration"),
             Self::BlobWriterOpen => f.write_str("a blob writer is open in this transaction"),
+            Self::WrongKey => f.write_str("wrong key, or not an encrypted database"),
+            Self::Crypto(what) => write!(f, "encryption failure: {what}"),
         }
     }
 }

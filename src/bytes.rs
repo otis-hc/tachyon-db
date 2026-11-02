@@ -1,4 +1,5 @@
-//! Little-endian decoding that reports truncation instead of panicking.
+//! Little-endian decoding of bytes from disk, which reports truncation instead
+//! of panicking.
 
 use crate::{Error, Result};
 
@@ -17,6 +18,10 @@ impl<'a> Reader<'a> {
 
     pub(crate) const fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    pub(crate) const fn remaining(&self) -> usize {
+        self.buf.len()
     }
 
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {

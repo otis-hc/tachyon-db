@@ -1,10 +1,25 @@
-//! Values too large for a leaf, stored as a list of contiguous page runs.
+//! Values too large for a leaf, stored outside the tree as a list of
+//! contiguous page runs.
 //!
-//! A stored value is tagged: `0 | bytes` inline, or `1 | BlobRef`:
-//! `len u64 | crc32c u32 | txn u64 | count u16 | (start page u64, pages u32) * count`.
+//! Every stored value starts with a tag. `0 | bytes` is an inline value, and
+//! `1 | BlobRef` points at a blob:
 //!
-//! Blob pages are written before commit, outside the page checksum chain;
-//! `txn` lets recovery check the blobs a torn commit may have written.
+//! ```text
+//! len u64 | crc32c u32 | txn u64 | count u16 | (start page u64, pages u32) * count
+//! ```
+//!
+//! In an encrypted file the top bit of `len` is set, and a random 16-byte id
+//! takes the CRC's place.
+//!
+//! Blob pages are written ahead of the commit, outside the checksum chain of
+//! the tree. The reference's `txn` is what lets recovery find and check the
+//! blobs a torn commit may have written.
+//!
+//! In an encrypted file each blob page holds `page size - 16` bytes and ends in
+//! its own tag, sealed under a key derived from the blob's id, with the page's
+//! index in the blob as the nonce. Pages therefore can't move within a blob or
+//! between blobs, and every read is authenticated wherever it starts. A plain
+//! blob has one checksum over all of it, which only a full read can verify.
 
 mod reader;
 mod writer;
@@ -19,17 +34,23 @@ use crate::{
     btree::{WriteSet, spend},
     bytes::{Put, Reader},
     checksum,
+    crypto::{self, TAG_LEN, Tag, Wiped},
     num::{add, mul, overflow, to_u64, to_usize},
-    pager::{Pager, meta::FIRST_DATA_PAGE},
+    pager::{Check, Pager, meta::FIRST_DATA_PAGE},
 };
 
 pub(crate) const INLINE: u8 = 0;
 const BLOB: u8 = 1;
-const REF_HEADER: usize = 1 + 8 + 4 + 8 + 2;
+/// In a reference's `len`: the blob is encrypted.
+const SEALED: u64 = 1 << 63;
+/// With a blob id, the longer of the two forms.
+const REF_HEADER: usize = 1 + 8 + TAG_LEN + 8 + 2;
 const EXTENT_LEN: usize = 12;
 /// Upper bound on one read while loading a blob, so a corrupt length runs
 /// into the end of the file before it can exhaust memory.
 const READ_CHUNK: usize = 1 << 20;
+/// Pages of an encrypted blob read at once.
+pub(crate) const BATCH_PAGES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Extent {
@@ -37,10 +58,11 @@ pub(crate) struct Extent {
     pub(crate) pages: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct BlobRef {
     pub(crate) len: u64,
-    pub(crate) crc: u32,
+    /// The running CRC32C, or the id of an encrypted blob.
+    pub(crate) check: Check,
     /// The transaction that wrote it.
     pub(crate) txn: u64,
     pub(crate) extents: Vec<Extent>,
@@ -105,6 +127,9 @@ pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>>
 /// taking its pages from `budget` (see [`spend`]).
 pub(crate) fn verify(pager: &Pager, blob: &BlobRef, budget: &mut u64) -> Result<()> {
     spend(budget, blob.extents.iter().map(|e| e.pages).sum())?;
+    if let Check::Tag(id) = blob.check {
+        return for_each_batch(pager, blob, &id, |_| {});
+    }
     let mut buf = vec![0; to_usize(blob.len)?.min(READ_CHUNK)];
     let mut crc = 0;
     for (offset, bytes) in blob.segments(pager)? {
@@ -117,7 +142,7 @@ pub(crate) fn verify(pager: &Pager, blob: &BlobRef, budget: &mut u64) -> Result<
             done = add(done, to_u64(n))?;
         }
     }
-    if crc != blob.crc {
+    if Check::Crc(crc) != blob.check {
         return Err(Error::Corruption("blob checksum mismatch"));
     }
     Ok(())
@@ -137,8 +162,16 @@ impl BlobRef {
             REF_HEADER.saturating_add(self.extents.len().saturating_mul(EXTENT_LEN)),
         );
         out.put_u8(BLOB);
-        out.put_u64(self.len);
-        out.put_u32(self.crc);
+        match self.check {
+            Check::Crc(crc) => {
+                out.put_u64(self.len);
+                out.put_u32(crc);
+            }
+            Check::Tag(id) => {
+                out.put_u64(self.len | SEALED);
+                out.extend_from_slice(&id);
+            }
+        }
         out.put_u64(self.txn);
         out.put_u16(u16::try_from(self.extents.len()).map_err(|_| overflow())?);
         for e in &self.extents {
@@ -152,7 +185,15 @@ impl BlobRef {
     #[inline(never)]
     fn decode(body: &[u8]) -> Result<Self> {
         let mut r = Reader::new(body);
-        let (len, crc, txn, count) = (r.u64()?, r.u32()?, r.u64()?, r.u16()?);
+        let raw_len = r.u64()?;
+        let len = raw_len & !SEALED;
+        let check = if raw_len & SEALED != 0 {
+            let id: Tag = r.take(TAG_LEN)?.try_into().map_err(|_| overflow())?;
+            Check::Tag(id)
+        } else {
+            Check::Crc(r.u32()?)
+        };
+        let (txn, count) = (r.u64()?, r.u16()?);
         let extents = (0..count)
             .map(|_| {
                 Ok(Extent {
@@ -170,7 +211,7 @@ impl BlobRef {
         }
         Ok(Self {
             len,
-            crc,
+            check,
             txn,
             extents,
         })
@@ -178,7 +219,7 @@ impl BlobRef {
 
     /// Each extent's file offset and the blob bytes it holds.
     pub(crate) fn segments(&self, pager: &Pager) -> Result<Vec<(u64, u64)>> {
-        let page_size = to_u64(pager.page_size());
+        let page_size = to_u64(pager.blob_payload());
         let mut left = self.len;
         let segments = self
             .extents
@@ -196,8 +237,55 @@ impl BlobRef {
     }
 }
 
+/// Reads and opens contiguous pages of an encrypted blob from its page
+/// `first`, at most a batch, into `out`.
+pub(crate) fn load_sealed(
+    pager: &Pager,
+    blob: &BlobRef,
+    id: &Tag,
+    first: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let crypt = pager.crypt().ok_or(Error::Corruption("encrypted blob"))?;
+    let mut skip = first;
+    for e in &blob.extents {
+        if skip >= e.pages {
+            skip = skip.saturating_sub(e.pages);
+            continue;
+        }
+        let run = e.pages.saturating_sub(skip).min(to_u64(BATCH_PAGES));
+        out.resize(to_usize(mul(run, to_u64(pager.page_size()))?)?, 0);
+        pager
+            .io()
+            .read_at(pager.offset(add(e.start, skip)?)?, out)?;
+        return crypto::open_blob_pages(&*crypt.blob_key(id)?, first, out, pager.page_size());
+    }
+    Err(Error::Corruption("blob longer than its extents"))
+}
+
+/// Hands every batch of an encrypted blob's plaintext to `f`, in order.
+fn for_each_batch(pager: &Pager, blob: &BlobRef, id: &Tag, mut f: impl FnMut(&[u8])) -> Result<()> {
+    let mut left = blob.len;
+    let mut page = 0;
+    let mut batch = Wiped::default();
+    while left > 0 {
+        load_sealed(pager, blob, id, page, &mut batch)?;
+        let bytes = to_u64(batch.len()).min(left);
+        f(batch.get(..to_usize(bytes)?).ok_or_else(overflow)?);
+        left = left.saturating_sub(bytes);
+        let run = batch.len().div_ceil(pager.blob_payload().max(1));
+        page = add(page, to_u64(run))?;
+    }
+    Ok(())
+}
+
 fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    if let Check::Tag(id) = blob.check {
+        out.reserve_exact(to_usize(blob.len)?);
+        for_each_batch(pager, blob, &id, |plain| out.extend_from_slice(plain))?;
+        return Ok(out);
+    }
     for (offset, bytes) in blob.segments(pager)? {
         let mut done = 0;
         while done < bytes {
@@ -209,7 +297,7 @@ fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Vec<u8>> {
             done = add(done, to_u64(n))?;
         }
     }
-    if checksum::crc32c(&out) != blob.crc {
+    if Check::Crc(checksum::crc32c(&out)) != blob.check {
         return Err(Error::Corruption("blob checksum mismatch"));
     }
     Ok(out)

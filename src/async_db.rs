@@ -1,26 +1,50 @@
-//! Async access for tokio servers.
+//! Access from async code, for tokio servers.
 //!
-//! Transactions run on tokio's blocking pool, so a slow disk never stalls
-//! the reactor.
+//! Transactions run on tokio's blocking pool, so a slow disk never stalls the
+//! reactor.
 
 use std::{io, path::PathBuf};
 
 use crate::{Db, Error, Options, ReadTxn, Result, WriteTxn};
 
-/// A [`Db`] for async code. Cheap to clone.
+/// A [`Db`] for async code. Cloning is cheap, and clones share everything.
+///
+/// Transactions are closures rather than values, as they run on another
+/// thread, and a [`ReadTxn`] or [`WriteTxn`] can't be held across an `.await`.
+///
+/// ```
+/// use tachyon_db::{AsyncDb, Db, Options};
+///
+/// # fn main() -> tachyon_db::Result<()> {
+/// let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+/// runtime.block_on(async {
+///     let db = AsyncDb::new(Db::in_memory(Options::default())?);
+///
+///     db.write(|tx| tx.table::<str, u64>("counters")?.insert("visits", 1))
+///         .await?;
+///
+///     let visits = db
+///         .read(|rx| rx.table::<str, u64>("counters")?.get("visits"))
+///         .await?;
+///     assert_eq!(visits, Some(1));
+///     Ok(())
+/// })
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct AsyncDb {
     db: Db,
 }
 
 impl AsyncDb {
-    /// Opens or creates the database file at `path` without blocking.
+    /// Opens the database file at `path` without blocking, creating it if it
+    /// doesn't exist.
     ///
     /// # Errors
-    /// As for [`Db::open`].
+    /// Fails as [`Db::open`] does.
     ///
     /// # Panics
-    /// Outside a tokio runtime.
+    /// Panics outside a tokio runtime.
     pub async fn open(path: impl Into<PathBuf>, options: Options) -> Result<Self> {
         let path = path.into();
         run(move || Db::open(path, options)).await.map(Self::new)
@@ -32,19 +56,19 @@ impl AsyncDb {
         Self { db }
     }
 
-    /// The blocking handle, for use inside `spawn_blocking`.
+    /// Returns the blocking handle, for use inside `spawn_blocking`.
     #[must_use]
     pub const fn blocking(&self) -> &Db {
         &self.db
     }
 
-    /// Runs `f` in a read transaction.
+    /// Runs `f` in a read transaction on the blocking pool.
     ///
     /// # Errors
-    /// Whatever `f` returns.
+    /// Passes on any error from `f`.
     ///
     /// # Panics
-    /// Outside a tokio runtime, or if `f` panics.
+    /// Panics outside a tokio runtime, or if `f` panics.
     pub async fn read<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&ReadTxn) -> Result<T> + Send + 'static,
@@ -54,13 +78,14 @@ impl AsyncDb {
         run(move || f(&db.begin_read())).await
     }
 
-    /// Runs `f` in a write transaction, committing if it returns `Ok`.
+    /// Runs `f` in a write transaction on the blocking pool, committing if it
+    /// returns `Ok` and rolling back if it returns an error.
     ///
     /// # Errors
-    /// Whatever `f` returns, or commit failures.
+    /// Passes on any error from `f` or the commit.
     ///
     /// # Panics
-    /// Outside a tokio runtime, or if `f` panics.
+    /// Panics outside a tokio runtime, or if `f` panics.
     pub async fn write<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut WriteTxn) -> Result<T> + Send + 'static,
@@ -76,13 +101,13 @@ impl AsyncDb {
         .await
     }
 
-    /// [`Db::sync`] without blocking.
+    /// Runs [`Db::sync`] on the blocking pool.
     ///
     /// # Errors
-    /// As for [`Db::sync`].
+    /// Fails as [`Db::sync`] does.
     ///
     /// # Panics
-    /// Outside a tokio runtime.
+    /// Panics outside a tokio runtime.
     pub async fn sync(&self) -> Result<()> {
         let db = self.db.clone();
         run(move || db.sync()).await

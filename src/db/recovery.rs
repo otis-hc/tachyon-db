@@ -1,10 +1,10 @@
 //! Choosing the committed state to open after a crash.
 //!
-//! A commit writes its pages and meta slot in one batch with no ordering
-//! between them, then syncs once. So a newer meta may survive while some of
-//! its pages did not: it is used only if every page written since the last
-//! durable state matches its checksum. Otherwise the other slot, which
-//! holds the durable state, is used.
+//! A commit writes its pages and meta slot in one batch, with no ordering
+//! between them, and then syncs once. A crash can therefore leave a newer meta
+//! on disk with some of its pages missing. That meta is trusted only if every
+//! page written since the last durable state matches its checksum. If one
+//! doesn't, the other slot holds the durable state, and that is what opens.
 
 use std::{cmp::Reverse, io};
 
@@ -26,7 +26,7 @@ pub(super) fn recover(pager: &Pager) -> Result<WriterState> {
     for slot in [false, true] {
         match pager.read_page(meta_page(slot)) {
             Ok(page) => {
-                if let Ok(meta) = Meta::decode(&page) {
+                if let Ok(meta) = Meta::from_page(pager.crypt(), slot, page) {
                     candidates.push((slot, meta));
                 }
             }

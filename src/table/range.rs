@@ -14,8 +14,15 @@ use crate::{
     pager::NodePtr,
 };
 
-/// Entries of a key range, in key order; `rev()` walks it backwards. An
-/// error while seeking is returned as the first item.
+/// An iterator over the entries of a key range, in key order. [`rev`] walks it
+/// backwards, and the two ends can be consumed together.
+///
+/// An error while seeking comes out as the first item. Once a [`TableMut`] has
+/// opened a range, changing the table through another handle fails iteration
+/// with [`TableModified`](crate::Error::TableModified).
+///
+/// [`rev`]: Iterator::rev
+/// [`TableMut`]: crate::TableMut
 pub struct Range<'t, K: Key + ?Sized, V: Value + ?Sized> {
     src: &'t dyn Source,
     root: Option<NodePtr>,
@@ -66,8 +73,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
         }
     }
 
-    /// Reads entries in place instead of decoding them: each [`Ref`] keeps
-    /// its page alive, and only values large enough to be blobs allocate.
+    /// Reads entries in place instead of decoding them. Each [`Ref`] keeps its
+    /// page alive, and only values too large to lie on a leaf allocate.
     #[must_use]
     pub const fn refs(self) -> Refs<'t, K, V> {
         Refs(self)
@@ -183,7 +190,7 @@ impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Range<'_, K, V>
     }
 }
 
-/// A [`Range`] yielding [`Ref`]s; see [`Range::refs`].
+/// A [`Range`] that yields [`Ref`]s; see [`Range::refs`].
 pub struct Refs<'t, K: Key + ?Sized, V: Value + ?Sized>(Range<'t, K, V>);
 
 impl<K: Key + ?Sized, V: Value + ?Sized> Refs<'_, K, V> {

@@ -13,9 +13,18 @@
 mod common;
 
 use common::{Model, TABLE, contents, random_key, random_op, random_value};
-use tachyon_db::{Db, Durability, Options, io::Memory};
+use tachyon_db::{Db, Durability, Encryption, EncryptionKey, Options, Provider, io::Memory};
 
 const ROUNDS: usize = 150;
+
+/// A plain file half the time, when any provider is built in.
+fn random_encryption() -> Option<Encryption> {
+    let provider = *Provider::ALL.get(rand::random_range(0..2 * Provider::ALL.len().max(1)))?;
+    let mut encryption = Encryption::new(EncryptionKey::new(rand::random()), provider);
+    let ciphers = provider.ciphers();
+    encryption.cipher = ciphers[rand::random_range(0..ciphers.len())];
+    Some(encryption)
+}
 
 #[test]
 fn recovers_a_committed_state() {
@@ -29,6 +38,7 @@ fn recovers_a_committed_state() {
         };
         let options = Options {
             durability,
+            encryption: random_encryption(),
             ..Options::default()
         };
         let mem = Memory::with_crash_simulation();

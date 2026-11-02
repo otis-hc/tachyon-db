@@ -1,5 +1,5 @@
-//! Pages: addressing, checksummed reads, the node cache, and the file's
-//! fixed pages (header and meta slots).
+//! Pages: how they're addressed, checksummed reads, the node cache, and the
+//! file's fixed pages, which are the header and the two meta slots.
 
 mod cache;
 pub(crate) mod meta;
@@ -12,12 +12,13 @@ use std::{
 };
 
 pub(crate) use meta::Meta;
-pub(crate) use ptr::NodePtr;
+pub(crate) use ptr::{Check, NodePtr};
 
 use crate::{
     Error, Result,
     btree::Node,
     checksum::crc32c,
+    crypto::{Crypt, TAG_LEN, Wiped},
     io::{IoBackend, PageWrite},
     num::{mul, to_u64},
 };
@@ -53,14 +54,21 @@ pub(crate) struct Pager {
     io: Box<dyn IoBackend>,
     page_size: usize,
     cache: cache::Cache,
+    crypt: Option<Crypt>,
 }
 
 impl Pager {
-    pub(crate) fn new(io: Box<dyn IoBackend>, page_size: usize, cache_bytes: usize) -> Self {
+    pub(crate) fn new(
+        io: Box<dyn IoBackend>,
+        page_size: usize,
+        cache_bytes: usize,
+        crypt: Option<Crypt>,
+    ) -> Self {
         Self {
             io,
             page_size,
             cache: cache::Cache::new(cache_bytes, page_size),
+            crypt,
         }
     }
 
@@ -91,26 +99,62 @@ impl Pager {
         Ok(buf)
     }
 
-    pub(crate) fn read_checked(&self, ptr: &NodePtr) -> Result<Vec<u8>> {
-        let buf = self.read_page(ptr.page)?;
-        if crc32c(&buf) != ptr.crc {
-            return Err(Error::Corruption("page checksum mismatch"));
+    pub(crate) fn read_checked(&self, ptr: &NodePtr) -> Result<Wiped<u8>> {
+        let mut buf = Wiped(self.read_page(ptr.page)?);
+        match (&self.crypt, ptr.check) {
+            (None, Check::Crc(crc)) if crc32c(&buf) == crc => {}
+            (None, Check::Crc(_)) => return Err(Error::Corruption("page checksum mismatch")),
+            (Some(crypt), Check::Tag(tag)) => {
+                crypt.commit_key(ptr.txn)?.open(ptr.page, &tag, &mut buf)?;
+            }
+            _ => return Err(Error::Corruption("pointer of the wrong kind")),
         }
         Ok(buf)
     }
 
+    /// Checksums or encrypts a page, in place, returning its pointer.
+    pub(crate) fn seal(&self, page: u64, txn: u64, data: &mut [u8]) -> Result<NodePtr> {
+        let check = match &self.crypt {
+            None => Check::Crc(crc32c(data)),
+            Some(crypt) => Check::Tag(crypt.commit_key(txn)?.seal(page, data)?),
+        };
+        Ok(NodePtr { page, check, txn })
+    }
+
+    pub(crate) const fn crypt(&self) -> Option<&Crypt> {
+        self.crypt.as_ref()
+    }
+
+    /// The pointer to a node not written yet, of the size it will have.
+    pub(crate) const fn pending_check(&self) -> Check {
+        if self.crypt.is_some() {
+            Check::Tag([0; TAG_LEN])
+        } else {
+            Check::Crc(0)
+        }
+    }
+
+    /// Bytes of a blob each of its pages holds.
+    pub(crate) const fn blob_payload(&self) -> usize {
+        if self.crypt.is_some() {
+            self.page_size.saturating_sub(TAG_LEN)
+        } else {
+            self.page_size
+        }
+    }
+
     pub(crate) fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        if let Some(node) = self.cache.get(ptr.page, ptr.crc) {
+        if let Some(node) = self.cache.get(ptr.page, ptr.check) {
             return Ok(node);
         }
         let node = Arc::new(Node::decode(self.read_checked(ptr)?)?);
-        self.cache.insert(ptr.page, ptr.crc, Arc::clone(&node));
+        self.cache.insert(ptr.page, ptr.check, Arc::clone(&node));
         Ok(node)
     }
 
     /// Caches a node this process just wrote.
     pub(crate) fn cache(&self, ptr: &NodePtr, node: Arc<Node>) {
-        self.cache.insert(ptr.page, ptr.crc, node);
+        self.cache.insert(ptr.page, ptr.check, node);
     }
 
     pub(crate) fn write(&self, writes: Vec<PageWrite>) -> Result<()> {

@@ -1,5 +1,6 @@
-//! Compaction by copying: rewriting a snapshot in key order into a new
-//! database packs every page and leaves no free space behind.
+//! Compaction by copying. Rewriting a snapshot in key order into a new
+//! database fills every page and leaves no free space behind, which also makes
+//! it the way to change a file's page size, cipher or key.
 
 use std::{borrow::Cow, io::Read, ops::Bound};
 
@@ -19,15 +20,34 @@ const BUF: usize = 256 << 10;
 
 impl Db {
     /// Copies the latest committed state into `target`, an empty database,
-    /// with its pages packed full. To shrink a file, copy it to a new one
-    /// and replace the old one with it. Writers can keep committing here
-    /// meanwhile; their changes are not copied.
+    /// with its pages packed full.
+    ///
+    /// To shrink a file, copy it to a new one and replace the old one with it.
+    /// `target`'s options apply, so this is also how to encrypt or decrypt a
+    /// database, change its key, or change its page size. Writers can keep
+    /// committing to `self` in the meantime, but those commits aren't copied.
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// db.write(|tx| tx.table::<u64, str>("users")?.insert(7, "Ada"))?;
+    ///
+    /// let packed = Db::in_memory(Options::default())?;
+    /// db.copy_to(&packed)?;
+    ///
+    /// let name = packed.read(|rx| rx.table::<u64, str>("users")?.get(7))?;
+    /// assert_eq!(name.as_deref(), Some("Ada"));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
-    /// [`Error::InvalidOptions`] if `target` holds tables,
+    /// Fails with [`Error::InvalidOptions`] if `target` holds tables, with
     /// [`Error::KeyTooLarge`] for a key longer than `target`'s pages allow,
-    /// or I/O failures and corruption. A failed copy can leave `target`
-    /// partly filled.
+    /// if the backend does, or if stored data fails its checks. A failed copy
+    /// can leave `target` partly filled.
     pub fn copy_to(&self, target: &Self) -> Result<()> {
         if !target.begin_read().list_tables()?.is_empty() {
             return Err(Error::InvalidOptions("copy target is not empty"));
@@ -62,7 +82,7 @@ impl Db {
     }
 }
 
-/// Returns the bytes copied.
+/// Copies one table and returns the bytes it copied.
 fn copy_entry(snapshot: &Snapshot, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u64> {
     let value = entry.value();
     tx.check_key(entry.key())?;

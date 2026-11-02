@@ -1,10 +1,13 @@
-//! Page allocation: coalesced free extents, plus extents freed by recent
-//! transactions that readers or the last durable state may still need.
+//! Page allocation.
 //!
-//! Every change is logged, so a transaction undoes its changes on abort
-//! and a commit persists only them (see [`store`]). The log is also the
-//! on-disk encoding: a snapshot is the log that rebuilds the state from
-//! empty.
+//! The allocator tracks coalesced free extents, plus pending extents: those
+//! freed by recent transactions, which readers or the last durable state may
+//! still need.
+//!
+//! Every change is logged, which lets a transaction undo its changes on abort
+//! and lets a commit persist only those changes (see [`store`]). The log is
+//! also the on-disk encoding, as a snapshot is simply the log that rebuilds the
+//! current state from empty:
 //!
 //! ```text
 //! 0 start u64 len u64          free extent set

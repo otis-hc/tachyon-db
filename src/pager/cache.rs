@@ -1,18 +1,18 @@
-//! Sharded CLOCK cache of decoded nodes under a byte budget.
+//! A sharded CLOCK cache of decoded nodes, under a byte budget.
 //!
-//! Committed pages never change, so entries need no invalidation: a page id
-//! is only rewritten after being freed, and lookups also match the CRC from
-//! the pointer, so a stale entry is a miss.
+//! Committed pages never change, so entries need no invalidation. A page id is
+//! only rewritten after being freed, and lookups also match the check from the
+//! pointer, which turns a stale entry into a miss.
 //!
-//! Hits take a shard's lock shared: every lookup starts at a table's root,
-//! so its shard is read by all threads at once.
+//! Hits take a shard's lock in shared mode. Every lookup starts at a table's
+//! root, so all threads read that root's shard at once.
 
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 
-use super::PageMap;
+use super::{Check, PageMap};
 use crate::{
     btree::Node,
     num::{Padded, read, to_u64, write},
@@ -38,7 +38,7 @@ struct Shard {
 
 struct Slot {
     page: u64,
-    crc: u32,
+    check: Check,
     node: Arc<Node>,
     size: usize,
     referenced: AtomicBool,
@@ -66,13 +66,13 @@ impl Cache {
         Some(&shard.0)
     }
 
-    pub(crate) fn get(&self, page: u64, crc: u32) -> Option<Arc<Node>> {
-        read(self.shard(page)?).get(page, crc)
+    pub(crate) fn get(&self, page: u64, check: Check) -> Option<Arc<Node>> {
+        read(self.shard(page)?).get(page, check)
     }
 
-    pub(crate) fn insert(&self, page: u64, crc: u32, node: Arc<Node>) {
+    pub(crate) fn insert(&self, page: u64, check: Check, node: Arc<Node>) {
         if let Some(shard) = self.shard(page) {
-            write(shard).insert(page, crc, node);
+            write(shard).insert(page, check, node);
         }
     }
 }
@@ -88,14 +88,14 @@ impl Shard {
         }
     }
 
-    fn get(&self, page: u64, crc: u32) -> Option<Arc<Node>> {
+    fn get(&self, page: u64, check: Check) -> Option<Arc<Node>> {
         let &i = self.map.get(&page)?;
-        let slot = self.slots.get(i).filter(|s| s.crc == crc)?;
+        let slot = self.slots.get(i).filter(|s| s.check == check)?;
         slot.referenced.store(true, Ordering::Relaxed);
         Some(Arc::clone(&slot.node))
     }
 
-    fn insert(&mut self, page: u64, crc: u32, node: Arc<Node>) {
+    fn insert(&mut self, page: u64, check: Check, node: Arc<Node>) {
         let size = node.mem_size();
         if let Some(&i) = self.map.get(&page) {
             self.remove(i);
@@ -107,7 +107,7 @@ impl Shard {
         self.map.insert(page, self.slots.len());
         self.slots.push(Slot {
             page,
-            crc,
+            check,
             node,
             size,
             referenced: AtomicBool::new(false),

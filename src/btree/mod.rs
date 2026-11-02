@@ -1,7 +1,7 @@
-//! Copy-on-write B+tree over checksummed pages.
+//! A copy-on-write B+tree over checksummed pages.
 //!
-//! The tree stores opaque byte keys and values; typing and blob handling
-//! live above it.
+//! The tree only stores opaque byte keys and values. Typing and blob handling
+//! live above it, in [`table`](crate::table) and [`blob`](crate::blob).
 
 mod cursor;
 mod node;

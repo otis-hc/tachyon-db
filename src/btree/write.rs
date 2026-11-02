@@ -1,6 +1,7 @@
-//! Copy-on-write mutation. A transaction's changed nodes live in its
-//! `WriteSet` under freshly allocated pages, and reach disk only through
-//! [`flush`] at commit.
+//! Copy-on-write mutation.
+//!
+//! A transaction's changed nodes live in its `WriteSet`, under freshly
+//! allocated pages, and reach the disk only through [`flush`] at commit.
 
 use std::sync::Arc;
 
@@ -12,9 +13,8 @@ use super::{
 use crate::{
     Error, Result,
     alloc::Allocator,
-    checksum::crc32c,
     io::PageWrite,
-    pager::{NodePtr, PageMap, Pager},
+    pager::{Check, NodePtr, PageMap, Pager},
 };
 
 const fn missing() -> Error {
@@ -28,12 +28,15 @@ pub(crate) struct WriteSet {
     pub(crate) alloc: Allocator,
     dirty: PageMap<Arc<Node>>,
     pub(crate) modified: bool,
+    /// The check of pointers to dirty nodes, until flushed.
+    pending: Check,
 }
 
 impl WriteSet {
-    pub(crate) fn new(txn: u64, alloc: Allocator) -> Self {
+    pub(crate) fn new(pager: &Pager, txn: u64, alloc: Allocator) -> Self {
         Self {
             txn,
+            pending: pager.pending_check(),
             alloc,
             dirty: PageMap::default(),
             modified: false,
@@ -93,7 +96,7 @@ impl WriteSet {
         self.modified = true;
         Ok(NodePtr {
             page,
-            crc: 0,
+            check: self.pending,
             txn: self.txn,
         })
     }
@@ -110,7 +113,7 @@ impl WriteSet {
         self.modified = true;
         Ok(NodePtr {
             page,
-            crc: 0,
+            check: self.pending,
             txn: self.txn,
         })
     }
@@ -448,11 +451,8 @@ pub(crate) fn flush(
             *child = flush(pager, ws, *child, writes, written)?;
         }
     }
-    let data = node.encode(pager.page_size())?;
-    let flushed = NodePtr {
-        crc: crc32c(&data),
-        ..ptr
-    };
+    let mut data = node.encode(pager.page_size())?;
+    let flushed = pager.seal(ptr.page, ptr.txn, &mut data)?;
     writes.push(PageWrite {
         offset: pager.offset(ptr.page)?,
         data,

@@ -1,5 +1,5 @@
-//! Range cursor: a stack of positions from the root to a leaf, stepping
-//! forward with `next` or backward with `prev`.
+//! The range cursor: a stack of positions from the root down to a leaf, which
+//! steps forward with `next` and backward with `prev`.
 
 use std::{ops::Bound, sync::Arc};
 

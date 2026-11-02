@@ -1,21 +1,22 @@
-//! The allocator on disk: a chain of checksummed pages, newest first,
-//! holding a snapshot followed by the change logs of later commits. A
-//! commit appends its log, or writes a fresh snapshot once that is
-//! smaller or the logs have outgrown it.
+//! The allocator on disk: a chain of checksummed pages, newest first, holding a
+//! snapshot followed by the change logs of later commits.
 //!
-//! Page layout: next `Option<NodePtr>` | payload length u32 | payload.
+//! A commit normally appends its log. It writes a fresh snapshot instead once
+//! that would be smaller, or once the logs have outgrown the last one, which
+//! keeps commits small without letting the chain grow forever.
+//!
+//! Each page is `next Option<NodePtr> | payload length u32 | payload`.
 
 use super::Allocator;
 use crate::{
     Error, Result,
     bytes::{Put, Reader},
-    checksum::crc32c,
     io::PageWrite,
     num::{overflow, to_u64, usize_from},
     pager::{NodePtr, Pager},
 };
 
-const HEADER: usize = 1 + NodePtr::LEN + 4;
+const HEADER: usize = 1 + NodePtr::SEALED_LEN + 4;
 /// Log pages tolerated beyond twice the snapshot before rewriting it.
 const CHAIN_SLACK: usize = 8;
 
@@ -104,11 +105,7 @@ fn write_chain(
         data.put_u32(u32::try_from(chunk.len()).map_err(|_| overflow())?);
         data.extend_from_slice(chunk);
         data.resize(page_size, 0);
-        let ptr = NodePtr {
-            page,
-            crc: crc32c(&data),
-            txn,
-        };
+        let ptr = pager.seal(page, txn, &mut data)?;
         writes.push(PageWrite {
             offset: pager.offset(page)?,
             data,

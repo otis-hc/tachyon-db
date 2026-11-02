@@ -1,11 +1,15 @@
 //! Structures as values: flat, compact, and read in place.
 //!
-//! [`record!`](crate::record!) declares a struct with a companion view type.
-//! Like `rkyv`, a stored record is one flat buffer that views read through
-//! relative offsets, so reading a field copies nothing and costs the same
-//! whatever the record's size. Unlike it, fields are decoded from bytes by
-//! safe code, so values need no alignment (and no padding in the page), and
-//! each field is checked when it is read, not the whole record up front.
+//! [`record!`](crate::record!) declares a struct or enum along with a view
+//! type. Like `rkyv`, a stored record is one flat buffer that views read
+//! through relative offsets, so reading a field copies nothing and costs the
+//! same however large the record is.
+//!
+//! Unlike `rkyv`, fields are decoded from bytes by safe code. Values need no
+//! alignment and therefore no padding, and each field is checked when it's
+//! read, instead of the whole record up front.
+//!
+//! # Encoding
 //!
 //! ```text
 //! record: fixed fields | start of variable field * (variable fields - 1) | variable fields
@@ -15,29 +19,37 @@
 //! enum:   variant index u8 | value
 //! ```
 //!
-//! Integers and floats are little-endian. Offsets count from the start of
-//! the enclosing record or list, whose length is known to whatever reads it,
-//! and are as wide as that length needs: 1, 2, 4 or 8 bytes. So the last
-//! variable field needs no offset at all, and a list's first offset also
-//! says how many offsets there are.
+//! Integers and floats are little-endian. Offsets count from the start of the
+//! enclosing record or list, whose length is known to whatever reads it, and
+//! are only as wide as that length needs: 1, 2, 4 or 8 bytes.
+//!
+//! A record stores one offset fewer than it has variable fields, as the first
+//! starts right after the table and the last ends where the record does. A
+//! list's first offset also says how many offsets there are.
 
 use std::marker::PhantomData;
 
 use crate::{Result, Value, num::overflow, types::mismatch};
 
 /// A type that can be a field of a [`record!`](crate::record!).
+///
+/// It's implemented for numbers, `bool`, `String`, `Option`, `Vec`, arrays and
+/// other records. `record!` implements it for what it declares, so most code
+/// never needs to.
 pub trait Field: Sized {
-    /// Encoded size if every value has the same one. Such fields sit at
-    /// fixed offsets, and such lists need no offsets.
+    /// The encoded size, if every value of the type has the same one. Such
+    /// fields sit at fixed offsets, and lists of them need no offsets.
     const WIDTH: Option<usize>;
     /// What a view's accessor returns: the plain value where reading cannot
     /// fail, otherwise a `Result` of a borrowed form.
     type View<'a>;
-    /// Describes the type, so that a changed record no longer opens.
+    /// Describes the type, so that a record whose fields changed no longer
+    /// opens.
     fn schema() -> String;
     /// Appends the encoding of `self` to `out`.
     fn write(&self, out: &mut Vec<u8>);
-    /// Appends the encodings of `items`, which have a fixed width.
+    /// Appends the encodings of `items`, all of which have the type's fixed
+    /// width.
     fn write_fixed(items: &[Self], out: &mut Vec<u8>) {
         for item in items {
             item.write(out);
@@ -347,8 +359,8 @@ fn write_list<T: Field>(items: &[T], out: &mut Vec<u8>) {
     offsets.finish(out);
 }
 
-/// A list inside a record, read in place. `Vec<T>` and `[T; N]` fields view
-/// as this.
+/// A list inside a record, read in place. This is what the view of a `Vec<T>`
+/// or `[T; N]` field returns.
 #[derive(Debug)]
 pub struct List<'a, T> {
     bytes: &'a [u8],
@@ -390,19 +402,19 @@ impl<'a, T: Field> List<'a, T> {
         })
     }
 
-    /// Number of elements.
+    /// The number of elements.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Whether the list has no elements.
+    /// Returns whether the list has no elements.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Element `i`, if in range.
+    /// Returns element `i`, or `None` if it's out of range.
     #[must_use]
     pub fn get(&self, i: usize) -> Option<T::View<'a>> {
         (i < self.len).then(|| T::view(self.element(i)))
@@ -426,7 +438,7 @@ impl<'a, T: Field> List<'a, T> {
         self.bytes.get(start..end).ok_or_else(mismatch)
     }
 
-    /// The elements in order.
+    /// Iterates over the elements in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = T::View<'a>> + use<'a, T> {
         let list = *self;
         (0..self.len).map(move |i| T::view(list.element(i)))
@@ -434,7 +446,7 @@ impl<'a, T: Field> List<'a, T> {
 }
 
 impl<'a> List<'a, u8> {
-    /// The bytes themselves.
+    /// Returns the bytes themselves, without going through an iterator.
     #[must_use]
     pub const fn as_slice(&self) -> &'a [u8] {
         self.bytes
@@ -611,21 +623,24 @@ pub const fn checked_bytes<T: Field>(bytes: &[u8]) -> Result<&[u8]> {
     }
 }
 
-/// Declares a struct or enum that tables can store, and the view that reads
-/// it in place. See the [module docs](mod@crate::record) for the encoding.
+/// Declares a struct or enum that tables can store, and a view that reads it
+/// in place. The [module docs](mod@crate::record) describe the encoding.
 ///
-/// `struct Name => NameRef` also defines `NameRef<'a>`, which has a method
-/// per field. Fields of a fixed-size type return it directly; others return
-/// a `Result`, as they are checked when read. Field types implement
-/// [`Field`]: numbers, `bool`, `String`, `Option`, `Vec`, arrays, and other
-/// records. `view.to_owned()` decodes the whole record.
+/// `struct Name => NameRef` also defines `NameRef<'a>`, which has one method
+/// per field. A field of a fixed-size type returns its value directly. Any
+/// other field returns a `Result`, as it's checked when it's read. Field types
+/// implement [`Field`], which covers numbers, `bool`, `String`, `Option`, `Vec`,
+/// arrays and other records, and `view.to_owned()` decodes the whole record.
 ///
-/// `enum Name => NameRef` works alike for variants with at most one field;
-/// `NameRef` has the same variants, holding what a field's accessor returns.
+/// `enum Name => NameRef` works the same way for variants with at most one
+/// field. `NameRef` has the same variants, holding what a field's method would
+/// return.
 ///
-/// The record's name and fields are recorded with its tables, so changing
-/// them makes [`table`](crate::ReadTxn::table) fail with
-/// [`TypeMismatch`](crate::Error::TypeMismatch), not misread old data.
+/// A record's name and fields are stored with its tables, so opening a table
+/// after changing them fails with
+/// [`TypeMismatch`](crate::Error::TypeMismatch) instead of misreading the data.
+/// There's no schema migration: to change a record, copy the data to a new
+/// table.
 ///
 /// ```
 /// use tachyon_db::{Db, Options, TableDef, record};
@@ -707,10 +722,11 @@ macro_rules! record {
                 }
             )*
 
-            /// Decodes the whole record.
+            /// Decodes the whole record into its owned form.
             ///
             /// # Errors
-            /// [`Error::Corruption`]($crate::Error::Corruption) on an invalid encoding.
+            /// Fails with [`Error::Corruption`]($crate::Error::Corruption) on an
+            /// invalid encoding.
             pub fn to_owned(self) -> $crate::Result<$name> {
                 <$name as $crate::record::Field>::read(self.bytes)
             }

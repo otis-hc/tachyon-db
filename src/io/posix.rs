@@ -1,4 +1,4 @@
-//! Portable backend on `std::fs::File` positional I/O.
+//! The portable file backend, on `std::fs::File`'s positional I/O.
 
 use std::{
     fs::{File, OpenOptions, TryLockError},
@@ -8,17 +8,19 @@ use std::{
 
 use super::{IoBackend, PageWrite};
 
-/// Positional reads and writes on an exclusively locked file.
+/// A file, exclusively locked for as long as this lives.
 #[derive(Debug)]
 pub struct Posix {
     file: File,
 }
 
 impl Posix {
-    /// Opens or creates `path` and locks it against other handles.
+    /// Opens `path`, creating it if it doesn't exist, and locks it against
+    /// other handles.
     ///
     /// # Errors
-    /// I/O failures, or [`io::ErrorKind::WouldBlock`] if the file is locked.
+    /// Fails if the file can't be opened, and with
+    /// [`io::ErrorKind::WouldBlock`] if it's locked.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)

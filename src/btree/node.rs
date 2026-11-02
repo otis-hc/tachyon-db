@@ -2,21 +2,22 @@
 //!
 //! ```text
 //! leaf:   1 | 0 | count u16 | plen u16 | prefix | (klen, vlen) * count | (key, value) * count
-//! branch: 2 | 0 | keys u16  | NodePtr * (keys + 1) | klen u16 * keys | key * keys
+//! branch: 2 | sealed | keys u16  | NodePtr * (keys + 1) | klen u16 * keys | key * keys
 //! ```
 //!
 //! Child `i` of a branch holds keys in `[keys[i - 1], keys[i])`.
 //!
 //! A leaf stores the prefix shared by all its keys once. Its lengths are
-//! LEB128: `klen` of the key after the prefix, `vlen` as
-//! `(value length - 1) << 1 | first value byte`. Every leaf value starts
-//! with a 0 or 1 tag (see [`blob`](crate::blob) and [`NodePtr`]), which the
-//! page therefore does not repeat. Decoding expands both back, so everything
-//! above this encoding sees whole keys and values.
+//! LEB128: `klen` covers the key after the prefix, and `vlen` is
+//! `(value length - 1) << 1 | first value byte`. The second part works because
+//! every leaf value starts with a 0 or 1 tag (see [`blob`](crate::blob) and
+//! [`NodePtr`]), so the page doesn't have to repeat it. Decoding expands both
+//! back, and everything above this encoding sees whole keys and values.
 
 use crate::{
     Error, Result,
     bytes::{Put, Reader, varint_len},
+    crypto::Wiped,
     num::{overflow, usize_from},
     pager::NodePtr,
 };
@@ -41,7 +42,7 @@ pub(crate) enum Node {
 pub(crate) type Split<T = Node> = (Vec<T>, Vec<Box<[u8]>>);
 
 impl Node {
-    pub(crate) fn decode(page: Vec<u8>) -> Result<Self> {
+    pub(crate) fn decode(page: Wiped<u8>) -> Result<Self> {
         let mut r = Reader::new(&page);
         let kind = r.u8()?;
         let _reserved = r.u8()?;
@@ -89,7 +90,7 @@ impl Node {
 
     pub(crate) const fn is_empty(&self) -> bool {
         match self {
-            Self::Leaf(leaf) => leaf.slots.is_empty(),
+            Self::Leaf(leaf) => leaf.slots.0.is_empty(),
             Self::Branch(branch) => branch.children.is_empty(),
         }
     }
@@ -270,7 +271,7 @@ fn separator(left: &[u8], right: &[u8]) -> Box<[u8]> {
         .into()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     off: u32,
     klen: u16,
@@ -294,8 +295,8 @@ fn head(key: &[u8]) -> u64 {
 /// Leaves hold entries; branches hold their keys here with empty values.
 #[derive(Debug, Default)]
 pub(crate) struct Entries {
-    arena: Vec<u8>,
-    slots: Vec<Slot>,
+    arena: Wiped<u8>,
+    slots: Wiped<Slot>,
     /// Bytes of keys and values still referenced by `slots`.
     live: usize,
     /// Sum of [`lens_size`] over the entries; only meaningful for leaves.
@@ -314,9 +315,9 @@ impl Clone for Entries {
     /// Keeps room for a few changes, as copies are made to be changed: an
     /// exact fit would be copied again by the first one.
     fn clone(&self) -> Self {
-        let mut arena = Vec::with_capacity(with_slack(self.arena.len()));
+        let mut arena = Wiped(Vec::with_capacity(with_slack(self.arena.len())));
         arena.extend_from_slice(&self.arena);
-        let mut slots = Vec::with_capacity(with_slack(self.slots.len()));
+        let mut slots = Wiped(Vec::with_capacity(with_slack(self.slots.len())));
         slots.extend_from_slice(&self.slots);
         Self {
             arena,
@@ -333,20 +334,20 @@ const fn with_slack(len: usize) -> usize {
 impl Entries {
     fn with_capacity(entries: usize, bytes: usize) -> Self {
         Self {
-            arena: Vec::with_capacity(with_slack(bytes)),
-            slots: Vec::with_capacity(with_slack(entries)),
+            arena: Wiped(Vec::with_capacity(with_slack(bytes))),
+            slots: Wiped(Vec::with_capacity(with_slack(entries))),
             ..Self::default()
         }
     }
 
     /// Keys listed by length from `table` on, followed by their bytes.
-    fn decode_keys(page: Vec<u8>, table: usize, count: usize) -> Result<Self> {
+    fn decode_keys(page: Wiped<u8>, table: usize, count: usize) -> Result<Self> {
         let table_end = KEY_LEN
             .checked_mul(count)
             .and_then(|n| n.checked_add(table))
             .ok_or_else(corrupt)?;
         let mut r = Reader::new(page.get(table..table_end).ok_or_else(corrupt)?);
-        let mut slots = Vec::with_capacity(count);
+        let mut slots = Wiped(Vec::with_capacity(count));
         let (mut off, mut live) = (table_end, 0usize);
         for _ in 0..count {
             let klen = r.u16()?;
@@ -389,8 +390,8 @@ impl Entries {
         // Bounded, as a corrupt length must not reserve unbounded memory;
         // the entries below can only outgrow this by what the page holds.
         let mut entries = Self {
-            arena: Vec::with_capacity(size.min(page.len().saturating_mul(4))),
-            slots: Vec::with_capacity(count),
+            arena: Wiped(Vec::with_capacity(size.min(page.len().saturating_mul(4)))),
+            slots: Wiped(Vec::with_capacity(count)),
             ..Self::default()
         };
         for (klen, vlen, tag) in lens {
@@ -488,12 +489,13 @@ impl Entries {
 
     const fn mem_size(&self) -> usize {
         self.arena
+            .0
             .capacity()
-            .saturating_add(self.slots.capacity().saturating_mul(size_of::<Slot>()))
+            .saturating_add(self.slots.0.capacity().saturating_mul(size_of::<Slot>()))
     }
 
     pub(crate) const fn len(&self) -> usize {
-        self.slots.len()
+        self.slots.0.len()
     }
 
     pub(crate) fn key(&self, i: usize) -> &[u8] {
@@ -609,8 +611,8 @@ impl Entries {
     /// and half as much again.
     fn compact(&mut self, extra: usize) {
         let need = self.live.saturating_add(extra);
-        let mut arena = Vec::with_capacity(need.saturating_add(need >> 1));
-        for slot in &mut self.slots {
+        let mut arena = Wiped(Vec::with_capacity(need.saturating_add(need >> 1)));
+        for slot in self.slots.iter_mut() {
             let (k, v) = entry(&self.arena, *slot);
             let off = u32::try_from(arena.len());
             arena.extend_from_slice(k);
@@ -658,15 +660,21 @@ impl Branch {
         Ok(Self { keys, children })
     }
 
-    fn decode(page: Vec<u8>, nkeys: usize) -> Result<Self> {
+    fn decode(page: Wiped<u8>, nkeys: usize) -> Result<Self> {
+        let sealed = page.get(1).is_some_and(|&flag| flag != 0);
+        let ptr_len = if sealed {
+            NodePtr::SEALED_LEN
+        } else {
+            NodePtr::LEN
+        };
         let children_end = nkeys
             .checked_add(1)
-            .and_then(|n| n.checked_mul(NodePtr::LEN))
+            .and_then(|n| n.checked_mul(ptr_len))
             .and_then(|n| n.checked_add(HEADER))
             .ok_or_else(corrupt)?;
         let mut r = Reader::new(page.get(HEADER..children_end).ok_or_else(corrupt)?);
         let children = (0..=nkeys)
-            .map(|_| NodePtr::decode(&mut r))
+            .map(|_| NodePtr::decode(&mut r, sealed))
             .collect::<Result<Vec<_>>>()?;
         let keys = Entries::decode_keys(page, children_end, nkeys)?;
         Ok(Self { keys, children })
@@ -677,12 +685,12 @@ impl Branch {
             return Err(corrupt());
         }
         out.put_u8(BRANCH);
-        out.put_u8(0);
+        out.put_u8(u8::from(self.ptr_len() == NodePtr::SEALED_LEN));
         out.put_u16(u16::try_from(self.keys.len()).map_err(|_| overflow())?);
         for child in &self.children {
             child.encode(out);
         }
-        for s in &self.keys.slots {
+        for s in self.keys.slots.iter() {
             out.put_u16(s.klen);
         }
         for key in self.keys.keys() {
@@ -691,17 +699,25 @@ impl Branch {
         Ok(())
     }
 
+    /// All pointers of a tree have one size.
+    fn ptr_len(&self) -> usize {
+        self.children
+            .first()
+            .map_or(NodePtr::LEN, NodePtr::encoded_len)
+    }
+
     /// Each child's pointer plus the key to its left.
     fn child_sizes(&self) -> impl Iterator<Item = usize> {
         let left_keys = std::iter::once(None).chain(self.keys.keys().map(Some));
-        left_keys.map(|k| {
+        let ptr_len = self.ptr_len();
+        left_keys.map(move |k| {
             k.map_or(0, |k| k.len().saturating_add(KEY_LEN))
-                .saturating_add(NodePtr::LEN)
+                .saturating_add(ptr_len)
         })
     }
 
-    const fn encoded_size(&self) -> usize {
-        NodePtr::LEN
+    fn encoded_size(&self) -> usize {
+        self.ptr_len()
             .saturating_mul(self.children.len())
             .saturating_add(KEY_LEN.saturating_mul(self.keys.len()))
             .saturating_add(self.keys.live)
@@ -795,7 +811,7 @@ mod tests {
             assert!(used <= size, "{used} > {size}");
             assert!(size <= PAGE);
 
-            let Node::Leaf(decoded) = Node::decode(page).unwrap() else {
+            let Node::Leaf(decoded) = Node::decode(Wiped(page)).unwrap() else {
                 unreachable_leaf();
             };
             assert_eq!(

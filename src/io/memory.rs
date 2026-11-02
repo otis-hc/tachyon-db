@@ -1,4 +1,4 @@
-//! In-memory backend, doubling as the crash simulator for tests.
+//! The in-memory backend, which doubles as the crash simulator for tests.
 
 use std::{
     io,
@@ -13,9 +13,9 @@ const SECTOR: usize = 512;
 
 /// Storage in a `Vec<u8>`. Clones share the same storage.
 ///
-/// With [`with_crash_simulation`](Self::with_crash_simulation) it also
-/// records writes since the last sync, so [`crash`](Self::crash) can
-/// produce what a disk might hold after power loss.
+/// With [`with_crash_simulation`](Self::with_crash_simulation) it also records
+/// the writes since the last sync, so [`crash`](Self::crash) can produce what a
+/// disk might hold after a power loss.
 #[derive(Clone, Debug, Default)]
 pub struct Memory {
     state: Arc<Mutex<State>>,
@@ -30,19 +30,20 @@ struct State {
 }
 
 impl Memory {
-    /// Empty storage.
+    /// Creates empty storage.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Empty storage that tracks unsynced writes for [`crash`](Self::crash).
+    /// Creates empty storage that tracks unsynced writes for
+    /// [`crash`](Self::crash).
     #[must_use]
     pub fn with_crash_simulation() -> Self {
         Self::from_state(Vec::new(), true)
     }
 
-    /// Storage holding `bytes`, e.g. a database image to inspect.
+    /// Creates storage holding `bytes`, such as a database image to inspect.
     #[must_use]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self::from_state(bytes, false)
@@ -59,16 +60,16 @@ impl Memory {
         }
     }
 
-    /// A copy of the current contents.
+    /// Returns a copy of the current contents.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         lock(&self.state).data.clone()
     }
 
-    /// New storage holding what survives a power loss now: the synced
-    /// contents, plus each 512-byte sector of the unsynced writes for which
-    /// `keep(i)` is true, `i` counting sectors from 0 within each write.
-    /// Without crash simulation, everything survives.
+    /// Returns new storage holding what would survive a power loss right now:
+    /// the synced contents, plus each 512-byte sector of the unsynced writes
+    /// for which `keep(i)` is true. `i` counts sectors from 0 within each
+    /// write. Without crash simulation, everything survives.
     #[must_use]
     pub fn crash(&self, mut keep: impl FnMut(usize) -> bool) -> Self {
         let state = lock(&self.state);

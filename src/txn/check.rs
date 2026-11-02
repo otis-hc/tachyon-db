@@ -1,5 +1,5 @@
-//! Full integrity check: every checksum, entry counts, and an exact
-//! account of every page.
+//! The full integrity check: every checksum, every entry count, and an exact
+//! account of every page in the file.
 
 use std::sync::Arc;
 

@@ -1,5 +1,5 @@
-//! CRC32C (Castagnoli), the iSCSI checksum of RFC 3720, section 12.1,
-//! computed slicing-by-8.
+//! CRC32C (Castagnoli), the iSCSI checksum of RFC 3720, section 12.1, computed
+//! with the slicing-by-8 table method.
 
 use std::sync::LazyLock;
 

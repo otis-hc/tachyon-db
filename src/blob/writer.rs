@@ -1,4 +1,5 @@
-//! Streams a value to fresh extents through one fixed-size buffer.
+//! Streaming writes: a value goes to fresh extents through one fixed-size
+//! buffer, so its size never reaches memory.
 
 use std::mem;
 
@@ -7,24 +8,33 @@ use crate::{
     Result,
     btree::{WriteSet, max_inline},
     checksum,
+    crypto::{self, Wiped},
     io::PageWrite,
     num::{add, to_u64},
-    pager::Pager,
+    pager::{Check, Pager},
 };
 
 /// Bytes buffered between writes; a multiple of every page size.
 const CHUNK: usize = 256 << 10;
 
 pub(crate) struct ExtentWriter {
-    buf: Vec<u8>,
+    buf: Wiped<u8>,
     blob: BlobRef,
+    /// Pages written so far.
+    pages: u64,
 }
 
 impl ExtentWriter {
     pub(crate) fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(CHUNK),
-            blob: BlobRef::default(),
+            buf: Wiped(Vec::with_capacity(CHUNK)),
+            blob: BlobRef {
+                len: 0,
+                check: Check::Crc(0),
+                txn: 0,
+                extents: Vec::new(),
+            },
+            pages: 0,
         }
     }
 
@@ -34,14 +44,23 @@ impl ExtentWriter {
         ws: &mut WriteSet,
         mut data: &[u8],
     ) -> Result<()> {
+        // Whole pages, as only the last one may be padded.
+        let payload = pager.blob_payload();
+        let limit = CHUNK
+            .checked_div(pager.page_size())
+            .unwrap_or(0)
+            .saturating_mul(payload);
+        let sealed = pager.crypt().is_some();
         while !data.is_empty() {
-            let room = CHUNK.saturating_sub(self.buf.len());
+            let room = limit.saturating_sub(self.buf.len());
             let (head, rest) = data.split_at(room.min(data.len()));
             self.buf.extend_from_slice(head);
-            self.blob.crc = checksum::update(self.blob.crc, head);
+            if let (false, Check::Crc(crc)) = (sealed, &mut self.blob.check) {
+                *crc = checksum::update(*crc, head);
+            }
             self.blob.len = add(self.blob.len, to_u64(head.len()))?;
             data = rest;
-            if self.buf.len() >= CHUNK {
+            if self.buf.len() >= limit {
                 self.flush(pager, ws)?;
             }
         }
@@ -70,11 +89,24 @@ impl ExtentWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let page_size = pager.page_size();
-        let count = self.buf.len().div_ceil(page_size);
-        self.buf.resize(count.saturating_mul(page_size), 0);
+        let payload = pager.blob_payload();
+        let count = self.buf.len().div_ceil(payload);
+        self.buf.resize(count.saturating_mul(payload), 0);
         let start = self.place(pager, ws, to_u64(count))?;
-        let data = mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+        let data = if let Some(crypt) = pager.crypt() {
+            let id = match self.blob.check {
+                Check::Tag(id) => id,
+                Check::Crc(_) => crypt.random_id()?,
+            };
+            self.blob.check = Check::Tag(id);
+            let sealed =
+                crypto::seal_blob_pages(&*crypt.blob_key(&id)?, self.pages, &self.buf, payload)?;
+            self.buf.clear();
+            sealed
+        } else {
+            mem::replace(&mut *self.buf, Vec::with_capacity(CHUNK))
+        };
+        self.pages = add(self.pages, to_u64(count))?;
         ws.modified = true;
         pager.write(vec![PageWrite {
             offset: pager.offset(start)?,

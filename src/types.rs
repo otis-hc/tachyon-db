@@ -1,56 +1,66 @@
-//! How table keys and values become bytes.
+//! How table keys and values become bytes, and for keys, how those bytes keep
+//! the order of the values they encode.
 
 use std::borrow::Cow;
 
 use crate::{Error, Result};
 
-/// A type a table can store.
+/// A type a table can store as a value.
+///
+/// It's implemented for numbers, `bool`, `str`, `String`, `[u8]`, `Vec<u8>`,
+/// `()`, tuples of keys, and everything declared with
+/// [`record!`](crate::record!). Most code should reach for `record!` rather
+/// than implement this by hand.
 pub trait Value {
-    /// What reads return, e.g. `String` for `str`.
+    /// What reads return, such as `String` for `str`.
     type Owned;
-    /// What [`Ref`](crate::Ref)s return: the stored bytes read in place,
-    /// e.g. `&str` for `str`.
+    /// What [`Ref`](crate::Ref)s return: the stored bytes read in place, such
+    /// as `&str` for `str`.
     type View<'a>;
-    /// Recorded with each table so reopening it with another type fails.
+    /// The name stored with each table, so that reopening it with another type
+    /// fails instead of misreading the data.
     fn type_name() -> Cow<'static, str>;
     /// Appends the encoding of `self` to `out`.
     fn encode(&self, out: &mut Vec<u8>);
     /// Decodes bytes produced by [`encode`](Self::encode).
     ///
     /// # Errors
-    /// [`Error::Corruption`] if the bytes are not a valid encoding.
+    /// Fails with [`Error::Corruption`] if the bytes aren't a valid encoding.
     fn decode(bytes: &[u8]) -> Result<Self::Owned>;
     /// Reads bytes produced by [`encode`](Self::encode) without copying them.
     ///
     /// # Errors
-    /// [`Error::Corruption`] if the bytes are not a valid encoding.
+    /// Fails with [`Error::Corruption`] if the bytes aren't a valid encoding.
     fn view(bytes: &[u8]) -> Result<Self::View<'_>>;
 }
 
-/// A value usable as a key.
+/// A value that can be a table's key.
 ///
 /// Tables keep entries in the byte order of their encodings, so an
-/// implementation must encode values such that the bytes sort in the order
-/// the values should; otherwise ranges come out in byte order.
+/// implementation has to encode values such that the bytes sort the way the
+/// values should. If they don't, nothing breaks, but ranges come out in byte
+/// order.
 pub trait Key: Value {}
 
 /// A key that can be one element of a tuple key, such as `(u64, String)`.
 ///
-/// Its part encoding must stay order-preserving when more bytes follow it,
-/// so variable-length types escape their bytes and end with a terminator.
+/// The encoding of a part has to keep its order with more bytes following it,
+/// so variable-length types escape their bytes and end in a terminator.
 pub trait KeyPart: Key + Sized {
     /// Appends the self-delimiting encoding of `self` to `out`.
     fn encode_part(&self, out: &mut Vec<u8>);
     /// Decodes one part from the front of `bytes` and advances past it.
     ///
     /// # Errors
-    /// [`Error::Corruption`] if the bytes are not a valid encoding.
+    /// Fails with [`Error::Corruption`] if the bytes aren't a valid encoding.
     fn decode_part(bytes: &mut &[u8]) -> Result<Self::Owned>;
 }
 
-/// What table methods accept where a `T` is expected: a `T` itself (when
-/// sized) or a reference to one, plus `String`s for `str` and vectors or
-/// arrays for `[u8]`. So `insert("visits", 1)` and `get(&name)` both work.
+/// What table methods accept where a `T` is expected.
+///
+/// That's a `T` itself if it's sized, a reference to one, a `String` for `str`,
+/// or a vector or array for `[u8]`, which is what lets both
+/// `insert("visits", 1)` and `get(&name)` compile.
 pub trait AsValue<T: ?Sized> {
     /// Appends the encoding of the `T` this stands for to `out`.
     fn encode_into(self, out: &mut Vec<u8>);

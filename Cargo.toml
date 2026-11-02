@@ -1,21 +1,44 @@
 [package]
 name = "tachyon-db"
 description = "Embedded single-file copy-on-write key-value store, with tokio support"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
-license = "0BSD"
+rust-version = "1.94"
+license = "0BSD OR Apache-2.0"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 readme = "README.md"
 keywords = ["database", "embedded", "key-value", "storage"]
 categories = ["database-implementations"]
-publish = false
+include = ["/src", "/LICENSE-*", "/README.md"]
 
 [features]
 # `AsyncDb`: runs transactions on tokio's blocking pool.
 tokio = ["dep:tokio"]
+# Encryption providers; see `Provider`. Any subset can be enabled.
+glomar = ["dep:glomar"]
+aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
+# One AWS-LC is linked per build, so this replaces `aws-lc-rs` if both are on.
+aws-lc-rs-fips = ["dep:aws-lc-rs", "aws-lc-rs/fips"]
+rustcrypto = [
+    "dep:aes",
+    "dep:aes-gcm-siv",
+    "dep:ctr",
+    "dep:getrandom",
+    "dep:hkdf",
+    "dep:hmac",
+    "dep:sha2",
+]
 
 [dependencies]
+aes = { version = "0.9", features = ["zeroize"], optional = true }
+aes-gcm-siv = { version = "0.12", default-features = false, features = ["aes"], optional = true }
+aws-lc-rs = { version = "1", default-features = false, optional = true }
+ctr = { version = "0.10", features = ["zeroize"], optional = true }
+getrandom = { version = "0.4", optional = true }
+glomar = { version = "0.1", optional = true }
+hkdf = { version = "0.13", optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
 
 [dev-dependencies]
@@ -26,7 +49,23 @@ redb = "4"
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 [[bench]]
-name = "compare"
+name = "read"
+harness = false
+
+[[bench]]
+name = "write"
+harness = false
+
+[[bench]]
+name = "record"
+harness = false
+
+[[bench]]
+name = "encryption"
+harness = false
+
+[[bench]]
+name = "size"
 harness = false
 
 [lints.rust]
@@ -88,6 +127,8 @@ unnecessary_safety_comment = "forbid"
 unnecessary_safety_doc = "forbid"
 # Contradicts rustc's unreachable_pub, which wants pub(crate) in private modules.
 redundant_pub_crate = "allow"
+# Requires `repository`; there is no public one yet.
+cargo_common_metadata = "allow"
 
 [lints.rustdoc]
 all = "deny"

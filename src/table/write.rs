@@ -21,12 +21,32 @@ use crate::{
 /// Entries `remove_range` and `retain` collect per seek.
 const BATCH: usize = 256;
 
-/// A table in a [`WriteTxn`]. Reads see the transaction's own changes.
+/// A table in a [`WriteTxn`]. Reads through it see the transaction's own
+/// changes.
 ///
-/// Handles can be used side by side, e.g. iterating one table while
-/// inserting into another. A [`Range`] fails with
-/// [`Error::TableModified`](crate::Error::TableModified) if another handle
-/// changes its table mid-iteration.
+/// Handles can be used side by side, such as iterating one table while
+/// inserting into another. If another handle changes a table in the middle of
+/// iterating it, the [`Range`] fails with
+/// [`Error::TableModified`](crate::Error::TableModified).
+///
+/// ```
+/// use tachyon_db::{Db, Options};
+///
+/// # fn main() -> tachyon_db::Result<()> {
+/// let db = Db::in_memory(Options::default())?;
+/// let tx = db.begin_write()?;
+/// let mut jobs = tx.table::<u64, str>("jobs")?;
+///
+/// jobs.insert(1, "index")?;
+/// jobs.insert(2, "compact")?;
+/// jobs.insert(3, "report")?;
+///
+/// assert_eq!(jobs.pop_first()?, Some((1, "index".to_owned())));
+/// assert_eq!(jobs.remove_range(3u64..)?, 1);
+/// assert_eq!(jobs.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
 pub struct TableMut<'t, K: Key + ?Sized, V: Value + ?Sized> {
     txn: &'t WriteTxn,
     index: usize,
@@ -60,11 +80,12 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         self.txn
     }
 
-    /// Inserts or replaces the value under `key`; returns whether a value
-    /// was replaced. Large values are stored as blobs automatically.
+    /// Inserts or replaces the value under `key`, and returns whether a value
+    /// was replaced. Values too large for a leaf become blobs automatically.
     ///
     /// # Errors
-    /// [`Error::KeyTooLarge`](crate::Error::KeyTooLarge), or I/O failures.
+    /// Fails with [`Error::KeyTooLarge`](crate::Error::KeyTooLarge) for a key
+    /// over a quarter of a page, or if the backend does.
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
         with_key(key, |key| {
             self.txn.check_key(key)?;
@@ -77,11 +98,11 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         })
     }
 
-    /// Inserts every pair in order; returns how many replaced a value.
-    /// Ascending keys pack pages fullest.
+    /// Inserts every pair in order, and returns how many replaced a value.
+    /// Ascending keys fill pages completely.
     ///
     /// # Errors
-    /// As for [`insert`](Self::insert).
+    /// Fails as [`insert`](Self::insert) does.
     pub fn extend<A: AsValue<K>, B: AsValue<V>>(
         &mut self,
         entries: impl IntoIterator<Item = (A, B)>,
@@ -93,18 +114,19 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         Ok(replaced)
     }
 
-    /// Removes `key`; returns whether it was present.
+    /// Removes `key` and returns whether it was present.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove(&mut self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| self.txn.delete(self.index, key))
     }
 
-    /// Removes every entry with a key in `range`; returns how many.
+    /// Removes every entry with a key in `range`, and returns how many there
+    /// were.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
         let start = range.start_bound().map(|k| encode(k.borrow()));
         let end = range.end_bound().map(|k| encode(k.borrow()));
@@ -130,11 +152,12 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         }
     }
 
-    /// Keeps only the entries for which `keep` returns true, visiting them
-    /// in key order; returns how many were removed.
+    /// Keeps only the entries for which `keep` returns true, visiting them in
+    /// key order, and returns how many were removed.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn retain(&mut self, mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
         let (mut after, mut removed) = (Bound::Unbounded, 0u64);
         loop {
@@ -167,7 +190,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Removes and returns the entry with the smallest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn pop_first(&mut self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.pop(true)
     }
@@ -175,7 +199,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Removes and returns the entry with the largest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn pop_last(&mut self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.pop(false)
     }
@@ -198,34 +223,37 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         Ok(Some(item))
     }
 
-    /// The value stored under `key`.
+    /// Returns a copy of the value stored under `key`, decoded.
     ///
     /// # Errors
-    /// I/O failures, corruption, or a value that does not decode as `V`.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// value doesn't decode as `V`.
     pub fn get(&self, key: impl AsValue<K>) -> Result<Option<V::Owned>> {
         with_key(key, |key| get::<V>(self.src(), self.root()?, key))
     }
 
-    /// The entry under `key`, read in place; see [`Table::get_ref`](super::Table::get_ref).
-    /// It is a snapshot: later changes to the table do not affect it.
+    /// Returns the entry under `key`, read in place, as
+    /// [`Table::get_ref`](super::Table::get_ref) does. It's a snapshot, so later
+    /// changes to the table don't affect it.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn get_ref(&self, key: impl AsValue<K>) -> Result<Option<Ref<K, V>>> {
         with_key(key, |key| get_ref(self.src(), self.root()?, key))
     }
 
-    /// Whether an entry exists under `key`.
+    /// Returns whether an entry exists under `key`.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| {
             Ok(btree::get(self.src(), self.root()?, key)?.is_some())
         })
     }
 
-    /// Entries with keys in `range`, in key order; `.rev()` for descending.
+    /// Iterates over the entries with keys in `range`, in key order. Call
+    /// `.rev()` for descending.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'_, K, V> {
         let start = range.start_bound().map(|k| encode(k.borrow()));
@@ -233,13 +261,14 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         self.scan(start, end)
     }
 
-    /// Every entry, in key order; `.rev()` for descending.
+    /// Iterates over every entry in key order. Call `.rev()` for descending.
     #[must_use]
     pub fn iter(&self) -> Range<'_, K, V> {
         self.scan(Bound::Unbounded, Bound::Unbounded)
     }
 
-    /// Entries whose encoded key starts with the encoding of `prefix`.
+    /// Iterates over the entries whose encoded key starts with the encoding of
+    /// `prefix`; see [`Table::prefix`](super::Table::prefix).
     #[must_use]
     pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'_, K, V> {
         let start = encode_arg(prefix);
@@ -247,30 +276,32 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         self.scan(Bound::Included(start), end)
     }
 
-    /// The entry with the smallest key.
+    /// Returns the entry with the smallest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn first(&self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.iter().next().transpose()
     }
 
-    /// The entry with the largest key.
+    /// Returns the entry with the largest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn last(&self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.iter().next_back().transpose()
     }
 
-    /// Number of entries.
+    /// The number of entries.
     #[must_use]
     pub fn len(&self) -> u64 {
         // Zero once the table is deleted.
         self.txn.table_len(self.index).unwrap_or(0)
     }
 
-    /// Whether the table has no entries.
+    /// Returns whether the table has no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -278,13 +309,17 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
 }
 
 impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
-    /// Streams a value of any size into `key`, through a fixed 256 KiB
+    /// Starts streaming a value of any size into `key`, through a fixed 256 KiB
     /// buffer. Nothing is stored until [`BlobWriter::finish`], and the
-    /// transaction makes no other changes while the writer is open.
+    /// transaction can't make other changes while the writer is open.
+    ///
+    /// [`Table::reader`](super::Table::reader) has an example.
     ///
     /// # Errors
-    /// [`Error::KeyTooLarge`](crate::Error::KeyTooLarge), or
-    /// [`Error::BlobWriterOpen`](crate::Error::BlobWriterOpen).
+    /// Fails with [`Error::KeyTooLarge`](crate::Error::KeyTooLarge) for a key
+    /// over a quarter of a page, and with
+    /// [`Error::BlobWriterOpen`](crate::Error::BlobWriterOpen) if another writer
+    /// is open.
     pub fn writer(&mut self, key: impl AsValue<K>) -> Result<BlobWriter<'_>> {
         let key = encode_arg(key);
         self.txn.check_key(&key)?;
@@ -315,8 +350,11 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for TableMut<'_, K, V> {
     }
 }
 
-/// Streams one value into a table; see [`TableMut::writer`]. Dropping it
-/// without [`finish`](Self::finish) discards what was written.
+/// Streams one value into a table through [`std::io::Write`]; see
+/// [`TableMut::writer`].
+///
+/// Dropping it without calling [`finish`](Self::finish) discards what was
+/// written.
 pub struct BlobWriter<'t> {
     txn: &'t WriteTxn,
     index: usize,
@@ -326,10 +364,10 @@ pub struct BlobWriter<'t> {
 }
 
 impl BlobWriter<'_> {
-    /// Stores the value under its key; returns whether a value was replaced.
+    /// Stores the value under its key, and returns whether a value was replaced.
     ///
     /// # Errors
-    /// I/O failures.
+    /// Fails if the backend does.
     pub fn finish(mut self) -> Result<bool> {
         let Some(writer) = self.inner.take() else {
             return Ok(false);

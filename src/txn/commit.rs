@@ -1,4 +1,6 @@
-//! Commit: write every dirty page and the meta in one batch, then one sync.
+//! Commit: every dirty page and the meta go out in one batch, followed by one
+//! sync. Recovery, not write ordering, is what makes that safe; see
+//! `db/recovery.rs`.
 
 use super::{WriteTxn, write::TxState};
 use crate::{
@@ -11,13 +13,14 @@ use crate::{
 };
 
 impl WriteTxn {
-    /// Makes the transaction's changes visible and, with
+    /// Makes the transaction's changes visible to new readers and, with
     /// [`Durability::Immediate`], durable.
     ///
     /// # Errors
-    /// [`Error::BlobWriterOpen`] if a writer was leaked instead of dropped,
-    /// or I/O failures. A failure after writing begins poisons the database:
-    /// reopen it to recover the last committed state.
+    /// Fails with [`Error::BlobWriterOpen`] if a [`BlobWriter`](crate::BlobWriter)
+    /// was leaked instead of dropped, or if the backend fails. A failure after
+    /// writing begins poisons the database, so reopen it to recover the last
+    /// committed state.
     pub fn commit(mut self) -> Result<()> {
         let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
@@ -85,7 +88,7 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
     let slot = !state.durable_slot;
     writes.push(PageWrite {
         offset: pager.offset(meta_page(slot))?,
-        data: meta.encode(pager.page_size()),
+        data: meta.to_page(pager.crypt(), slot, pager.page_size())?,
     });
     pager.write(writes)?;
     let durable = db.options.durability == Durability::Immediate;

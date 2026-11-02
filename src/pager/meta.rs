@@ -5,6 +5,7 @@ use crate::{
     Error, Result,
     bytes::{Put, Reader},
     checksum::crc32c,
+    crypto::{Crypt, META_OVERHEAD, Wiped},
 };
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
@@ -14,7 +15,7 @@ pub(crate) const HEADER_LEN: usize = 20;
 pub(crate) const FIRST_DATA_PAGE: u64 = 3;
 pub(crate) const MIN_PAGE_SIZE: u32 = 4096;
 pub(crate) const MAX_PAGE_SIZE: u32 = 65536;
-/// Encoded meta, without the padding to a page.
+/// Encoded meta in a plain file, without the padding to a page.
 pub(crate) const META_LEN: usize = 8 + 24 + 2 * (1 + NodePtr::LEN) + 4;
 
 pub(crate) const fn meta_page(slot: bool) -> u64 {
@@ -29,6 +30,10 @@ pub(crate) fn check_page_size(size: u32) -> Result<()> {
             "page size must be a power of two from 4 KiB to 64 KiB",
         ))
     }
+}
+
+pub(crate) fn is_plain_header(buf: &[u8]) -> bool {
+    buf.starts_with(&MAGIC)
 }
 
 pub(crate) fn encode_header(page_size: u32) -> Vec<u8> {
@@ -96,6 +101,30 @@ impl Meta {
         out
     }
 
+    /// The whole page for `slot`.
+    pub(crate) fn to_page(
+        self,
+        crypt: Option<&Crypt>,
+        slot: bool,
+        page_size: usize,
+    ) -> Result<Vec<u8>> {
+        crypt.map_or_else(
+            || Ok(self.encode(page_size)),
+            |crypt| {
+                let plain = self.encode(page_size.saturating_sub(META_OVERHEAD));
+                crypt.seal_meta(meta_page(slot), plain)
+            },
+        )
+    }
+
+    pub(crate) fn from_page(crypt: Option<&Crypt>, slot: bool, page: Vec<u8>) -> Result<Self> {
+        let mut page = Wiped(page);
+        match crypt {
+            None => Self::decode(&page),
+            Some(crypt) => Self::decode(crypt.open_meta(meta_page(slot), &mut page)?),
+        }
+    }
+
     pub(crate) fn decode(buf: &[u8]) -> Result<Self> {
         let mut r = Reader::new(buf);
         if r.take(META_MAGIC.len())? != META_MAGIC {
@@ -108,7 +137,8 @@ impl Meta {
             catalog: NodePtr::decode_opt(&mut r)?,
             freelist: NodePtr::decode_opt(&mut r)?,
         };
-        let body = buf.get(..META_LEN.saturating_sub(4)).unwrap_or_default();
+        let end = buf.len().saturating_sub(r.remaining());
+        let body = buf.get(..end).unwrap_or_default();
         if r.u32()? != crc32c(body) {
             return Err(Error::Corruption("meta checksum mismatch"));
         }

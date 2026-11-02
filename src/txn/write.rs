@@ -1,4 +1,4 @@
-//! The write transaction.
+//! The write transaction, and the state its table handles share.
 
 use std::{
     borrow::Cow,
@@ -17,10 +17,33 @@ use crate::{
     pager::{NodePtr, Pager},
 };
 
-/// The single write transaction. Changes become visible to new readers
-/// only on [`commit`](Self::commit); dropping it rolls them back.
+/// The one write transaction of a database.
 ///
-/// Any number of tables can be open and used side by side.
+/// Changes become visible to new readers only on [`commit`](Self::commit), and
+/// dropping the transaction rolls them back. Any number of tables can be open
+/// and in use side by side, for instance to build an index while iterating its
+/// source:
+///
+/// ```
+/// use tachyon_db::{Db, Options};
+///
+/// # fn main() -> tachyon_db::Result<()> {
+/// let db = Db::in_memory(Options::default())?;
+/// let tx = db.begin_write()?;
+///
+/// let mut users = tx.table::<u64, str>("users")?;
+/// users.insert(7, "Ada")?;
+///
+/// let mut by_name = tx.table::<(String, u64), ()>("users_by_name")?;
+/// for entry in &users {
+///     let (id, name) = entry?;
+///     by_name.insert((name, id), ())?;
+/// }
+///
+/// tx.commit()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct WriteTxn {
     pub(super) db: Arc<Inner>,
     /// Shared by every [`TableMut`]; borrowed only within a call.
@@ -114,6 +137,7 @@ impl WriteTxn {
             .oldest_reader()
             .map_or(state.durable_txn, |r| r.min(state.durable_txn));
         let ws = WriteSet::new(
+            &db.pager,
             state.meta.txn.saturating_add(1),
             mem::take(&mut state.alloc),
         );
@@ -132,11 +156,12 @@ impl WriteTxn {
         Ok(tx)
     }
 
-    /// Opens table `name`, creating it if needed.
+    /// Opens table `name` with key type `K` and value type `V`, creating it if
+    /// it doesn't exist.
     ///
     /// # Errors
-    /// [`Error::TypeMismatch`] if it exists with other key or value types,
-    /// or [`Error::KeyTooLarge`] for an overlong name.
+    /// Fails with [`Error::TypeMismatch`] if it exists with other key or value
+    /// types, and with [`Error::KeyTooLarge`] for an overlong name.
     pub fn table<K: Key + ?Sized, V: Value + ?Sized>(
         &self,
         name: &str,
@@ -145,10 +170,10 @@ impl WriteTxn {
         Ok(TableMut::new(self, index))
     }
 
-    /// Opens the table `def` declares, creating it if needed.
+    /// Opens the table `def` declares, creating it if it doesn't exist.
     ///
     /// # Errors
-    /// As for [`table`](Self::table).
+    /// Fails as [`table`](Self::table) does.
     pub fn open<K: Key + ?Sized, V: Value + ?Sized>(
         &self,
         def: TableDef<K, V>,
@@ -156,11 +181,12 @@ impl WriteTxn {
         self.table(def.name())
     }
 
-    /// Deletes table `name` and everything in it; returns whether it existed.
-    /// Handles to it fail with [`Error::TableNotFound`] from then on.
+    /// Deletes table `name` and everything in it, and returns whether it
+    /// existed. Open handles to it fail with [`Error::TableNotFound`] from then
+    /// on.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn delete_table(&self, name: &str) -> Result<bool> {
         let pager = &self.db.pager;
         let mut st = self.st_mut()?;
@@ -192,16 +218,17 @@ impl WriteTxn {
         })
     }
 
-    /// Names of all tables, sorted.
+    /// The names of all tables, in sorted order.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn list_tables(&self) -> Result<Vec<String>> {
         let catalog = self.st()?.catalog;
         super::list_tables(self, catalog)
     }
 
-    /// Discards every change; the same as dropping the transaction.
+    /// Discards every change. Dropping the transaction does the same; this
+    /// just says so out loud.
     pub fn abort(self) {}
 
     pub(super) fn st(&self) -> Result<Ref<'_, TxState>> {

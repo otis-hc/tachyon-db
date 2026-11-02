@@ -1,4 +1,4 @@
-//! Transactions: snapshot readers and the single writer.
+//! Transactions: any number of snapshot readers, and one writer at a time.
 
 mod check;
 mod commit;

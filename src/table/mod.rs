@@ -1,4 +1,4 @@
-//! Typed tables over the byte-level B+tree.
+//! Typed tables over the B+tree, which itself only knows about bytes.
 
 mod guard;
 mod range;
@@ -23,7 +23,7 @@ use crate::{
     pager::NodePtr,
 };
 
-/// A table's name and types, for declaring it once:
+/// A table's name and types, for declaring them in one place:
 ///
 /// ```
 /// use tachyon_db::TableDef;
@@ -39,7 +39,7 @@ pub struct TableDef<K: Key + ?Sized, V: Value + ?Sized> {
 }
 
 impl<K: Key + ?Sized, V: Value + ?Sized> TableDef<K, V> {
-    /// A table called `name`.
+    /// Declares a table called `name`.
     #[must_use]
     pub const fn new(name: &'static str) -> Self {
         Self {
@@ -73,6 +73,32 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for TableDef<K, V> {
 }
 
 /// A table in a [`ReadTxn`].
+///
+/// ```
+/// use tachyon_db::{Db, Options};
+///
+/// # fn main() -> tachyon_db::Result<()> {
+/// let db = Db::in_memory(Options::default())?;
+/// db.write(|tx| {
+///     let mut scores = tx.table::<u64, u32>("scores")?;
+///     scores.extend((0..10_u64).map(|id| (id, 100)))?;
+///     Ok(())
+/// })?;
+///
+/// let rx = db.begin_read();
+/// let scores = rx.table::<u64, u32>("scores")?;
+/// assert_eq!(scores.len(), 10);
+/// assert_eq!(scores.get(3)?, Some(100));
+///
+/// let newest: Vec<u64> = scores
+///     .range(2u64..5)
+///     .rev()
+///     .map(|entry| entry.map(|(id, _)| id))
+///     .collect::<Result<_, _>>()?;
+/// assert_eq!(newest, [4, 3, 2]);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Table<'t, K: Key + ?Sized, V: Value + ?Sized> {
     txn: &'t ReadTxn,
     root: Option<NodePtr>,
@@ -90,76 +116,81 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
         }
     }
 
-    /// The value stored under `key`.
+    /// Returns a copy of the value stored under `key`, decoded.
     ///
     /// # Errors
-    /// I/O failures, corruption, or a value that does not decode as `V`.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// value doesn't decode as `V`.
     pub fn get(&self, key: impl AsValue<K>) -> Result<Option<V::Owned>> {
         with_key(key, |key| get::<V>(self.txn, self.root, key))
     }
 
-    /// The entry under `key`, read in place from the cached page: this
-    /// allocates nothing unless the value is large enough to be a blob.
+    /// Returns the entry under `key`, read in place from the cached page. This
+    /// allocates nothing unless the value is too large to lie on a leaf.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn get_ref(&self, key: impl AsValue<K>) -> Result<Option<Ref<K, V>>> {
         with_key(key, |key| get_ref(self.txn, self.root, key))
     }
 
-    /// Whether an entry exists under `key`.
+    /// Returns whether an entry exists under `key`.
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| {
             Ok(btree::get(self.txn, self.root, key)?.is_some())
         })
     }
 
-    /// Entries with keys in `range`, in key order; `.rev()` for descending.
-    /// [`refs`](Range::refs) reads them in place.
+    /// Iterates over the entries with keys in `range`, in key order. Call
+    /// `.rev()` for descending, or [`refs`](Range::refs) to read them in place.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'t, K, V> {
         Range::new(self.txn, Ok(self.root), &range)
     }
 
-    /// Every entry, in key order; `.rev()` for descending.
+    /// Iterates over every entry in key order. Call `.rev()` for descending.
     #[must_use]
     pub fn iter(&self) -> Range<'t, K, V> {
         Range::seek(self.txn, Ok(self.root), Bound::Unbounded, Bound::Unbounded)
     }
 
-    /// Entries whose encoded key starts with the encoding of `prefix`:
-    /// a prefix search for `str` and `[u8]` keys.
+    /// Iterates over the entries whose encoded key starts with the encoding of
+    /// `prefix`, which makes this a prefix search on `str` and `[u8]` keys.
+    /// Integers encode to their full width, so on them it only matches `prefix`
+    /// itself.
     #[must_use]
     pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'t, K, V> {
         prefix_range(self.txn, Ok(self.root), encode_arg(prefix))
     }
 
-    /// The entry with the smallest key.
+    /// Returns the entry with the smallest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn first(&self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.iter().next().transpose()
     }
 
-    /// The entry with the largest key.
+    /// Returns the entry with the largest key.
     ///
     /// # Errors
-    /// I/O failures, corruption, or undecodable entries.
+    /// Fails if the backend does, if stored data fails its checks, or if the
+    /// entry doesn't decode as `K` and `V`.
     pub fn last(&self) -> Result<Option<(K::Owned, V::Owned)>> {
         self.iter().next_back().transpose()
     }
 
-    /// Number of entries.
+    /// The number of entries.
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
     }
 
-    /// Whether the table has no entries.
+    /// Returns whether the table has no entries.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
@@ -167,11 +198,36 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
 }
 
 impl<K: Key + ?Sized> Table<'_, K, [u8]> {
-    /// Streams the value under `key`, however large, in constant memory.
-    /// The reader keeps this transaction's snapshot alive by itself.
+    /// Opens the value under `key` as a stream, which reads it in constant
+    /// memory however large it is. The reader keeps this transaction's snapshot
+    /// alive by itself, so it can outlive the transaction.
+    ///
+    /// ```
+    /// use std::io::{Read, Seek, SeekFrom, Write};
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// let tx = db.begin_write()?;
+    /// let mut files = tx.table::<str, [u8]>("files")?;
+    /// let mut writer = files.writer("log")?;
+    /// writer.write_all(b"hello, world")?;
+    /// writer.finish()?;
+    /// drop(files);
+    /// tx.commit()?;
+    ///
+    /// let rx = db.begin_read();
+    /// let mut reader = rx.table::<str, [u8]>("files")?.reader("log")?.unwrap();
+    /// reader.seek(SeekFrom::Start(7))?;
+    /// let mut tail = String::new();
+    /// reader.read_to_string(&mut tail)?;
+    /// assert_eq!(tail, "world");
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
-    /// I/O failures or corruption.
+    /// Fails if the backend does, or if stored data fails its checks.
     pub fn reader(&self, key: impl AsValue<K>) -> Result<Option<BlobReader>> {
         let Some(entry) = with_key(key, |key| btree::get(self.txn, self.root, key))? else {
             return Ok(None);

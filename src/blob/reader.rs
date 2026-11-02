@@ -1,23 +1,28 @@
-//! Streaming reads of stored values, with random access.
+//! Streaming reads of stored values, with random access through [`Seek`].
 
 use std::{
     fmt,
     io::{self, Read, Seek, SeekFrom},
 };
 
-use super::{Stored, decode};
+use super::{BlobRef, Stored, decode, load_sealed};
 use crate::{
     Result, checksum,
-    num::{add, to_u64, to_usize},
+    crypto::{Tag, Wiped},
+    num::{add, mul, to_u64, to_usize},
+    pager::Check,
     txn::Snapshot,
 };
 
-/// Reads one value as a stream, in memory independent of its size.
+/// Reads one value as a stream through [`Read`] and [`Seek`], using the same
+/// memory however large it is. See [`Table::reader`](crate::Table::reader).
 ///
-/// The checksum is verified when the value is read sequentially from the
-/// start to its end; after a seek elsewhere, reads are unverified.
+/// In a plain file, the checksum is only verified when the value is read
+/// sequentially from its start to its end, and reads after a seek elsewhere
+/// aren't verified at all. In an encrypted file, every read is authenticated.
 ///
-/// Holds its read transaction's snapshot, so it stays valid on its own.
+/// The reader holds its transaction's snapshot, so it stays valid on its own,
+/// and keeps that snapshot's pages from being reused for as long as it lives.
 pub struct BlobReader {
     snapshot: Snapshot,
     data: Data,
@@ -34,6 +39,16 @@ enum Data {
         segments: Vec<(u64, u64)>,
         crc: u32,
     },
+    Sealed(Box<Sealed>),
+}
+
+/// An encrypted blob and the pages last opened.
+struct Sealed {
+    blob: BlobRef,
+    id: Tag,
+    plain: Wiped<u8>,
+    /// Blob offset of `plain`'s first byte.
+    start: u64,
 }
 
 impl BlobReader {
@@ -42,13 +57,19 @@ impl BlobReader {
             Stored::Inline(value) => (Data::Inline(value.to_vec()), to_u64(value.len())),
             Stored::Blob(blob) => {
                 let segments = blob.segments(&snapshot.db.pager)?;
-                (
-                    Data::Extents {
-                        segments,
-                        crc: blob.crc,
-                    },
-                    blob.len,
-                )
+                let len = blob.len;
+                match blob.check {
+                    Check::Crc(crc) => (Data::Extents { segments, crc }, len),
+                    Check::Tag(id) => (
+                        Data::Sealed(Box::new(Sealed {
+                            blob,
+                            id,
+                            plain: Wiped::default(),
+                            start: 0,
+                        })),
+                        len,
+                    ),
+                }
             }
         };
         Ok(Self {
@@ -60,31 +81,32 @@ impl BlobReader {
         })
     }
 
-    /// Total length in bytes.
+    /// The value's total length in bytes.
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
     }
 
-    /// Whether the value is empty.
+    /// Returns whether the value is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    fn read_extents(&self, segments: &[(u64, u64)], buf: &mut [u8]) -> Result<usize> {
+    fn read_extents(
+        snapshot: &Snapshot,
+        pos: u64,
+        segments: &[(u64, u64)],
+        buf: &mut [u8],
+    ) -> Result<usize> {
         let mut base = 0;
         for &(offset, bytes) in segments {
             let end = add(base, bytes)?;
-            if self.pos < end {
-                let within = self.pos.saturating_sub(base);
+            if pos < end {
+                let within = pos.saturating_sub(base);
                 let n = to_usize(bytes.saturating_sub(within))?.min(buf.len());
                 let buf = buf.get_mut(..n).unwrap_or_default();
-                self.snapshot
-                    .db
-                    .pager
-                    .io()
-                    .read_at(add(offset, within)?, buf)?;
+                snapshot.db.pager.io().read_at(add(offset, within)?, buf)?;
                 return Ok(n);
             }
             base = end;
@@ -93,9 +115,44 @@ impl BlobReader {
     }
 }
 
+fn read_sealed(
+    snapshot: &Snapshot,
+    sealed: &mut Sealed,
+    pos: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> Result<usize> {
+    if pos >= len {
+        return Ok(0);
+    }
+    let pager = &snapshot.db.pager;
+    let held = pos
+        .checked_sub(sealed.start)
+        .filter(|&within| within < to_u64(sealed.plain.len()));
+    let within = if let Some(within) = held {
+        within
+    } else {
+        let payload = to_u64(pager.blob_payload());
+        let page = pos.checked_div(payload).unwrap_or(0);
+        load_sealed(pager, &sealed.blob, &sealed.id, page, &mut sealed.plain)?;
+        sealed.start = mul(page, payload)?;
+        pos.saturating_sub(sealed.start)
+    };
+    let rest = sealed.plain.get(to_usize(within)?..).unwrap_or_default();
+    let n = rest
+        .len()
+        .min(buf.len())
+        .min(to_usize(len.saturating_sub(pos))?);
+    buf.get_mut(..n)
+        .unwrap_or_default()
+        .copy_from_slice(rest.get(..n).unwrap_or_default());
+    Ok(n)
+}
+
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = match &self.data {
+        let n = match &mut self.data {
+            Data::Sealed(sealed) => read_sealed(&self.snapshot, sealed, self.pos, self.len, buf)?,
             Data::Inline(value) => {
                 let rest = usize::try_from(self.pos)
                     .ok()
@@ -107,7 +164,9 @@ impl Read for BlobReader {
                     .copy_from_slice(rest.get(..n).unwrap_or_default());
                 n
             }
-            Data::Extents { segments, .. } => self.read_extents(segments, buf)?,
+            Data::Extents { segments, .. } => {
+                Self::read_extents(&self.snapshot, self.pos, segments, buf)?
+            }
         };
         self.pos = self.pos.saturating_add(to_u64(n));
         if let (Some(crc), Data::Extents { crc: expected, .. }) = (&mut self.running, &self.data) {

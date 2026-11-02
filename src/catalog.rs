@@ -1,4 +1,4 @@
-//! The catalog: a B+tree from table name to [`TableMeta`].
+//! The catalog, a B+tree from table name to [`TableMeta`].
 
 use crate::{
     Error, Result,

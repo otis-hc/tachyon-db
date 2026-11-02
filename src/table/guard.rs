@@ -4,9 +4,12 @@ use std::{fmt, marker::PhantomData};
 
 use crate::{Key, Result, Value, blob, btree::Entry, pager::Pager};
 
-/// One entry, read in place: it holds the page it lies on, so reading its
-/// key and value copies nothing. The page stays in memory while this lives,
-/// even past the end of the transaction.
+/// One entry, read in place.
+///
+/// A `Ref` holds the page its entry lies on, so reading the key and value
+/// copies nothing. The page stays in memory for as long as the `Ref` lives,
+/// even past the end of the transaction, and the entry stays as it was when it
+/// was read.
 pub struct Ref<K: Key + ?Sized, V: Value + ?Sized> {
     entry: Entry,
     /// The value, if it was too large to lie on the page.
@@ -23,7 +26,7 @@ impl<K: Key + ?Sized, V: Value + ?Sized> Ref<K, V> {
         })
     }
 
-    /// The key.
+    /// Returns the key, borrowing from the page where its type allows.
     ///
     /// # Errors
     /// [`Error::Corruption`](crate::Error::Corruption) if it does not decode
@@ -32,7 +35,8 @@ impl<K: Key + ?Sized, V: Value + ?Sized> Ref<K, V> {
         K::view(self.entry.key())
     }
 
-    /// The value. For a record, this is its view.
+    /// Returns the value, borrowing from the page where its type allows. For a
+    /// [`record!`](crate::record!), this is its view.
     ///
     /// # Errors
     /// [`Error::Corruption`](crate::Error::Corruption) if it does not decode
@@ -41,7 +45,7 @@ impl<K: Key + ?Sized, V: Value + ?Sized> Ref<K, V> {
         V::view(self.value_bytes())
     }
 
-    /// The value's stored bytes.
+    /// Returns the value's encoded bytes.
     #[must_use]
     pub fn value_bytes(&self) -> &[u8] {
         self.blob
