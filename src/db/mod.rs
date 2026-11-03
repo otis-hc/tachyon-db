@@ -24,7 +24,7 @@ use crate::{
     io::{IoBackend, Memory, PageWrite, Protected, read_retrying, spare_offset, stored_pages},
     num::{Padded, lock, mul, read, to_u64, to_usize, usize_from, write},
     pager::{
-        Meta, Pager,
+        Meta, NodePtr, Pager,
         meta::{self, HEAD_BYTES, HEADER_COPIES, Header, meta_pages},
     },
     txn::Published,
@@ -109,6 +109,14 @@ pub(crate) struct WriterState {
 }
 
 impl WriterState {
+    /// The free list `meta` points to, unless open had to rebuild it, which
+    /// leaves no pages holding it.
+    pub(crate) fn stored_freelist(&self) -> Option<NodePtr> {
+        self.meta
+            .freelist
+            .filter(|_| !self.freelist_pages.is_empty())
+    }
+
     /// Records that everything up to `meta` has reached the disk.
     pub(crate) const fn mark_durable(&mut self) {
         self.durable_txn = self.meta.txn;
@@ -237,7 +245,7 @@ impl Db {
     ///
     /// # Errors
     /// Fails with [`Error::Poisoned`] after a failed commit, and with
-    /// [`Error::Corruption`] if the free list doesn't load.
+    /// [`Error::Corruption`] if the free list is inconsistent.
     pub fn begin_write(&self) -> Result<WriteTxn> {
         let state = self.inner.acquire_writer(true)?.ok_or(Error::Poisoned)?;
         WriteTxn::begin(&self.inner, state)
@@ -356,7 +364,8 @@ impl Db {
     /// a crash cut that commit short or the disk damaged it afterwards. Either
     /// way the database opens at the previous commit, and it passes
     /// [`check_integrity`](Self::check_integrity), so this is the only sign
-    /// that a commit is gone. The next commit overwrites what's left of it.
+    /// that a commit is gone. Opening overwrites the meta that held it, so it
+    /// can't come back half overwritten by later commits.
     ///
     /// After a crash under [`Durability::Immediate`], this can mean a commit
     /// that never returned. If the program knows its last commit returned, a
@@ -396,8 +405,8 @@ impl fmt::Debug for Db {
     }
 }
 
-/// Writes the metas, then the header's first sector, then the rest of the head,
-/// syncing between them. A file with a header therefore has its metas, and one
+/// Writes both meta slots, then the header's first sector, then the rest of
+/// the head, syncing between them. A file with a header therefore has its metas, and one
 /// without is [`unfinished`] and starts over.
 fn create(
     io: Box<dyn IoBackend>,
@@ -422,7 +431,7 @@ fn create(
     let io = Protected::new(io, header, head);
     let page_size = io.payload();
     let mut metas = Vec::new();
-    for page in meta_pages(false) {
+    for page in meta_pages(false).into_iter().chain(meta_pages(true)) {
         metas.push(PageWrite {
             offset: to_u64(page_size).saturating_mul(page),
             data: Meta::empty().to_page(crypt.as_ref(), page, page_size)?,
@@ -535,7 +544,10 @@ pub(crate) fn parse_header(head: &[u8], encryption: Option<&Encryption>) -> Resu
 /// can leave under `options`: nothing, or holes, but for the metas. Anything
 /// else isn't new, and must never be written over, so doubt counts as no.
 fn unfinished(io: &dyn IoBackend, options: &Options) -> bool {
-    let metas = stored_pages(options.protection, meta_pages(false));
+    let metas = stored_pages(
+        options.protection,
+        &[meta_pages(false), meta_pages(true)].concat(),
+    );
     let is_new = || -> Result<bool> {
         let page_size = u64::from(options.page_size);
         let size = io.size()?;

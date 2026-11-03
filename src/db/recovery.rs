@@ -7,10 +7,19 @@
 //! doesn't, the other slot holds the durable state, and that is what opens.
 //!
 //! A commit that fails its checks can't be told from one damaged after it was
-//! durable, so opening never fails over it, but [`Recovery`] reports it.
+//! durable, so opening never fails over it, but [`Recovery`] reports it. Every
+//! slot is written when the file is created, so a blank one is damage too.
+//!
+//! A meta page that may hold a commit newer than the one opened is overwritten
+//! before anything else is written. Later commits reuse that commit's pages, so
+//! it could otherwise pass its checks at a later open with them half replaced,
+//! or pass none at all if a clean close marked it durable.
 //!
 //! A clean close rewrites the last commit's slot to say it's durable, which
 //! leaves this nothing to check for it. The other slot stays as it was.
+//!
+//! The free list only says which pages are free, which the trees say too, so
+//! one that won't load is rebuilt from them rather than costing the commit.
 
 use std::{cmp::Reverse, io};
 
@@ -18,13 +27,10 @@ use super::WriterState;
 use crate::{
     Error, Result,
     alloc::{Allocator, store},
-    blob::{self, Stored},
+    blob::{self, BlobRef, Stored},
     btree::{self, Node},
     catalog::TableMeta,
-    pager::{
-        Meta, NodePtr, Pager,
-        meta::{FIRST_DATA_PAGE, meta_pages},
-    },
+    pager::{Meta, NodePtr, Pager, meta::meta_pages},
 };
 
 /// What an open gave up; see [`Db::recovery`](crate::Db::recovery).
@@ -42,23 +48,31 @@ pub struct Recovery {
 
 pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
     let mut candidates = Vec::new();
+    // The commit on each meta page, if it has one.
+    let mut held = Vec::new();
     let mut unreadable = None;
     for slot in [false, true] {
         let (mut readable, mut failure) = (false, None);
         for page in meta_pages(slot) {
-            match pager.read_page(page) {
-                // A slot no commit has written yet.
-                Ok(bytes) if bytes.iter().all(|&b| b == 0) => {}
-                Ok(bytes) => match Meta::from_page(pager.crypt(), page, bytes) {
-                    Ok(meta) => {
-                        candidates.push((slot, meta));
-                        readable = true;
+            let read = pager
+                .read_page(page)
+                .map_err(|e| match e {
+                    Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        Error::Corruption("meta page past the end of the file")
                     }
-                    Err(e) => failure = Some(e),
-                },
-                Err(e) if is_torn(&e) => {}
-                // A write cut off by a power loss can leave an unreadable sector.
-                Err(e) => failure = Some(e),
+                    e => e,
+                })
+                .and_then(|bytes| Meta::from_page(pager.crypt(), page, bytes));
+            match read {
+                Ok(meta) => {
+                    candidates.push((slot, meta));
+                    held.push((page, Some(meta.txn)));
+                    readable = true;
+                }
+                Err(e) => {
+                    held.push((page, None));
+                    failure = Some(e);
+                }
             }
         }
         // One copy is all a slot needs.
@@ -79,6 +93,7 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
     for (slot, meta) in candidates {
         match verify(pager, &meta) {
             Ok((alloc, freelist_pages)) => {
+                retire_newer(pager, meta, &held)?;
                 // What was read may still sit in volatile caches; make it the
                 // durable base before any commit builds on it.
                 pager.sync()?;
@@ -121,20 +136,68 @@ fn is_torn(e: &Error) -> bool {
     }
 }
 
+/// Writes `meta` over every meta page that doesn't hold it or an older commit.
+fn retire_newer(pager: &Pager, meta: Meta, held: &[(u64, Option<u64>)]) -> Result<()> {
+    let writes = held
+        .iter()
+        .filter(|&&(_, txn)| txn.is_none_or(|txn| txn > meta.txn))
+        .map(|&(page, _)| pager.meta_write(meta, page))
+        .collect::<Result<Vec<_>>>()?;
+    if writes.is_empty() {
+        return Ok(());
+    }
+    pager.write(writes)
+}
+
 /// Checks pages and blobs written after `meta.durable_txn` and loads the
-/// allocator.
+/// allocator, returning it with the pages of the free list it came from.
 fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
+    let floor = meta.durable_txn;
     // Every page below `next_page` was written before this meta, and
     // bounding it bounds every walk below.
-    if meta.next_page > pager.file_pages()?.max(FIRST_DATA_PAGE) {
-        return Err(Error::Corruption("meta reaches past the end of the file"));
-    }
-    let floor = meta.durable_txn;
-    let is_new = |ptr: &NodePtr| ptr.txn > floor;
     let mut budget = meta.next_page;
+    let (nodes, blobs) = walk_trees(pager, meta, &mut budget, &|ptr| ptr.txn > floor)?;
+    let mut fresh: Vec<(u64, u64)> = nodes.into_iter().map(|page| (page, 1)).collect();
+    for b in blobs.iter().filter(|b| b.txn > floor) {
+        blob::verify(pager, b, &mut budget)?;
+        fresh.extend(b.extents.iter().map(|e| (e.start, e.pages)));
+    }
+    let (alloc, chain) = store::load(pager, meta.freelist, meta.next_page).unwrap_or_else(|_| {
+        // With no account of free pages, none get reused.
+        let alloc = rebuild(pager, meta).unwrap_or_else(|_| Allocator::new(meta.next_page));
+        (alloc, Vec::new())
+    });
+    fresh.extend(chain.iter().map(|&page| (page, 1)));
+    // A crash can land a commit's first copies without the second ones.
+    drop(pager.protected().scrub(&fresh));
+    Ok((alloc, chain))
+}
+
+/// The allocator of `meta` as its trees have it.
+pub(super) fn rebuild(pager: &Pager, meta: &Meta) -> Result<Allocator> {
+    let mut budget = meta.next_page;
+    let (nodes, blobs) = walk_trees(pager, meta, &mut budget, &|_| true)?;
+    let mut used: Vec<(u64, u64)> = nodes.into_iter().map(|page| (page, 1)).collect();
+    used.extend(
+        blobs
+            .iter()
+            .flat_map(|b| b.extents.iter().map(|e| (e.start, e.pages))),
+    );
+    Allocator::rebuild(meta.next_page, used)
+}
+
+/// Walks the catalog and every table through the nodes `descend` lets in,
+/// returning their pages and the blobs their leaves hold.
+fn walk_trees(
+    pager: &Pager,
+    meta: &Meta,
+    budget: &mut u64,
+    descend: &dyn Fn(&NodePtr) -> bool,
+) -> Result<(Vec<u64>, Vec<BlobRef>)> {
+    let (mut nodes, mut roots, mut blobs) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(catalog) = meta.catalog {
-        let mut roots = Vec::new();
-        btree::walk(pager, catalog, &mut budget, &is_new, &mut |_, node| {
+        btree::walk(pager, catalog, budget, descend, &mut |ptr, node| {
+            nodes.push(ptr.page);
             if let Node::Leaf(leaf) = node {
                 for (_, value) in leaf.entries() {
                     roots.extend(TableMeta::decode(value)?.root);
@@ -142,25 +205,21 @@ fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
             }
             Ok(())
         })?;
-        for root in roots {
-            let mut blobs = Vec::new();
-            btree::walk(pager, root, &mut budget, &is_new, &mut |_, node| {
-                if let Node::Leaf(leaf) = node {
-                    for (_, value) in leaf.entries() {
-                        match blob::decode(value)? {
-                            Stored::Blob(b) if b.txn > floor => blobs.push(b),
-                            _ => {}
-                        }
+    }
+    for root in roots {
+        btree::walk(pager, root, budget, descend, &mut |ptr, node| {
+            nodes.push(ptr.page);
+            if let Node::Leaf(leaf) = node {
+                for (_, value) in leaf.entries() {
+                    if let Stored::Blob(b) = blob::decode(value)? {
+                        blobs.push(b);
                     }
                 }
-                Ok(())
-            })?;
-            for b in &blobs {
-                blob::verify(pager, b, &mut budget)?;
             }
-        }
+            Ok(())
+        })?;
     }
-    store::load(pager, meta.freelist, meta.next_page)
+    Ok((nodes, blobs))
 }
 
 impl btree::Source for Pager {

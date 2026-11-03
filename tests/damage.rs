@@ -303,3 +303,98 @@ fn a_header_repairs_itself() {
         assert!(damaged.to_bytes()[..4096] == healthy[..4096]);
     }
 }
+
+/// A lost page only fails the reads that reach it, wherever it is: none makes
+/// the file unopenable, nor does losing its end. Page 0 is the exception both
+/// modes accept. Holes stretch the free list over pages both meta slots share.
+#[test]
+fn no_lost_page_makes_a_file_unopenable() {
+    let value = |len| {
+        let mut value = vec![0; len];
+        rand::fill(&mut value[..]);
+        value
+    };
+    let insert = |db: &Db, rows: Vec<(u64, usize)>| {
+        db.write(|tx| {
+            let mut table = tx.table::<u64, [u8]>("holes")?;
+            for (key, len) in rows {
+                table.insert(key, value(len))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    for protection in [Protection::None, Protection::Ecc] {
+        let options = options(protection);
+        let mem = Memory::new();
+        let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+        // Blobs of two pages and one, then the two-page ones go.
+        insert(
+            &db,
+            (0..600)
+                .map(|key: u64| (key, if key.is_multiple_of(2) { 6000 } else { 3000 }))
+                .collect(),
+        );
+        db.write(|tx| {
+            let mut table = tx.table::<u64, [u8]>("holes")?;
+            (0..600)
+                .step_by(2)
+                .try_for_each(|key| table.remove(key).map(drop))
+        })
+        .unwrap();
+        for key in 600..610 {
+            insert(&db, vec![(key, 8)]);
+        }
+        // Larger than any hole, so it ends the file.
+        insert(&db, vec![(610, 40_000)]);
+        drop(db);
+
+        let image = mem.to_bytes();
+        for page in 1..image.chunks(PAGE).count() {
+            let mut lost = image.clone();
+            rand::fill(&mut lost[page * PAGE..(page + 1) * PAGE]);
+            Db::open_with(Memory::from_bytes(lost), options.clone()).unwrap();
+        }
+        let cut = image.len() - PAGE * rand::random_range(1..=8);
+        Db::open_with(Memory::from_bytes(image[..cut].to_vec()), options).unwrap();
+    }
+}
+
+/// A crash can land a commit's first copies without their mirrors. Opening
+/// mends the mirrors, so the commit survives losing a first copy afterwards.
+#[test]
+fn opening_mends_a_half_mirrored_commit() {
+    let options = options(Protection::Mirror);
+    let (mem, mut model) = filled(&options);
+    let before = mem.to_bytes();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let tx = db.begin_write().unwrap();
+    for _ in 0..40 {
+        random_op(&tx, &mut model);
+    }
+    tx.commit().unwrap();
+    let after = mem.to_bytes();
+    drop(db);
+
+    let mut image = before;
+    image.resize(after.len(), 0);
+    let landed: Vec<usize> = (0..after.chunks(PAGE).count())
+        .filter(|&page| is_first_copy(page))
+        .filter(|&page| image[page * PAGE..][..PAGE] != after[page * PAGE..][..PAGE])
+        .collect();
+    for &page in &landed {
+        image[page * PAGE..][..PAGE].copy_from_slice(&after[page * PAGE..][..PAGE]);
+    }
+    let disk = Memory::from_bytes(image);
+    let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+    assert_eq!(contents(&db), model);
+    drop(db);
+
+    let mended = disk.to_bytes();
+    for page in landed.into_iter().filter(|&page| page >= FIRST_DATA_PAGE) {
+        let mut lost = mended.clone();
+        rand::fill(&mut lost[page * PAGE..][..PAGE]);
+        let db = Db::open_with(Memory::from_bytes(lost), options.clone()).unwrap();
+        assert_eq!(contents(&db), model);
+    }
+}

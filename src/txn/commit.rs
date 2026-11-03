@@ -27,7 +27,9 @@ impl WriteTxn {
     /// was leaked instead of dropped, or if the backend fails, as it can on a
     /// full disk even for a transaction that only deletes, since pages are
     /// copied before they're freed. A failure after writing begins poisons the
-    /// database, so reopen it to recover the last committed state.
+    /// database, as does a panic, so reopen it to recover the last committed
+    /// state. That may or may not be this one: once its pages are written, a
+    /// failure can't tell whether they reached the disk.
     pub fn commit(mut self) -> Result<()> {
         let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
@@ -38,11 +40,33 @@ impl WriteTxn {
         if !st.ws.modified {
             return Ok(());
         }
-        let result = write_commit(&db, st);
-        if result.is_err() {
-            db.poison();
+        Unfinished::new(&db).finish(write_commit(&db, st))
+    }
+}
+
+/// Poisons the database if dropped before [`finish`](Self::finish) sees
+/// success: what's cut short, by an error or a panic, leaves memory out of step
+/// with the disk.
+pub(super) struct Unfinished<'a>(Option<&'a Inner>);
+
+impl<'a> Unfinished<'a> {
+    pub(super) const fn new(db: &'a Inner) -> Self {
+        Self(Some(db))
+    }
+
+    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        if result.is_ok() {
+            self.0 = None;
         }
         result
+    }
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(db) = self.0 {
+            db.poison();
+        }
     }
 }
 
@@ -80,7 +104,7 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         pager,
         &mut st.ws.alloc,
         txn,
-        state.meta.freelist,
+        state.stored_freelist(),
         &state.freelist_pages,
         &mut writes,
     )?;

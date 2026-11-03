@@ -69,10 +69,10 @@ pub(crate) fn spare_offset(page_size: u32) -> u64 {
 }
 
 /// Which stored pages can hold anything once `pages` are written.
-pub(crate) fn stored_pages(protection: Protection, pages: [u64; 2]) -> Vec<u64> {
+pub(crate) fn stored_pages(protection: Protection, pages: &[u64]) -> Vec<u64> {
     let mut stored = pages.to_vec();
     if protection == Protection::Mirror {
-        stored.extend(pages.map(|page| page | COPY_BIT));
+        stored.extend(pages.iter().map(|page| page | COPY_BIT));
     }
     stored
 }

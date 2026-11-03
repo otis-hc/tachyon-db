@@ -27,6 +27,10 @@ const BRANCH: u8 = 2;
 const HEADER: usize = 4;
 const LEAF_HEADER: usize = HEADER + 2;
 const KEY_LEN: usize = 2;
+/// How many pages' worth a leaf may take in memory. Keys sharing a long prefix
+/// store it once on the page, but in full once decoded, so a leaf splits by
+/// that size as well.
+const MAX_EXPANSION: usize = 4;
 
 const fn corrupt() -> Error {
     Error::Corruption("malformed tree page")
@@ -107,7 +111,7 @@ impl Node {
                 let prefix = leaf.prefix_len();
                 let sizes: Vec<usize> = leaf
                     .entries()
-                    .map(|(k, v)| entry_size(k, v, prefix))
+                    .map(|(k, v)| entry_size(k, v, prefix).max(expanded_size(k, v)))
                     .collect();
                 let room = cap.saturating_sub(LEAF_HEADER.saturating_add(prefix));
                 Self::leaves(leaf, &pack(&sizes, room))?
@@ -230,6 +234,13 @@ fn entry_size(key: &[u8], value: &[u8], prefix: usize) -> usize {
     lens_size(key, value)
         .saturating_add(key.len().saturating_sub(prefix))
         .saturating_add(value.len().saturating_sub(1))
+}
+
+/// An entry's share of a page by what it takes in memory.
+const fn expanded_size(key: &[u8], value: &[u8]) -> usize {
+    key.len()
+        .saturating_add(value.len())
+        .div_ceil(MAX_EXPANSION)
 }
 
 fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -387,10 +398,13 @@ impl Entries {
                 .saturating_add(prefix.len());
             lens.push((klen, vlen, stored & 1));
         }
-        // Bounded, as a corrupt length must not reserve unbounded memory;
-        // the entries below can only outgrow this by what the page holds.
+        // Bounded, as a corrupt length must not reserve unbounded memory.
+        // Writers keep leaves within this, but the entries below can outgrow
+        // it by up to `count` copies of the prefix on a page they didn't write.
         let mut entries = Self {
-            arena: Wiped(Vec::with_capacity(size.min(page.len().saturating_mul(4)))),
+            arena: Wiped(Vec::with_capacity(
+                size.min(page.len().saturating_mul(MAX_EXPANSION)),
+            )),
             slots: Wiped(Vec::with_capacity(count)),
             ..Self::default()
         };
@@ -457,8 +471,11 @@ impl Entries {
         }
     }
 
+    /// Bytes on its page, or its share of [`MAX_EXPANSION`] pages in memory
+    /// if that's more.
     fn leaf_size(&self) -> usize {
         Self::size_with_prefix(self.prefix_len(), self.slots.len(), self.lens, self.live)
+            .max(self.live.div_ceil(MAX_EXPANSION))
     }
 
     fn joined_leaf_size(&self, right: &Self) -> usize {
@@ -470,12 +487,14 @@ impl Entries {
         } else {
             shared_prefix(self.key(0), last)
         };
+        let live = self.live.saturating_add(right.live);
         Self::size_with_prefix(
             prefix,
             self.slots.len().saturating_add(right.slots.len()),
             self.lens.saturating_add(right.lens),
-            self.live.saturating_add(right.live),
+            live,
         )
+        .max(live.div_ceil(MAX_EXPANSION))
     }
 
     /// `live` counts each key's prefix and value's tag, which pages drop.
@@ -867,6 +886,26 @@ mod tests {
                 assert!(part.encoded_size() <= PAGE);
                 part.encode(PAGE).unwrap();
             }
+        }
+    }
+
+    /// Keys that differ only past a long shared prefix split by what they
+    /// take in memory, which their page alone would let grow many times over.
+    #[test]
+    fn long_prefixes_bound_a_leaf_in_memory() {
+        const PAGE: usize = 65536;
+        let prefix: Vec<u8> = (0..crate::btree::max_entry(PAGE) - 2)
+            .map(|_| rand::random())
+            .collect();
+        let mut leaf = Entries::default();
+        for i in 0..rand::random_range(200..2000_u16) {
+            let key = [prefix.as_slice(), &i.to_be_bytes()].concat();
+            leaf.insert(leaf.len(), &key, &[0]).unwrap();
+        }
+        let (parts, _) = Node::Leaf(leaf).split(PAGE).unwrap().unwrap();
+        for part in parts {
+            let decoded = Node::decode(Wiped(part.encode(PAGE).unwrap())).unwrap();
+            assert!(decoded.mem_size() <= MAX_EXPANSION * PAGE + PAGE);
         }
     }
 

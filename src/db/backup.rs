@@ -1,4 +1,4 @@
-//! Backups. A backup holds one snapshot: page 0, one meta slot, and the
+//! Backups. A backup holds one snapshot: page 0, its meta in both slots, and the
 //! snapshot's pages as the pager stores them, in order. What the file's
 //! [`Protection`](crate::Protection) adds stays behind, so a backup of a
 //! protected file is smaller than it and carries repaired pages, and a restore
@@ -10,7 +10,12 @@
 //! Free pages are zeroed, or the image would carry deleted data along.
 
 #[cfg(any(unix, windows))]
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::{
     io::{self, Read, Write},
     ops::Range,
@@ -26,7 +31,7 @@ use crate::{
     num::{add, to_u64},
     pager::{
         Pager,
-        meta::{FIRST_DATA_PAGE, HEAD_BYTES, MIN_PAGE_SIZE, meta_pages},
+        meta::{FIRST_DATA_PAGE, HEAD_BYTES, MIN_PAGE_SIZE},
     },
 };
 
@@ -79,7 +84,8 @@ impl Db {
     ///
     /// # Errors
     /// Fails if `out` or the backend does, or with [`Error::Corruption`] if
-    /// the free list doesn't load. `out` may have received part of a backup.
+    /// neither the free list nor the trees load. `out` may have received part
+    /// of a backup.
     pub fn backup(&self, out: impl Write, mode: BackupMode) -> Result<()> {
         if self.leaves_as_plaintext(mode) {
             let plain = Self::in_memory(self.plain_options())?;
@@ -93,15 +99,17 @@ impl Db {
     /// Writes a consistent backup to a new file at `path`, which appears only
     /// once it's complete and durable. See [`backup`](Self::backup).
     ///
-    /// The file is built in `path` with `.tmp` added to its name. With
-    /// [`BackupMode::Plaintext`], that holds decrypted data until it's renamed.
-    /// On Unix only the owner can read it, whatever the database's own mode.
+    /// The file is built beside `path`, under its name with a `.tmp` suffix
+    /// that no other attempt uses. With [`BackupMode::Plaintext`], that holds
+    /// decrypted data until it's renamed. On Unix only the owner can read it,
+    /// whatever the database's own mode. A failed backup removes its temporary
+    /// file. A crash can leave it, for you to delete, but it never blocks
+    /// another backup.
     ///
     /// # Errors
     /// Fails as [`backup`](Self::backup) does, and with
-    /// [`io::ErrorKind::AlreadyExists`] if `path` or its temporary file exists:
-    /// a backup never replaces a file, which might be the live database. A
-    /// failed backup removes its temporary file, but a crash can leave it.
+    /// [`io::ErrorKind::AlreadyExists`] if `path` exists: a backup never
+    /// replaces a file, which might be the live database.
     #[cfg(any(unix, windows))]
     pub fn backup_to(&self, path: impl AsRef<Path>, mode: BackupMode) -> Result<()> {
         write_new_file(path.as_ref(), |tmp| {
@@ -132,8 +140,9 @@ impl Db {
     ///
     /// # Errors
     /// Fails as [`restore_with`](Self::restore_with) does, and with
-    /// [`io::ErrorKind::AlreadyExists`] if `path` or `path` with `.tmp` added
-    /// exists. To replace a database, close it and move it aside first.
+    /// [`io::ErrorKind::AlreadyExists`] if `path` exists. The file is built
+    /// beside it as [`backup_to`](Self::backup_to) builds one. To replace a
+    /// database, close it and move it aside first.
     #[cfg(any(unix, windows))]
     pub fn restore(backup: impl Read, path: impl AsRef<Path>, options: Options) -> Result<Self> {
         let path = path.as_ref();
@@ -216,7 +225,10 @@ impl Db {
         let rx = self.begin_read();
         let pager = &self.inner.pager;
         let meta = rx.snapshot().published.meta;
-        let (alloc, _) = store::load(pager, meta.freelist, meta.next_page)?;
+        let alloc = match store::load(pager, meta.freelist, meta.next_page) {
+            Ok((alloc, _)) => alloc,
+            Err(_) => super::recovery::rebuild(pager, &meta)?,
+        };
         let mut free: Vec<_> = alloc.unused().collect();
         free.sort_unstable();
 
@@ -225,12 +237,9 @@ impl Db {
         let page_size = u64::from(pager.protected().header().page_size);
         let tail = page_size.saturating_sub(to_u64(HEAD_BYTES));
         io::copy(&mut io::repeat(0).take(tail), &mut out)?;
+        // In both slots, as a blank one means damage.
         for page in 1..FIRST_DATA_PAGE {
-            if meta_pages(false).contains(&page) {
-                out.write_all(&meta.to_page(pager.crypt(), page, pager.page_size())?)?;
-            } else {
-                write_zeros(&mut out, pager, 1)?;
-            }
+            out.write_all(&meta.to_page(pager.crypt(), page, pager.page_size())?)?;
         }
 
         let mut buf = vec![0; whole_pages(BUF, pager.page_size())];
@@ -278,8 +287,7 @@ fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result
     if path.try_exists()? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
-    let tmp = path.with_added_extension("tmp");
-    drop(create_private(&tmp)?);
+    let tmp = create_tmp(path)?;
     let result = fill(&tmp).and_then(|()| publish(&tmp, path));
     if result.is_err() {
         drop(fs::remove_file(&tmp));
@@ -288,6 +296,24 @@ fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result
     #[cfg(unix)]
     crate::io::sync_parent_dir(path)?;
     Ok(())
+}
+
+/// Creates an empty file beside `path`, under a name of its own, so one that a
+/// crash left behind doesn't stand in the way. An existing file is never
+/// opened, as anyone who can write to the directory could have put it there.
+#[cfg(any(unix, windows))]
+fn create_tmp(path: &Path) -> Result<PathBuf> {
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_added_extension(format!("{}-{attempt}.tmp", process::id()));
+        match create_private(&tmp) {
+            Ok(_) => return Ok(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
 }
 
 #[cfg(any(unix, windows))]

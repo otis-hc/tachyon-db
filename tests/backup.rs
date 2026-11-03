@@ -11,7 +11,8 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process,
 };
 
 use tachyon_db::{
@@ -60,6 +61,19 @@ fn image(db: &Db, mode: BackupMode) -> Vec<u8> {
     let mut out = Vec::new();
     db.backup(&mut out, mode).unwrap();
     out
+}
+
+/// Temporary files beside `path`.
+fn leftovers(path: &Path) -> Vec<PathBuf> {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            let file = p.file_name().unwrap().to_string_lossy();
+            file.starts_with(&name) && file.ends_with(".tmp")
+        })
+        .collect()
 }
 
 fn temp_path() -> PathBuf {
@@ -194,20 +208,32 @@ fn commits_during_a_backup_do_not_disturb_it() {
 #[test]
 fn a_damaged_backup_is_refused() {
     let db = Db::in_memory(Options::default()).unwrap();
-    put(&db, 1, &bytes(100_000));
+    let value = bytes(100_000);
+    put(&db, 1, &value);
     let backup = image(&db, BackupMode::AsStored);
     let restore = |image: &[u8]| Db::restore_with(image, Memory::new(), Options::default());
 
     assert!(restore(&[]).is_err());
     assert!(restore(&vec![0; 8192]).is_err());
+    // A cut that only takes the free list loses nothing, which is rebuilt.
     for pages in 1..backup.chunks(4096).len() {
-        assert!(restore(&backup[..pages * 4096]).is_err());
+        if let Ok(db) = restore(&backup[..pages * 4096]) {
+            assert_eq!(get(&db, 1).as_ref(), Some(&value));
+        }
     }
 
+    // Meta copies and free pages are redundant, so a restore may take a flip
+    // there, but never with different data.
     let mut flipped = backup.clone();
-    let last = flipped.len() - 1;
-    let page = 4096 * 3 + rand::random_range(0..last - 4096 * 3);
-    flipped[page] ^= 1;
+    flipped[rand::random_range(4096..backup.len())] ^= 1 << rand::random_range(0..8);
+    if let Ok(db) = restore(&flipped) {
+        assert_eq!(get(&db, 1), Some(value));
+    }
+    let mut flipped = backup.clone();
+    let at = rand::random_range(0..4096);
+    for page in flipped.chunks_mut(4096).skip(5) {
+        page[at] ^= 1;
+    }
     assert!(restore(&flipped).is_err());
 
     let occupied = Memory::from_bytes(backup.clone());
@@ -223,13 +249,22 @@ fn files_appear_whole_and_never_replace_anything() {
         ..Options::default()
     };
     let (source, backup, target) = (temp_path(), temp_path(), temp_path());
-    let tmp = backup.with_added_extension("tmp");
     let value = bytes(32);
 
     let db = Db::open(&source, options.clone()).unwrap();
     put(&db, 1, &value);
+    // Crashed backups left these under the names this process tries first.
+    let crashed: Vec<PathBuf> = (0..8)
+        .map(|attempt| backup.with_added_extension(format!("{}-{attempt}.tmp", process::id())))
+        .collect();
+    for path in &crashed {
+        fs::write(path, b"left by a crash").unwrap();
+    }
     db.backup_to(&backup, BackupMode::AsStored).unwrap();
-    assert!(!tmp.exists());
+    assert_eq!(leftovers(&backup).len(), crashed.len());
+    for path in crashed {
+        fs::remove_file(path).unwrap();
+    }
 
     let live = db.backup_to(&source, BackupMode::AsStored).unwrap_err();
     assert!(matches!(&live, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
@@ -238,9 +273,11 @@ fn files_appear_whole_and_never_replace_anything() {
     assert_eq!(get(&restored, 1), Some(value.clone()));
     drop(restored);
 
-    let again = Db::restore(fs::File::open(&backup).unwrap(), &target, options);
+    let again = Db::restore(fs::File::open(&backup).unwrap(), &target, options.clone());
     assert!(again.is_err());
-    assert!(!target.with_added_extension("tmp").exists());
+    let failed = temp_path();
+    assert!(Db::restore(&b"not a backup"[..], &failed, options).is_err());
+    assert!(!failed.exists() && leftovers(&failed).is_empty());
 
     let plain = temp_path();
     db.backup_to(&plain, BackupMode::Plaintext).unwrap();

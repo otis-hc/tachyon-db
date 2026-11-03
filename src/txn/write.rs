@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use super::commit::Unfinished;
 use crate::{
     Error, Key, Result, TableDef, TableMut, Value,
     blob::{self, ExtentWriter},
@@ -407,11 +408,8 @@ impl WriteTxn {
     }
 
     pub(crate) fn sync(mut self) -> Result<()> {
-        if let Err(e) = self.db.pager.sync() {
-            // After a failed fsync the kernel may have dropped dirty pages.
-            self.db.poison();
-            return Err(e);
-        }
+        // After a failed fsync the kernel may have dropped dirty pages.
+        Unfinished::new(&self.db).finish(self.db.pager.sync())?;
         if let Some(state) = &mut self.cell.get_mut().state {
             let older_pages = state.durable_pages;
             state.mark_durable();

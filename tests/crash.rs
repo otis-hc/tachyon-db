@@ -15,8 +15,9 @@ mod common;
 use common::{Model, TABLE, contents, random_op, random_value};
 use std::{
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -72,19 +73,24 @@ impl IoBackend for Interruptible {
     }
 }
 
-/// Fails reads that cover one offset until it's written, which is when a disk
-/// remaps a bad sector.
+/// Fails reads that cover any of some offsets until they're written, which is
+/// when a disk remaps a bad sector.
 #[derive(Debug)]
-struct BadSector(Memory, AtomicU64);
+struct BadSector(Memory, Mutex<Vec<u64>>);
 
 impl BadSector {
-    fn new(mem: Memory, offset: u64) -> Self {
-        Self(mem, AtomicU64::new(offset))
+    fn new(mem: Memory, offsets: &[u64]) -> Self {
+        Self(mem, Mutex::new(offsets.to_vec()))
     }
 
     fn covers(&self, offset: u64, len: usize) -> bool {
-        let len = u64::try_from(len).unwrap();
-        (offset..offset + len).contains(&self.1.load(Ordering::Relaxed))
+        let range = offset..offset + u64::try_from(len).unwrap();
+        self.1.lock().unwrap().iter().any(|o| range.contains(o))
+    }
+
+    fn remap(&self, offset: u64, len: usize) {
+        let range = offset..offset + u64::try_from(len).unwrap();
+        self.1.lock().unwrap().retain(|o| !range.contains(o));
     }
 }
 
@@ -99,8 +105,8 @@ impl IoBackend for BadSector {
         self.0.read_at(offset, buf)
     }
     fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
-        if writes.iter().any(|w| self.covers(w.offset, w.data.len())) {
-            self.1.store(u64::MAX, Ordering::Relaxed);
+        for w in &writes {
+            self.remap(w.offset, w.data.len());
         }
         self.0.write_batch(writes)
     }
@@ -448,7 +454,7 @@ fn an_unreadable_meta_page_is_survivable() {
     }
     drop(db);
     let page = u64::from(options.page_size) * rand::random_range(1..5);
-    let db = Db::open_with(BadSector::new(mem, page), options).unwrap();
+    let db = Db::open_with(BadSector::new(mem, &[page]), options).unwrap();
     assert_eq!(db.recovery(), None);
     assert_eq!(contents(&db), model);
 }
@@ -493,7 +499,8 @@ fn passing_read_errors_lose_no_commit() {
     }
 }
 
-/// An unreadable page of the newest commit costs that commit, not the database.
+/// An unreadable page of the newest commit costs at most that commit, and
+/// nothing if it only held the free list, which open rebuilds.
 #[test]
 fn an_unreadable_page_of_the_newest_commit_is_survivable() {
     let options = none_or_ecc();
@@ -527,14 +534,16 @@ fn an_unreadable_page_of_the_newest_commit_is_survivable() {
         .collect();
     let page = written[rand::random_range(0..written.len())];
     let killed = Memory::from_bytes(after);
-    let bad = BadSector::new(killed, u64::try_from(page * page_size).unwrap());
+    let bad = BadSector::new(killed, &[u64::try_from(page * page_size).unwrap()]);
     let db = Db::open_with(bad, options).unwrap();
 
-    let report = db.recovery().unwrap();
-    assert_eq!(report.discarded_txn, Some(report.restored_txn + 1));
-    assert_eq!(contents(&db), kept);
+    let mut next = db.recovery().map_or(model, |report| {
+        assert_eq!(report.discarded_txn, Some(report.restored_txn + 1));
+        kept
+    });
+    assert_eq!(contents(&db), next);
+    db.check_integrity().unwrap();
     let tx = db.begin_write().unwrap();
-    let mut next = kept;
     random_op(&tx, &mut next);
     tx.commit().unwrap();
     assert_eq!(contents(&db), next);
@@ -567,7 +576,7 @@ fn a_mirror_serves_an_unreadable_page() {
         .map(|(page, _)| page)
         .collect();
     let page = written[rand::random_range(0..written.len())];
-    let bad = BadSector::new(mem, u64::try_from(page * page_size).unwrap());
+    let bad = BadSector::new(mem, &[u64::try_from(page * page_size).unwrap()]);
     let db = Db::open_with(bad, options).unwrap();
     assert_eq!(db.recovery(), None);
     assert_eq!(contents(&db), model);
@@ -675,4 +684,121 @@ fn a_clean_close_keeps_the_older_commit() {
         opened.push(contents(&db));
     }
     assert!(opened.contains(&states[0]) && opened.contains(&states[1]));
+}
+
+/// The newest meta slot lost to bad sectors or zeros is reported. Its commit
+/// can't come back later either, once a commit has reused its pages but
+/// crashed before its own meta landed: that commit was durable, so nothing
+/// would check it.
+#[test]
+fn a_lost_meta_slot_is_reported_and_stays_lost() {
+    const PAGE: usize = 4096;
+    let options = Options {
+        protection: Protection::None,
+        ..Options::default()
+    };
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let commit = |db: &Db, model: &mut Model| {
+        let tx = db.begin_write().unwrap();
+        for _ in 0..30 {
+            random_op(&tx, model);
+        }
+        tx.commit().unwrap();
+    };
+    let mut model = Model::new();
+    commit(&db, &mut model);
+    let older = model.clone();
+    commit(&db, &mut model);
+    drop(db);
+
+    let disk = Memory::from_bytes(mem.to_bytes());
+    let image = disk.to_bytes();
+    let txn = |page: usize| u64::from_le_bytes(image[page * PAGE + 8..][..8].try_into().unwrap());
+    let newest = if txn(1) > txn(2) { [1, 3] } else { [2, 4] };
+    let db = if rand::random() {
+        let offsets = newest.map(|page| u64::try_from(page * PAGE).unwrap());
+        Db::open_with(BadSector::new(disk.clone(), &offsets), options.clone()).unwrap()
+    } else {
+        for page in newest {
+            let offset = u64::try_from(page * PAGE).unwrap();
+            let zeros = vec![0; PAGE];
+            disk.write_batch(vec![PageWrite {
+                offset,
+                data: zeros,
+            }])
+            .unwrap();
+        }
+        Db::open_with(disk.clone(), options.clone()).unwrap()
+    };
+    let report = db.recovery().unwrap();
+    assert_eq!(
+        (report.restored_txn, report.discarded_txn),
+        (txn(1).min(txn(2)), None)
+    );
+    assert_eq!(contents(&db), older);
+
+    let metas = disk.to_bytes()[PAGE..FIRST_DATA_PAGE * PAGE].to_vec();
+    commit(&db, &mut older.clone());
+    let mut crashed = disk.to_bytes();
+    crashed[PAGE..FIRST_DATA_PAGE * PAGE].copy_from_slice(&metas);
+    drop(db);
+    let db = Db::open_with(Memory::from_bytes(crashed), options).unwrap();
+    assert_eq!(contents(&db), older);
+    db.check_integrity().unwrap();
+}
+
+/// Storage that panics on writes while told to.
+#[derive(Debug)]
+struct Panicky(Memory, Arc<AtomicBool>);
+
+impl IoBackend for Panicky {
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+        assert!(!self.1.load(Ordering::Relaxed), "backend panic");
+        self.0.write_batch(writes)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+    fn name(&self) -> &'static str {
+        "panicky"
+    }
+}
+
+/// A panic in commit poisons the database, as an error does: the allocator
+/// no longer matches the disk, so a later commit would corrupt it.
+#[test]
+fn a_panic_in_commit_poisons_the_database() {
+    let options = none_or_ecc();
+    let mem = Memory::new();
+    let panics = Arc::new(AtomicBool::new(false));
+    let db = Db::open_with(Panicky(mem.clone(), Arc::clone(&panics)), options.clone()).unwrap();
+    let mut model = Model::new();
+    for _ in 0..2 {
+        let tx = db.begin_write().unwrap();
+        for _ in 0..30 {
+            random_op(&tx, &mut model);
+        }
+        tx.commit().unwrap();
+    }
+    let tx = db.begin_write().unwrap();
+    tx.table::<str, [u8]>(TABLE)
+        .unwrap()
+        .insert("lost", b"value")
+        .unwrap();
+    panics.store(true, Ordering::Relaxed);
+    assert!(catch_unwind(AssertUnwindSafe(|| tx.commit())).is_err());
+    panics.store(false, Ordering::Relaxed);
+    assert!(matches!(db.begin_write(), Err(Error::Poisoned)));
+
+    drop(db);
+    let db = Db::open_with(mem, options).unwrap();
+    assert_eq!(contents(&db), model);
+    db.check_integrity().unwrap();
 }

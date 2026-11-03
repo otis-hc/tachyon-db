@@ -33,7 +33,7 @@ impl WriteTxn {
         let st = self.st()?;
         let state = st.state.as_ref().ok_or(Error::Poisoned)?;
         let disk = Disk(&self.db.pager);
-        store::load(disk.0, state.meta.freelist, state.meta.next_page)?;
+        store::load(disk.0, state.stored_freelist(), state.meta.next_page)?;
         let mut used = vec![(0, FIRST_DATA_PAGE)];
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
 

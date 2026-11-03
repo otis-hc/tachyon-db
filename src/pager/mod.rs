@@ -83,15 +83,6 @@ impl Pager {
         &self.io
     }
 
-    /// Whole pages in the file.
-    pub(crate) fn file_pages(&self) -> Result<u64> {
-        Ok(self
-            .io
-            .size()?
-            .checked_div(to_u64(self.page_size))
-            .unwrap_or(0))
-    }
-
     pub(crate) fn offset(&self, page: u64) -> Result<u64> {
         mul(page, to_u64(self.page_size))
     }

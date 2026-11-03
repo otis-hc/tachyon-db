@@ -320,6 +320,22 @@ impl Allocator {
         out
     }
 
+    /// Frees every data page below `next_page` that `used` leaves out.
+    pub(crate) fn rebuild(next_page: u64, mut used: Vec<(u64, u64)>) -> Result<Self> {
+        used.sort_unstable();
+        let mut alloc = Self::new(next_page);
+        let mut gap = FIRST_DATA_PAGE;
+        for (start, pages) in used.into_iter().chain([(next_page, 0)]) {
+            let end = start.min(next_page);
+            if end > gap {
+                alloc.free_now(gap, end.saturating_sub(gap))?;
+            }
+            gap = gap.max(add(start, pages)?);
+        }
+        alloc.clear_log();
+        Ok(alloc)
+    }
+
     /// Replays a snapshot and the logs after it, then checks the result.
     pub(crate) fn decode(bytes: &[u8], next_page: u64) -> Result<Self> {
         let mut alloc = Self::new(next_page);

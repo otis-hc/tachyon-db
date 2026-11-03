@@ -282,9 +282,11 @@ A repaired page is rewritten in place. `Db::stats` counts these in
 found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
 repairs, everything live, both copies of it under `Mirror`. `Ecc` can't repair a
 page that can't be read at all, which then fails its reads, or costs the last commit
-if it's part of that commit. Page 0 is the exception that costs more: only `Mirror`
-has a copy of it elsewhere, so under `None` and `Ecc` losing all of its first 4 KiB
-makes the file unopenable, and for an encrypted file the data is gone with its salt.
+if it's part of that commit. Pages lost from the end of the file fail their reads
+too. A lost free-list page costs nothing, as open rebuilds the list. Page 0 is the
+exception that costs more: only `Mirror` has a copy of it elsewhere, so under
+`None` and `Ecc` losing all of its first 4 KiB makes the file unopenable, and for
+an encrypted file the data is gone with its salt.
 `Mirror` keeps both copies on one disk, so it's no substitute for a backup.
 
 ## How it stays consistent
@@ -303,14 +305,17 @@ makes the file unopenable, and for an encrypted file the data is gone with its s
   is durable, is used, and `Db::recovery` says so: a commit cut short by a crash
   and one damaged later look the same, and the older state passes
   `check_integrity`, so check it if your data can't afford to lose a commit
-  silently.
+  silently. A slot that can't be read, or reads blank, is reported the same
+  way. Open then overwrites the lost commit's meta before anything else is
+  written, so it can't return once later commits reuse its pages.
 - A new file gets its header only after its metas are durable. A crash before that
   starts over, and a file with a header but no meta is damaged, so it's refused
   rather than taken for a new one.
 - A commit copies before it frees, so even a delete needs free space: on a full disk
   it can fail. The database then needs reopening, and has lost nothing committed.
 - The free list is stored as a snapshot plus each commit's changes, so a commit
-  writes what it changed rather than the whole list.
+  writes what it changed rather than the whole list. It only repeats what the
+  trees say, so one that won't load is rebuilt from them.
 - Page 0 holds four copies of the header, each an RS(255, 223) codeword in every
   mode, so one repairs up to 16 bad bytes alone. Each meta slot is written twice,
   so it survives losing a copy. A mirror keeps a spare of page 0 as well.
@@ -324,7 +329,8 @@ makes the file unopenable, and for an encrypted file the data is gone with its s
   works. Holes before the last page in use stay until `Db::copy_to`.
 - A clean close rewrites the last commit's meta slot, one copy at a time, to say
   that commit is durable, so the next open checks nothing. After a kill, recovery
-  checks the last commit in full, blobs included.
+  checks the last commit in full, blobs included, and under `Mirror` mends any
+  second copies the crash left behind.
 
 ## License
 
