@@ -72,7 +72,7 @@ fn committed_again(mem: &Memory, options: &Options, model: &mut Model) -> Vec<u8
     before
 }
 
-fn is_first_copy(page: usize) -> bool {
+const fn is_first_copy(page: usize) -> bool {
     page & (2 * MIRROR_DISTANCE - 1) < MIRROR_DISTANCE
 }
 
@@ -278,6 +278,34 @@ fn backups_leave_damage_behind() {
     }
 }
 
+/// A backup takes what reads take: the second copy where a lost write left a
+/// sound but stale first one, and nothing at all from a file that's damaged
+/// past repair.
+#[test]
+fn backups_copy_only_what_passes_its_checks() {
+    let mirror = options(Protection::Mirror);
+    let (mem, mut model) = filled(&mirror);
+    let before = committed_again(&mem, &mirror, &mut model);
+    let mut image = mem.to_bytes();
+    for page in (FIRST_DATA_PAGE..image.chunks(PAGE).len()).filter(|&page| is_first_copy(page)) {
+        if let Some(stale) = before.get(page * PAGE..(page + 1) * PAGE) {
+            image[page * PAGE..(page + 1) * PAGE].copy_from_slice(stale);
+        }
+    }
+    let db = Db::open_with(Memory::from_bytes(image), mirror.clone()).unwrap();
+    let mut backup = Vec::new();
+    db.backup(&mut backup, BackupMode::AsStored).unwrap();
+    let restored = Db::restore_with(backup.as_slice(), Memory::new(), mirror).unwrap();
+    assert_whole(&restored, model);
+
+    let plain = options(Protection::None);
+    let (mem, _) = filled(&plain);
+    let mut image = mem.to_bytes();
+    rand::fill(&mut image[FIRST_DATA_PAGE * PAGE..]);
+    let db = Db::open_with(Memory::from_bytes(image), plain).unwrap();
+    assert!(db.backup(&mut Vec::new(), BackupMode::AsStored).is_err());
+}
+
 /// Flips in every copy of the header cost nothing, encrypted or not, and the
 /// open puts the head back. Without parity this reads as a wrong key.
 #[test]
@@ -300,7 +328,7 @@ fn a_header_repairs_itself() {
         let damaged = Memory::from_bytes(image);
         let db = Db::open_with(damaged.clone(), options).unwrap();
         assert_eq!(db.recovery(), None);
-        assert!(damaged.to_bytes()[..4096] == healthy[..4096]);
+        assert_eq!(damaged.to_bytes()[..4096], healthy[..4096]);
     }
 }
 

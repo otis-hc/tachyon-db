@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{Model, TABLE, contents, random_op, random_value};
+use common::{Model, TABLE, contents, random_key, random_op, random_value};
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -208,6 +208,55 @@ impl IoBackend for Hiccup {
     }
 }
 
+/// Linux after a failed sync: the writes it lost stay readable from the
+/// kernel's cache, marked clean, so no later sync writes them.
+#[derive(Clone, Debug, Default)]
+struct LostOnFailedSync {
+    cached: Memory,
+    durable: Memory,
+    unsynced: Arc<Mutex<Vec<PageWrite>>>,
+    fail_next_sync: Arc<AtomicBool>,
+}
+
+impl LostOnFailedSync {
+    fn unsynced(&self) -> io::Result<std::sync::MutexGuard<'_, Vec<PageWrite>>> {
+        self.unsynced
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))
+    }
+}
+
+impl IoBackend for LostOnFailedSync {
+    fn size(&self) -> io::Result<u64> {
+        self.cached.size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.cached.read_at(offset, buf)
+    }
+    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+        let copies = writes.iter().map(|w| PageWrite {
+            offset: w.offset,
+            data: w.data.clone(),
+        });
+        self.unsynced()?.extend(copies);
+        self.cached.write_batch(writes)
+    }
+    fn sync(&self) -> io::Result<()> {
+        let writes = std::mem::take(&mut *self.unsynced()?);
+        if self.fail_next_sync.swap(false, Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.durable.write_batch(writes)
+    }
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.cached.truncate(len)?;
+        self.durable.truncate(len)
+    }
+    fn name(&self) -> &'static str {
+        "lost on failed sync"
+    }
+}
+
 /// Up to what can be repaired for certain, in every page.
 /// Page positions are the same in both, unlike a mirror's.
 fn none_or_ecc() -> Options {
@@ -399,6 +448,27 @@ fn a_damaged_file_is_never_started_over() {
         assert!(matches!(refused, Error::Corruption(_)), "{refused}");
         assert_eq!(disk.to_bytes(), image);
     }
+
+    // Opened with larger pages, its data sits where their metas would, and its
+    // lost start is all zeros, as an unfinished file's is.
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    db.write(|tx| {
+        let mut table = tx.table::<u64, [u8]>(TABLE)?;
+        (0..64u64).try_for_each(|key| table.insert(key, [7; 1500]).map(drop))
+    })
+    .unwrap();
+    drop(db);
+    let larger = Options {
+        page_size: 65536,
+        ..options
+    };
+    let mut image = mem.to_bytes();
+    assert!(image.len() > 65536 && image.len() <= 5 * 65536);
+    image[..65536].fill(0);
+    let disk = Memory::from_bytes(image.clone());
+    assert!(Db::open_with(disk.clone(), larger).is_err());
+    assert_eq!(disk.to_bytes(), image);
 }
 
 /// A commit damaged after it was durable opens as the commit before it, which
@@ -499,10 +569,11 @@ fn passing_read_errors_lose_no_commit() {
     }
 }
 
-/// An unreadable page of the newest commit costs at most that commit, and
-/// nothing if it only held the free list, which open rebuilds.
+/// A read that fails, of a page of the newest commit or of both copies of its
+/// meta slot, fails the open rather than cost the commit, which is all there
+/// once the read passes. A page that only held the free list costs nothing.
 #[test]
-fn an_unreadable_page_of_the_newest_commit_is_survivable() {
+fn an_unreadable_newest_commit_fails_the_open_until_it_reads() {
     let options = none_or_ecc();
     let page_size = usize::try_from(options.page_size).unwrap();
     let mem = Memory::new();
@@ -520,33 +591,141 @@ fn an_unreadable_page_of_the_newest_commit_is_survivable() {
         tx.commit().unwrap();
     };
     commit(&mut model);
-    let kept = contents(&db);
     let before = mem.to_bytes();
     commit(&mut model);
 
     let after = mem.to_bytes();
-    let written: Vec<usize> = after
-        .chunks(page_size)
-        .enumerate()
-        .skip(FIRST_DATA_PAGE)
-        .filter(|&(page, chunk)| before.chunks(page_size).nth(page) != Some(chunk))
-        .map(|(page, _)| page)
+    let txn =
+        |page: usize| u64::from_le_bytes(after[page * page_size + 8..][..8].try_into().unwrap());
+    let unreadable: Vec<usize> = if rand::random() {
+        if txn(1) > txn(2) {
+            vec![1, 3]
+        } else {
+            vec![2, 4]
+        }
+    } else {
+        let written: Vec<usize> = after
+            .chunks(page_size)
+            .enumerate()
+            .skip(FIRST_DATA_PAGE)
+            .filter(|&(page, chunk)| before.chunks(page_size).nth(page) != Some(chunk))
+            .map(|(page, _)| page)
+            .collect();
+        vec![written[rand::random_range(0..written.len())]]
+    };
+    let offsets: Vec<u64> = unreadable
+        .iter()
+        .map(|&page| u64::try_from(page * page_size).unwrap())
         .collect();
-    let page = written[rand::random_range(0..written.len())];
     let killed = Memory::from_bytes(after);
-    let bad = BadSector::new(killed, &[u64::try_from(page * page_size).unwrap()]);
-    let db = Db::open_with(bad, options).unwrap();
-
-    let mut next = db.recovery().map_or(model, |report| {
-        assert_eq!(report.discarded_txn, Some(report.restored_txn + 1));
-        kept
-    });
-    assert_eq!(contents(&db), next);
+    match Db::open_with(BadSector::new(killed.clone(), &offsets), options.clone()) {
+        Err(Error::Io(_)) => {}
+        Ok(db) => {
+            assert_eq!(db.recovery(), None);
+            assert_eq!(contents(&db), model);
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let db = Db::open_with(killed, options).unwrap();
+    assert_eq!(db.recovery(), None);
+    assert_eq!(contents(&db), model);
     db.check_integrity().unwrap();
-    let tx = db.begin_write().unwrap();
-    random_op(&tx, &mut next);
-    tx.commit().unwrap();
+}
+
+/// A commit lost after it was durable falls back on the one before, even
+/// once a kill cut the next commit short: none writes over what either meta
+/// slot still needs.
+#[test]
+fn a_lost_commit_and_a_kill_keep_the_one_before() {
+    let options = Options {
+        encryption: random_encryption(),
+        ..none_or_ecc()
+    };
+    let page_size = usize::try_from(options.page_size).unwrap();
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    let commit = |db: &Db, model: &mut Model| {
+        let tx = db.begin_write().unwrap();
+        for _ in 0..60 {
+            random_op(&tx, model);
+        }
+        tx.commit().unwrap();
+    };
+    commit(&db, &mut model);
+    let older = model.clone();
+    let durable = mem.to_bytes();
+    commit(&db, &mut model);
+    let lost = mem.to_bytes();
+    commit(&db, &mut model);
+    let killed = mem.to_bytes();
+    drop(db);
+
+    let mut image = killed;
+    image[page_size..FIRST_DATA_PAGE * page_size]
+        .copy_from_slice(&lost[page_size..FIRST_DATA_PAGE * page_size]);
+    for page in FIRST_DATA_PAGE..lost.chunks(page_size).len() {
+        let at = page * page_size..(page + 1) * page_size;
+        if durable.get(at.clone()) != Some(&lost[at.clone()]) {
+            rand::fill(&mut image[at]);
+        }
+    }
+    let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
+    let report = db.recovery().unwrap();
+    assert_eq!(report.discarded_txn, Some(report.restored_txn + 1));
+    assert_eq!(contents(&db), older);
+    db.check_integrity().unwrap();
+    let mut next = older;
+    commit(&db, &mut next);
     assert_eq!(contents(&db), next);
+}
+
+/// A crash can land one copy of a meta slot and not the other. Opening puts
+/// one commit on both copies of each slot, so the stale one can't be fallen
+/// back on once commits have reused its pages.
+#[test]
+fn opening_settles_both_copies_of_each_meta_slot() {
+    const PAGE: usize = 4096;
+    let options = Options {
+        protection: Protection::None,
+        ..Options::default()
+    };
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    for _ in 0..3 {
+        let tx = db.begin_write().unwrap();
+        for _ in 0..30 {
+            random_op(&tx, &mut model);
+        }
+        tx.commit().unwrap();
+    }
+    drop(db);
+    let before = mem.to_bytes();
+    let txn = |image: &[u8], page: usize| {
+        u64::from_le_bytes(image[page * PAGE + 8..][..8].try_into().unwrap())
+    };
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let tx = db.begin_write().unwrap();
+    random_op(&tx, &mut model);
+    tx.commit().unwrap();
+    let mut image = mem.to_bytes();
+    drop(db);
+
+    let written = if txn(&image, 1) > txn(&image, 2) {
+        [1, 3]
+    } else {
+        [2, 4]
+    };
+    let missed = written[rand::random_range(0..2)];
+    image[missed * PAGE..][..PAGE].copy_from_slice(&before[missed * PAGE..][..PAGE]);
+    let disk = Memory::from_bytes(image);
+    let db = Db::open_with(disk.clone(), options).unwrap();
+    assert_eq!(contents(&db), model);
+    // Before a clean close, which would rewrite the opened slot anyway.
+    let image = disk.to_bytes();
+    assert_eq!(txn(&image, 1), txn(&image, 3));
+    assert_eq!(txn(&image, 2), txn(&image, 4));
 }
 
 /// With a mirror, an unreadable page costs nothing at all, not even the commit.
@@ -716,21 +895,16 @@ fn a_lost_meta_slot_is_reported_and_stays_lost() {
     let image = disk.to_bytes();
     let txn = |page: usize| u64::from_le_bytes(image[page * PAGE + 8..][..8].try_into().unwrap());
     let newest = if txn(1) > txn(2) { [1, 3] } else { [2, 4] };
-    let db = if rand::random() {
-        let offsets = newest.map(|page| u64::try_from(page * PAGE).unwrap());
-        Db::open_with(BadSector::new(disk.clone(), &offsets), options.clone()).unwrap()
-    } else {
-        for page in newest {
-            let offset = u64::try_from(page * PAGE).unwrap();
-            let zeros = vec![0; PAGE];
-            disk.write_batch(vec![PageWrite {
-                offset,
-                data: zeros,
-            }])
-            .unwrap();
-        }
-        Db::open_with(disk.clone(), options.clone()).unwrap()
-    };
+    for page in newest {
+        let offset = u64::try_from(page * PAGE).unwrap();
+        let zeros = vec![0; PAGE];
+        disk.write_batch(vec![PageWrite {
+            offset,
+            data: zeros,
+        }])
+        .unwrap();
+    }
+    let db = Db::open_with(disk.clone(), options.clone()).unwrap();
     let report = db.recovery().unwrap();
     assert_eq!(
         (report.restored_txn, report.discarded_txn),
@@ -801,4 +975,120 @@ fn a_panic_in_commit_poisons_the_database() {
     let db = Db::open_with(mem, options).unwrap();
     assert_eq!(contents(&db), model);
     db.check_integrity().unwrap();
+}
+
+/// A reopen after a failed sync, with no reboot in between, reads the lost
+/// commit back from the kernel's cache. Commits built on it must still
+/// survive the power loss that drops that cache.
+#[test]
+fn a_failed_sync_is_not_trusted_on_reopen() {
+    for protection in [Protection::None, Protection::Ecc, Protection::Mirror] {
+        let options = Options {
+            protection,
+            encryption: random_encryption(),
+            ..Options::default()
+        };
+        let disk = LostOnFailedSync::default();
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        let mut scratch = Model::new();
+        for _ in 0..rand::random_range(1..5) {
+            let tx = db.begin_write().unwrap();
+            for _ in 0..rand::random_range(1..30) {
+                random_op(&tx, &mut scratch);
+            }
+            tx.commit().unwrap();
+        }
+        disk.fail_next_sync.store(true, Ordering::Relaxed);
+        let tx = db.begin_write().unwrap();
+        for _ in 0..30 {
+            random_op(&tx, &mut scratch);
+        }
+        tx.commit().unwrap_err();
+        drop(db);
+
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        let mut acked = contents(&db);
+        for _ in 0..3 {
+            let tx = db.begin_write().unwrap();
+            random_op(&tx, &mut acked);
+            tx.commit().unwrap();
+        }
+        drop(db);
+
+        let rebooted = Memory::from_bytes(disk.durable.to_bytes());
+        let db = Db::open_with(rebooted, options).unwrap();
+        assert_eq!(contents(&db), acked, "{protection:?}");
+        db.check_integrity().unwrap();
+    }
+}
+
+/// Commits that compact a file move live pages, so a power cut amid them must
+/// still recover a committed state, which keeps working and compacting.
+#[test]
+fn compaction_survives_a_crash() {
+    for _ in 0..12 {
+        let options = Options {
+            protection: match rand::random_range(0..3) {
+                0 => Protection::None,
+                1 => Protection::Ecc,
+                _ => Protection::Mirror,
+            },
+            encryption: random_encryption(),
+            ..Options::default()
+        };
+        let mem = Memory::with_crash_simulation();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let backend = Interruptible(mem.clone(), Arc::clone(&interrupted));
+        let db = Db::open_with(backend, options.clone()).unwrap();
+        let mut model = Model::new();
+        let tx = db.begin_write().unwrap();
+        for _ in 0..2000 {
+            let (key, value) = (random_key(), random_value());
+            tx.table::<str, [u8]>(TABLE)
+                .unwrap()
+                .insert(&key, &value)
+                .unwrap();
+            model.insert(key, value);
+        }
+        tx.commit().unwrap();
+        let tx = db.begin_write().unwrap();
+        let mut table = tx.table::<str, [u8]>(TABLE).unwrap();
+        model.retain(|key, _| {
+            let keep = rand::random_bool(0.1);
+            if !keep {
+                table.remove(key).unwrap();
+            }
+            keep
+        });
+        tx.commit().unwrap();
+
+        // Enough is unused that the commits below compact.
+        let usage = db.stats().unwrap();
+        assert!(usage.free_bytes >= usage.file_bytes >> 3 && usage.free_bytes > 1 << 20);
+        let mut states = vec![model];
+        for _ in 0..rand::random_range(1..20) {
+            let tx = db.begin_write().unwrap();
+            let mut next = states.last().unwrap().clone();
+            random_op(&tx, &mut next);
+            tx.commit().unwrap();
+            states.push(next);
+        }
+        let tx = db.begin_write().unwrap();
+        let mut next = states.last().unwrap().clone();
+        random_op(&tx, &mut next);
+        interrupted.store(true, Ordering::Relaxed);
+        drop(tx.commit());
+        let durable = states.len() - 1;
+        states.push(next);
+
+        let crashed = mem.crash(|_| rand::random());
+        drop(db);
+        let db = Db::open_with(crashed, options).unwrap();
+        let recovered = contents(&db);
+        assert!(states[durable..].contains(&recovered));
+        db.check_integrity().unwrap();
+        db.compact().unwrap();
+        assert_eq!(contents(&db), recovered);
+        db.check_integrity().unwrap();
+    }
 }

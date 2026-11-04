@@ -1,31 +1,16 @@
 //! The full integrity check: every checksum, every entry count, and an exact
 //! account of every page in the file.
 
-use std::sync::Arc;
-
 use super::WriteTxn;
 use crate::{
     Error, Result,
     alloc::store,
     blob::{self, Stored},
-    btree::{self, Node, Source},
+    btree::{self, Disk, Node},
     catalog::TableMeta,
     num::add,
-    pager::{NodePtr, Pager, meta::FIRST_DATA_PAGE},
+    pager::meta::FIRST_DATA_PAGE,
 };
-
-/// Reads past the page cache, which would hide damage on disk.
-struct Disk<'a>(&'a Pager);
-
-impl Source for Disk<'_> {
-    fn pager(&self) -> &Pager {
-        self.0
-    }
-
-    fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        Node::decode(self.0.read_checked(ptr)?).map(Arc::new)
-    }
-}
 
 impl WriteTxn {
     /// Runs on a fresh transaction, so the state is exactly the last commit.

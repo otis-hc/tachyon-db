@@ -50,7 +50,7 @@
 //! | Encrypt the file | [`Encryption`], [`Options::encryption`] |
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
-//! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::copy_to`] |
+//! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::compact`], [`Db::copy_to`] |
 //! | See what a crash cost | [`Db::recovery`] |
 //! | Survive a failing disk | [`Protection`], [`Options::protection`] |
 //! | Back up and restore | [`Db::backup`], [`Db::backup_to`], [`Db::restore`] |
@@ -90,9 +90,11 @@
 //!
 //! Random inserts in many small transactions are the worst case, as each
 //! commit rewrites most of the leaves. To load a lot of data compactly, insert
-//! it in key order or in one transaction. Free space before the last page in
-//! use stays in the file: [`Db::copy_to`] writes a packed copy into an empty
-//! database.
+//! it in key order or in one transaction. While an eighth or more of the file
+//! is free, commits also move a few pages from its end into the lowest free
+//! ones, so a file that keeps being written stays near its live size.
+//! [`Db::compact`] does that at once, and [`Db::copy_to`] writes a packed copy
+//! into an empty database.
 //!
 //! # Cargo features
 //!
@@ -110,6 +112,7 @@
 
 // `AsyncDb` doesn't exist without `tokio`, so its links point at the feature table.
 #![cfg_attr(not(feature = "tokio"), doc = "[`AsyncDb`]: #cargo-features")]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(
     test,

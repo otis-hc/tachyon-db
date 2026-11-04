@@ -1,6 +1,6 @@
 //! The settings a database is opened with.
 
-use crate::Encryption;
+use crate::{Encryption, Error, Result, pager::meta::check_page_size};
 
 /// When a commit reaches stable storage.
 ///
@@ -111,6 +111,19 @@ pub struct Options {
     /// To encrypt, decrypt or change the key of an existing database, use
     /// [`Db::copy_to`](crate::Db::copy_to).
     pub encryption: Option<Encryption>,
+}
+
+impl Options {
+    /// Refuses what no open can use, before anything touches the storage.
+    pub(crate) fn check(&self) -> Result<()> {
+        check_page_size(self.page_size)?;
+        match &self.encryption {
+            Some(enc) if !enc.provider.ciphers().contains(&enc.cipher) => {
+                Err(Error::InvalidOptions("the provider lacks this cipher"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Default for Options {

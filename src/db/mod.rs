@@ -9,7 +9,7 @@ pub use backup::BackupMode;
 pub use recovery::Recovery;
 
 use std::{
-    fmt,
+    fmt, iter,
     sync::{
         Arc, Condvar, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -81,7 +81,8 @@ pub struct Stats {
     /// A commit rewrites what it changes before it frees the old pages, so a
     /// healthy file holds up to one large transaction's worth of these.
     /// Commits cut those at the end of the file off it once neither meta slot
-    /// reaches them, and [`Db::copy_to`] leaves the rest behind.
+    /// reaches them, and move pages off the end while many are free; see
+    /// [`Db::compact`].
     pub free_bytes: u64,
     /// Pages this handle has found damaged and repaired. Anything above zero
     /// means the storage is losing data; see [`Protection`].
@@ -102,6 +103,11 @@ pub(crate) struct WriterState {
     pub(crate) durable_slot: bool,
     /// `next_page` of the durable meta.
     pub(crate) durable_pages: u64,
+    /// Oldest commit either slot may still hold on disk. Pages freed after it
+    /// stay reserved, or a fallback to that slot would find them overwritten.
+    pub(crate) oldest_slot_txn: u64,
+    /// Where compaction goes on from.
+    pub(crate) compact_from: crate::txn::Resume,
     /// Held by the write transaction while one runs.
     pub(crate) alloc: Allocator,
     /// Pages holding the persisted allocator of `meta`.
@@ -119,6 +125,10 @@ impl WriterState {
 
     /// Records that everything up to `meta` has reached the disk.
     pub(crate) const fn mark_durable(&mut self) {
+        // The old durable slot becomes the fallback, now as synced as the other.
+        if self.latest_slot != self.durable_slot {
+            self.oldest_slot_txn = self.durable_txn;
+        }
         self.durable_txn = self.meta.txn;
         self.durable_slot = self.latest_slot;
         self.durable_pages = self.meta.next_page;
@@ -169,12 +179,17 @@ impl Db {
     ///
     /// # Errors
     /// Fails with [`Error::Io`] if the file can't be read or another handle
-    /// has it locked, with [`Error::InvalidOptions`] for options it can't
-    /// use, with [`Error::Corruption`] for a file that isn't a tachyon-db
-    /// database or has lost its meta pages, which is left as it was, and with
+    /// has it locked. That includes a read of the last commit failing, rather
+    /// than finding damage: opening again once the storage reads keeps a
+    /// commit that falling back would lose. Fails with
+    /// [`Error::InvalidOptions`] for options it can't use, with
+    /// [`Error::Corruption`] for a file that isn't a tachyon-db database or has
+    /// lost its meta pages, which is left as it was, and with
     /// [`Error::WrongKey`] for an encrypted file the key doesn't open.
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
+        // Before the file is created, so bad options leave nothing behind.
+        options.check()?;
         let io = Box::new(crate::io::Posix::open(path.as_ref())?);
         let (db, created) = Self::with_backend(io, options)?;
         // Without this a power loss can drop the new file's directory entry.
@@ -207,10 +222,10 @@ impl Db {
 
     /// Also returns whether the file was (re)created.
     fn with_backend(io: Box<dyn IoBackend>, mut options: Options) -> Result<(Self, bool)> {
-        meta::check_page_size(options.page_size)?;
+        options.check()?;
         // Not kept: from here on only derived keys stay in memory.
         let encryption = options.encryption.take();
-        let created = unfinished(&*io, &options);
+        let created = unfinished(&*io, &options, encryption.is_some());
         let (io, crypt) = if created {
             create(io, &options, encryption.as_ref())?
         } else {
@@ -315,6 +330,56 @@ impl Db {
             return Ok(());
         }
         self.begin_write()?.sync()
+    }
+
+    /// Shrinks the file to little more than its live data, and makes that
+    /// durable.
+    ///
+    /// Commits do this on their own while an eighth or more of the file is
+    /// unused, moving a few pages off its end each time, so a database that
+    /// keeps being written stays near its live size whatever it deletes. This
+    /// does it at once, which suits a large delete with no commits to follow.
+    /// It commits in rounds, waiting for the active write transaction before
+    /// each, and stops once a few rounds in a row leave the file as long. A
+    /// reader keeps the pages its snapshot needs, so those it holds stay.
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// db.write(|tx| tx.table::<u64, [u8]>("logs")?.extend((0..10_000u64).map(|i| (i, [0; 512]))))?;
+    /// db.write(|tx| tx.table::<u64, [u8]>("logs")?.remove_range(..9_000u64).map(drop))?;
+    /// db.compact()?;
+    /// let stats = db.stats()?;
+    /// assert!(stats.file_bytes - stats.free_bytes > stats.file_bytes / 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails as [`begin_write`](Self::begin_write), [`commit`](WriteTxn::commit)
+    /// and [`sync`](Self::sync) do.
+    pub fn compact(&self) -> Result<()> {
+        /// Rounds in a row that leave the file as long before this gives up,
+        /// as when a reader holds the pages it would free.
+        const IDLE_ROUNDS: usize = 3;
+        let (mut last, mut idle) = (None, 0);
+        while idle < IDLE_ROUNDS {
+            let (pages, due) = self.begin_write()?.compact()?;
+            // A commit cuts the file only down to where the one before it
+            // ended, which the other meta slot may need.
+            if !due && last == Some(pages) {
+                break;
+            }
+            idle = if last == Some(pages) {
+                idle.saturating_add(1)
+            } else {
+                0
+            };
+            last = Some(pages);
+        }
+        self.sync()
     }
 
     /// Reports how the file's space is used. This waits for the active write
@@ -429,15 +494,7 @@ fn create(
     let head = first_page.get(..HEAD_BYTES).unwrap_or_default().to_vec();
     let rest = first_page.split_off(HEADER_SECTOR);
     let io = Protected::new(io, header, head);
-    let page_size = io.payload();
-    let mut metas = Vec::new();
-    for page in meta_pages(false).into_iter().chain(meta_pages(true)) {
-        metas.push(PageWrite {
-            offset: to_u64(page_size).saturating_mul(page),
-            data: Meta::empty().to_page(crypt.as_ref(), page, page_size)?,
-        });
-    }
-    io.write_batch(metas)?;
+    io.write_batch(empty_metas(crypt.as_ref(), io.payload())?)?;
     io.sync()?;
     io.raw().write_batch(vec![PageWrite {
         offset: 0,
@@ -540,35 +597,62 @@ pub(crate) fn parse_header(head: &[u8], encryption: Option<&Encryption>) -> Resu
     Err(first_error.unwrap_or(Error::Corruption("not a tachyon-db file")))
 }
 
+/// The meta pages of a new file, as [`create`] writes them before the header.
+fn empty_metas(crypt: Option<&Crypt>, payload: usize) -> Result<Vec<PageWrite>> {
+    meta_pages(false)
+        .into_iter()
+        .chain(meta_pages(true))
+        .map(|page| {
+            Ok(PageWrite {
+                offset: to_u64(payload).saturating_mul(page),
+                data: Meta::empty().to_page(crypt, page, payload)?,
+            })
+        })
+        .collect()
+}
+
 /// Whether the file holds no more than [`create`]'s writes before the header
-/// can leave under `options`: nothing, or holes, but for the metas. Anything
-/// else isn't new, and must never be written over, so doubt counts as no.
-fn unfinished(io: &dyn IoBackend, options: &Options) -> bool {
+/// can leave under `options`: each byte as written there, or zero, as a crash
+/// keeps any of their sectors. Anything else isn't new, and must never be
+/// written over, so doubt counts as no.
+///
+/// Comparing bytes, not only looking for zeros, is what keeps a damaged file
+/// of smaller pages from passing: its data would sit where these metas go.
+/// Encrypted metas are random, so there only their pages are taken on trust.
+fn unfinished(io: &dyn IoBackend, options: &Options, encrypted: bool) -> bool {
+    let header = Header {
+        page_size: options.page_size,
+        protection: options.protection,
+    };
     let metas = stored_pages(
         options.protection,
         &[meta_pages(false), meta_pages(true)].concat(),
     );
     let is_new = || -> Result<bool> {
-        let page_size = u64::from(options.page_size);
+        let page_size = usize_from(options.page_size);
         let size = io.size()?;
         let pages = metas.iter().max().map_or(0, |last| last.saturating_add(1));
-        if size > mul(pages, page_size)? {
+        if size > mul(pages, u64::from(options.page_size))? {
             return Ok(false);
         }
-        let mut block = vec![0; usize_from(options.page_size)];
-        for page in (0..pages).filter(|page| !metas.contains(page)) {
-            let offset = mul(page, page_size)?;
-            let left = to_usize(size.saturating_sub(offset).min(page_size))?;
-            if left == 0 {
-                break;
-            }
-            let stored = block.get_mut(..left).unwrap_or_default();
-            io.read_at(offset, stored)?;
-            if stored.iter().any(|&b| b != 0) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let mut held = vec![0; to_usize(size)?];
+        io.read_at(0, &mut held)?;
+        let image = Memory::new();
+        let early = Protected::new(Box::new(image.clone()), header, Vec::new());
+        early.write_batch(empty_metas(None, early.payload())?)?;
+        let image = image.to_bytes();
+        let written = image.chunks(page_size).map(Some).chain(iter::repeat(None));
+        Ok(held
+            .chunks(page_size)
+            .zip(written)
+            .zip(0..)
+            .all(|((held, written), page)| {
+                (encrypted && metas.contains(&page))
+                    || held
+                        .iter()
+                        .zip(0..)
+                        .all(|(&b, i)| b == 0 || written.and_then(|w: &[u8]| w.get(i)) == Some(&b))
+            }))
     };
     is_new().unwrap_or(false)
 }

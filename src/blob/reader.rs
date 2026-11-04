@@ -123,7 +123,7 @@ fn read_paged(
     } else {
         let payload = to_u64(db_pager.blob_payload());
         let page = pos.checked_div(payload).unwrap_or(0);
-        if let Err(e) = load_pages(db_pager, &paged.blob, page, &mut paged.held, &mut 0) {
+        if let Err(e) = load_pages(db_pager, &paged.blob, page, &mut paged.held) {
             // What's there failed its check, and a retry must not be served it.
             paged.held.clear();
             return Err(e);

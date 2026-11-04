@@ -217,7 +217,9 @@ This goes further than a per-page MAC, as in SQLCipher:
 ## Backups
 
 A backup is a consistent snapshot, taken while writers keep committing. It goes to
-a file or to any `io::Write`, in constant memory, and restoring verifies all of it.
+a file or to any `io::Write`, in constant memory. Taking one checks every page
+first, so damage fails the backup rather than reaching it, and restoring verifies
+all of it again.
 
 ```rust,no_run
 use std::{fs::File, net::TcpStream};
@@ -281,12 +283,14 @@ A repaired page is rewritten in place. `Db::stats` counts these in
 `repaired_pages`, and a count that rises means the disk is failing. Damage is only
 found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
 repairs, everything live, both copies of it under `Mirror`. `Ecc` can't repair a
-page that can't be read at all, which then fails its reads, or costs the last commit
-if it's part of that commit. Pages lost from the end of the file fail their reads
-too. A lost free-list page costs nothing, as open rebuilds the list. Page 0 is the
-exception that costs more: only `Mirror` has a copy of it elsewhere, so under
-`None` and `Ecc` losing all of its first 4 KiB makes the file unopenable, and for
-an encrypted file the data is gone with its salt.
+page that can't be read at all, which then fails its reads. If it's part of the
+last commit, or both copies of a meta slot are, the open fails with `Error::Io`
+until the read succeeds, rather than give up a commit over what may pass. Pages
+lost from the end of the file fail their reads too. A lost free-list page costs
+nothing, as open rebuilds the list. Page 0 is the exception that costs more: only
+`Mirror` has a copy of it elsewhere, so under `None` and `Ecc` losing all of its
+first 4 KiB makes the file unopenable, and for an encrypted file the data is gone
+with its salt.
 `Mirror` keeps both copies on one disk, so it's no substitute for a backup.
 
 ## How it stays consistent
@@ -297,17 +301,21 @@ an encrypted file the data is gone with its salt.
   authentication tag in an encrypted file, and the transaction that wrote it. A
   commit writes all its pages and the meta slot in one unordered batch, then
   syncs once.
-- Blobs carry their own CRC32C and the transaction that wrote them, so they
-  share the commit's single sync. Each blob page also ends in a CRC32C of
-  itself, or a tag, so a read of any part of a blob is checked.
+- Blobs carry a random id and the transaction that wrote them, so they share the
+  commit's single sync. Each blob page ends in a CRC32C of itself and its place,
+  seeded by the id, or a tag, so a read of any part of a blob is checked, and a
+  page left by a rolled-back blob fails.
 - On open, the newer of the two meta slots is used only if every page and blob
   written since the last durable commit reads and verifies. Otherwise the older slot, which
   is durable, is used, and `Db::recovery` says so: a commit cut short by a crash
   and one damaged later look the same, and the older state passes
   `check_integrity`, so check it if your data can't afford to lose a commit
-  silently. A slot that can't be read, or reads blank, is reported the same
-  way. Open then overwrites the lost commit's meta before anything else is
-  written, so it can't return once later commits reuse its pages.
+  silently. A slot that reads damaged or blank is reported the same way. A read
+  that fails outright fails the open with `Error::Io` instead, as a retry may
+  succeed. Open then settles all four meta copies before anything else is
+  written: the opened commit in its slot, the newest older one in the other.
+  The lost commit can't return once later commits reuse its pages, and no copy
+  a crash left behind can be older than the fallback.
 - A new file gets its header only after its metas are durable. A crash before that
   starts over, and a file with a header but no meta is damaged, so it's refused
   rather than taken for a new one.
@@ -319,14 +327,18 @@ an encrypted file the data is gone with its salt.
 - Page 0 holds four copies of the header, each an RS(255, 223) codeword in every
   mode, so one repairs up to 16 bad bytes alone. Each meta slot is written twice,
   so it survives losing a copy. A mirror keeps a spare of page 0 as well.
-- Each protected page also carries its own CRC32C, which covers its page number,
-  and 16 interleaved RS(255, 223) codewords. The code runs only if the CRC fails,
-  and the CRC checks its result.
+- Each protected page also carries its own CRC-32 (ISO/IEC 13239), which covers
+  its page number, and 16 interleaved RS(255, 223) codewords. The code runs only
+  if the CRC fails, and the CRC checks its result. Its polynomial differs from
+  the pointers' CRC32C, so damage has to get past two independent checks.
 - Pages freed by a transaction are reused only after every reader has moved past
-  it and it's durable.
+  it and neither meta slot can still hold an older commit, on disk, so both slots
+  stay whole while the next commit is written over their freed pages.
 - Free space at the end of the file is cut off after a durable commit, never
   below what either meta slot reaches, so falling back on the older one always
-  works. Holes before the last page in use stay until `Db::copy_to`.
+  works. While an eighth or more of the file is free, each commit also moves a
+  few pages from its end into the lowest free ones, so the end empties and is cut
+  off in turn; `Db::compact` does it all at once.
 - A clean close rewrites the last commit's meta slot, one copy at a time, to say
   that commit is durable, so the next open checks nothing. After a kill, recovery
   checks the last commit in full, blobs included, and under `Mirror` mends any

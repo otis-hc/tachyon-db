@@ -9,11 +9,21 @@
 //! A commit that fails its checks can't be told from one damaged after it was
 //! durable, so opening never fails over it, but [`Recovery`] reports it. Every
 //! slot is written when the file is created, so a blank one is damage too.
+//! A read that fails, rather than reading something wrong, is another matter:
+//! it may pass on a retry, so it fails the open instead of costing a commit.
 //!
-//! A meta page that may hold a commit newer than the one opened is overwritten
-//! before anything else is written. Later commits reuse that commit's pages, so
-//! it could otherwise pass its checks at a later open with them half replaced,
-//! or pass none at all if a clean close marked it durable.
+//! Before anything else is written, every meta page is settled on one commit
+//! per slot: the opened one in its slot, and in the other the newest older
+//! commit it holds. Later commits reuse the pages of a newer commit, so it
+//! could otherwise pass its checks at a later open with them half replaced,
+//! or pass none at all if a clean close marked it durable. And a copy a crash
+//! left behind may hold a commit older than the fallback, whose pages commits
+//! no longer keep.
+//!
+//! What opens is written again first, every page checked and every meta
+//! copy, then synced. A failed sync can leave pages that never reached the
+//! disk readable in the kernel's cache, and clean, so a sync alone wouldn't
+//! write them: a reopen would build on a commit that isn't on the disk.
 //!
 //! A clean close rewrites the last commit's slot to say it's durable, which
 //! leaves this nothing to check for it. The other slot stays as it was.
@@ -28,7 +38,7 @@ use crate::{
     Error, Result,
     alloc::{Allocator, store},
     blob::{self, BlobRef, Stored},
-    btree::{self, Node},
+    btree::{self, Disk, Node},
     catalog::TableMeta,
     pager::{Meta, NodePtr, Pager, meta::meta_pages},
 };
@@ -48,11 +58,11 @@ pub struct Recovery {
 
 pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
     let mut candidates = Vec::new();
-    // The commit on each meta page, if it has one.
+    // What each meta page holds, if it reads.
     let mut held = Vec::new();
     let mut unreadable = None;
     for slot in [false, true] {
-        let (mut readable, mut failure) = (false, None);
+        let (mut readable, mut failure, mut failed_read) = (false, None, None);
         for page in meta_pages(slot) {
             let read = pager
                 .read_page(page)
@@ -66,17 +76,24 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
             match read {
                 Ok(meta) => {
                     candidates.push((slot, meta));
-                    held.push((page, Some(meta.txn)));
+                    held.push((slot, page, Some(meta)));
                     readable = true;
                 }
                 Err(e) => {
-                    held.push((page, None));
-                    failure = Some(e);
+                    held.push((slot, page, None));
+                    if matches!(e, Error::Io(_)) {
+                        failed_read = Some(e);
+                    } else {
+                        failure = Some(e);
+                    }
                 }
             }
         }
         // One copy is all a slot needs.
         if !readable {
+            if let Some(e) = failed_read {
+                return Err(e);
+            }
             unreadable = failure.or(unreadable);
         }
     }
@@ -92,10 +109,14 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
     let mut last_error = None;
     for (slot, meta) in candidates {
         match verify(pager, &meta) {
-            Ok((alloc, freelist_pages)) => {
-                retire_newer(pager, meta, &held)?;
-                // What was read may still sit in volatile caches; make it the
-                // durable base before any commit builds on it.
+            Ok((alloc, freelist_pages, fresh)) => {
+                // What was read may only be in the kernel's cache, after a
+                // failed sync; make it the durable base before any commit
+                // builds on it.
+                let (oldest_slot_txn, kept) = settle_slots(pager, meta, slot, &held)?;
+                let kept = kept.into_iter().map(|page| (page, 1));
+                let trusted: Vec<_> = fresh.into_iter().chain(kept).collect();
+                pager.protected().rewrite(&trusted)?;
                 pager.sync()?;
                 let reason = last_error.or(unreadable).map(|e: Error| e.to_string());
                 return Ok((
@@ -105,6 +126,8 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
                         durable_txn: meta.txn,
                         durable_slot: slot,
                         durable_pages: meta.next_page,
+                        oldest_slot_txn,
+                        compact_from: crate::txn::Resume::default(),
                         alloc,
                         freelist_pages,
                     },
@@ -115,9 +138,7 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
                     }),
                 ));
             }
-            // A write cut off by a power loss can leave an unreadable sector
-            // here too, and the older slot doesn't need that page.
-            Err(e) if is_torn(&e) || matches!(e, Error::Io(_)) => {
+            Err(e) if is_torn(&e) => {
                 discarded = Some(meta.txn);
                 last_error = Some(e);
             }
@@ -136,22 +157,42 @@ fn is_torn(e: &Error) -> bool {
     }
 }
 
-/// Writes `meta` over every meta page that doesn't hold it or an older commit.
-fn retire_newer(pager: &Pager, meta: Meta, held: &[(u64, Option<u64>)]) -> Result<()> {
-    let writes = held
+/// Puts `meta` on every page of `slot`, and on the other slot's pages the
+/// newest older commit one of them holds, else `meta`; returns that commit,
+/// and the pages that already held what they should.
+fn settle_slots(
+    pager: &Pager,
+    meta: Meta,
+    slot: bool,
+    held: &[(bool, u64, Option<Meta>)],
+) -> Result<(u64, Vec<u64>)> {
+    let fallback = held
         .iter()
-        .filter(|&&(_, txn)| txn.is_none_or(|txn| txn > meta.txn))
-        .map(|&(page, _)| pager.meta_write(meta, page))
-        .collect::<Result<Vec<_>>>()?;
-    if writes.is_empty() {
-        return Ok(());
+        .filter_map(|&(s, _, held)| held.filter(|m| s != slot && m.txn < meta.txn))
+        .max_by_key(|m| (m.txn, m.durable_txn))
+        .unwrap_or(meta);
+    let (mut writes, mut kept) = (Vec::new(), Vec::new());
+    for &(s, page, held) in held {
+        let settled = if s == slot { meta } else { fallback };
+        if held == Some(settled) {
+            kept.push(page);
+        } else {
+            writes.push(pager.meta_write(settled, page)?);
+        }
     }
-    pager.write(writes)
+    if !writes.is_empty() {
+        pager.write(writes)?;
+    }
+    Ok((fallback.txn, kept))
 }
 
+/// `(start, pages)` runs of pages.
+type Runs = Vec<(u64, u64)>;
+
 /// Checks pages and blobs written after `meta.durable_txn` and loads the
-/// allocator, returning it with the pages of the free list it came from.
-fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
+/// allocator, returning it with the pages of the free list it came from and
+/// the `(start, pages)` runs checked.
+fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>, Runs)> {
     let floor = meta.durable_txn;
     // Every page below `next_page` was written before this meta, and
     // bounding it bounds every walk below.
@@ -170,33 +211,51 @@ fn verify(pager: &Pager, meta: &Meta) -> Result<(Allocator, Vec<u64>)> {
     fresh.extend(chain.iter().map(|&page| (page, 1)));
     // A crash can land a commit's first copies without the second ones.
     drop(pager.protected().scrub(&fresh));
-    Ok((alloc, chain))
+    Ok((alloc, chain, fresh))
 }
 
 /// The allocator of `meta` as its trees have it.
-pub(super) fn rebuild(pager: &Pager, meta: &Meta) -> Result<Allocator> {
+fn rebuild(pager: &Pager, meta: &Meta) -> Result<Allocator> {
     let mut budget = meta.next_page;
     let (nodes, blobs) = walk_trees(pager, meta, &mut budget, &|_| true)?;
+    Allocator::rebuild(meta.next_page, used(nodes, &blobs))
+}
+
+/// Reads and checks every page of `meta` from the disk, which in a mirror
+/// also puts the right copy of each first, and returns its allocator.
+pub(super) fn read_all(pager: &Pager, meta: &Meta) -> Result<Allocator> {
+    let mut budget = meta.next_page;
+    let (nodes, blobs) = walk_trees(&Disk(pager), meta, &mut budget, &|_| true)?;
+    for b in &blobs {
+        blob::verify(pager, b, &mut budget)?;
+    }
+    match store::load(pager, meta.freelist, meta.next_page) {
+        Ok((alloc, _)) => Ok(alloc),
+        Err(_) => Allocator::rebuild(meta.next_page, used(nodes, &blobs)),
+    }
+}
+
+fn used(nodes: Vec<u64>, blobs: &[BlobRef]) -> Vec<(u64, u64)> {
     let mut used: Vec<(u64, u64)> = nodes.into_iter().map(|page| (page, 1)).collect();
     used.extend(
         blobs
             .iter()
             .flat_map(|b| b.extents.iter().map(|e| (e.start, e.pages))),
     );
-    Allocator::rebuild(meta.next_page, used)
+    used
 }
 
 /// Walks the catalog and every table through the nodes `descend` lets in,
 /// returning their pages and the blobs their leaves hold.
 fn walk_trees(
-    pager: &Pager,
+    src: &impl btree::Source,
     meta: &Meta,
     budget: &mut u64,
     descend: &dyn Fn(&NodePtr) -> bool,
 ) -> Result<(Vec<u64>, Vec<BlobRef>)> {
     let (mut nodes, mut roots, mut blobs) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(catalog) = meta.catalog {
-        btree::walk(pager, catalog, budget, descend, &mut |ptr, node| {
+        btree::walk(src, catalog, budget, descend, &mut |ptr, node| {
             nodes.push(ptr.page);
             if let Node::Leaf(leaf) = node {
                 for (_, value) in leaf.entries() {
@@ -207,7 +266,7 @@ fn walk_trees(
         })?;
     }
     for root in roots {
-        btree::walk(pager, root, budget, descend, &mut |ptr, node| {
+        btree::walk(src, root, budget, descend, &mut |ptr, node| {
             nodes.push(ptr.page);
             if let Node::Leaf(leaf) = node {
                 for (_, value) in leaf.entries() {

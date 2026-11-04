@@ -191,3 +191,18 @@ fn poison_wakes_every_writer() {
         assert!(waiter.join().unwrap());
     }
 }
+
+/// Options no open can use are refused before the file is created.
+#[test]
+fn bad_options_leave_no_file() {
+    let path = std::env::temp_dir().join(format!("tachyon-bad-{:x}.db", rand::random::<u64>()));
+    let options = Options {
+        page_size: rand::random_range(4097..8192),
+        ..Options::default()
+    };
+    assert!(matches!(
+        Db::open(&path, options),
+        Err(Error::InvalidOptions(_))
+    ));
+    assert!(!path.exists());
+}

@@ -91,11 +91,14 @@ fn streams_and_reuses_space() {
     tx.commit().unwrap();
     db.check_integrity().unwrap();
 
-    // A freed blob's pages are reused instead of growing the file.
+    // A freed blob's pages are reused instead of growing the file, once
+    // another commit has moved the older meta slot past them.
     let size = std::fs::metadata(&path).unwrap().len();
     let tx = db.begin_write().unwrap();
     assert!(tx.table::<u64, [u8]>("blobs").unwrap().remove(1).unwrap());
     tx.commit().unwrap();
+    db.write(|tx| tx.table::<u64, [u8]>("blobs")?.insert(4, [0; 8]).map(drop))
+        .unwrap();
     write_blob(&db, 3, &data);
     assert!(std::fs::metadata(&path).unwrap().len() < size + 1_000_000);
     db.check_integrity().unwrap();
@@ -242,8 +245,8 @@ fn scans_leave_blobs_unread() {
     for _ in 0..3 {
         write_blob(&db, 0, &other);
     }
-    assert!(refs[0].value_bytes().unwrap() == value);
-    assert!(refs[0].clone().value().unwrap() == value);
+    assert_eq!(refs[0].value_bytes().unwrap(), value);
+    assert_eq!(refs[0].clone().value().unwrap(), value);
 }
 
 /// A `Ref` from a write transaction can see what no snapshot covers, so it
@@ -258,7 +261,7 @@ fn a_ref_outlives_the_transaction_that_wrote_its_blob() {
     let held = table.get_ref(1).unwrap().unwrap();
     tx.abort();
     write_blob(&db, 2, &large_value());
-    assert!(held.value_bytes().unwrap() == value);
+    assert_eq!(held.value_bytes().unwrap(), value);
 }
 
 /// A clean close spares the next open the last commit's blobs, in the same
@@ -288,7 +291,7 @@ fn reopening_after_a_clean_close_reads_no_blobs() {
         // Closing without a commit writes nothing, so this holds from now on.
         let settled = mem.to_bytes();
         assert!(opened(mem.clone()) < 1 << 20);
-        assert!(mem.to_bytes() == settled);
+        assert_eq!(mem.to_bytes(), settled);
     }
 }
 
@@ -320,5 +323,77 @@ fn large_inserts_match_streamed_ones() {
             rx.table::<u64, str>("text").unwrap().get(1).unwrap(),
             Some(text)
         );
+    }
+}
+
+/// A crash that rolls a commit back hands its transaction id and pages out
+/// again, so a lost write can leave a page of the rolled-back blob where the
+/// new one's belongs. A stream refuses it as a whole read does, or under a
+/// mirror takes the other copy.
+#[test]
+fn a_rolled_back_blob_page_is_never_streamed() {
+    const PAGE: usize = 4096;
+    let mirrored = rand::random();
+    let options = Options {
+        protection: if mirrored {
+            Protection::Mirror
+        } else {
+            Protection::None
+        },
+        ..Options::default()
+    };
+    let random_blob = || {
+        let mut data = vec![0; 300_000];
+        rand::fill(&mut data[..]);
+        data
+    };
+    let insert = |db: &Db, key: u64, value: &[u8]| {
+        db.write(|tx| tx.table::<u64, [u8]>("blobs")?.insert(key, value).map(drop))
+            .unwrap();
+    };
+    let (old, new) = (random_blob(), random_blob());
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    insert(&db, 0, b"first");
+    let committed = mem.to_bytes();
+    insert(&db, 1, &old);
+    let mut rolled_back = mem.to_bytes();
+    drop(db);
+    // Killed before its meta landed, in both copies under a mirror.
+    for base in if mirrored { vec![0, 256] } else { vec![0] } {
+        let metas = (base + 1) * PAGE..(base + 5) * PAGE;
+        rolled_back[metas.clone()].copy_from_slice(&committed[metas]);
+    }
+
+    let disk = Memory::from_bytes(rolled_back.clone());
+    let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+    insert(&db, 1, &new);
+    drop(db);
+    let mut image = disk.to_bytes();
+    let holds = |page: &[u8], bytes: &[u8]| page.windows(bytes.len()).any(|w| w == bytes);
+    // The first copy, under a mirror, comes first.
+    let page = loop {
+        let o = rand::random_range(0..new.len() - 32);
+        if let Some(page) = image.chunks(PAGE).position(|p| holds(p, &new[o..o + 32])) {
+            let before = &rolled_back[page * PAGE..][..PAGE];
+            assert!(holds(before, &old[o..o + 32]), "pages reused differently");
+            break page;
+        }
+    };
+    let lost = page * PAGE..(page + 1) * PAGE;
+    image[lost.clone()].copy_from_slice(&rolled_back[lost]);
+
+    let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
+    let rx = db.begin_read();
+    let table = rx.table::<u64, [u8]>("blobs").unwrap();
+    let mut streamed = Vec::new();
+    let read = table.reader(1).unwrap().unwrap().read_to_end(&mut streamed);
+    if mirrored {
+        read.unwrap();
+        assert_eq!(streamed, new);
+        assert_eq!(table.get(1).unwrap().unwrap(), new);
+    } else {
+        assert!(read.is_err());
+        assert!(table.get(1).is_err());
     }
 }

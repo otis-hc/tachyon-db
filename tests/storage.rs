@@ -144,7 +144,7 @@ fn open_leaves_foreign_files_alone() {
     for options in std::iter::once(Options::default()).chain(keyed) {
         let mem = Memory::from_bytes(bytes.clone());
         assert!(Db::open_with(mem.clone(), options).is_err());
-        assert!(mem.to_bytes() == bytes);
+        assert_eq!(mem.to_bytes(), bytes);
     }
 }
 
@@ -186,7 +186,7 @@ fn a_file_shrinks_after_a_delete() {
     small(2);
     let full = std::fs::metadata(&path).unwrap().len();
     db.write(|tx| tx.open(BLOBS)?.remove(1).map(drop)).unwrap();
-    (3..7).for_each(small);
+    (3..8).for_each(small);
     assert!(std::fs::metadata(&path).unwrap().len() < full >> 1);
     db.check_integrity().unwrap();
     drop(db);
@@ -195,4 +195,166 @@ fn a_file_shrinks_after_a_delete() {
         .check_integrity()
         .unwrap();
     std::fs::remove_file(&path).unwrap();
+}
+
+fn random_options() -> Options {
+    let encryption = Provider::ALL
+        .get(rand::random_range(0..2 * Provider::ALL.len().max(1)))
+        .map(|&provider| Encryption::new(EncryptionKey::new(rand::random()), provider));
+    Options {
+        protection: if rand::random() {
+            Protection::None
+        } else {
+            Protection::Ecc
+        },
+        encryption,
+        ..Options::default()
+    }
+}
+
+fn blob_value() -> Vec<u8> {
+    let mut value = vec![0; rand::random_range(5_000..200_000)];
+    rand::fill(&mut value[..]);
+    value
+}
+
+/// Fills rows and blobs, the blobs going last so they hold the end of the file.
+fn fill(db: &Db) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    let mut model = std::collections::BTreeMap::new();
+    for chunk in 0..20u64 {
+        db.write(|tx| {
+            let mut rows = tx.open(ROWS)?;
+            for key in chunk * 2000..(chunk + 1) * 2000 {
+                let value = value();
+                rows.insert(key, &value)?;
+                model.insert(key, value);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    db.write(|tx| {
+        let mut blobs = tx.open(BLOBS)?;
+        for key in 0..60 {
+            blobs.insert(key, blob_value())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    model
+}
+
+fn rows(db: &Db) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    db.read(|rx| rx.open(ROWS)?.iter().collect()).unwrap()
+}
+
+/// Within a quarter of the live pages, plus the slack a trim leaves.
+fn assert_tight(db: &Db) {
+    let stats = db.stats().unwrap();
+    let live = stats.file_bytes - stats.free_bytes;
+    assert!(
+        stats.file_bytes <= live + (live >> 2) + (2 << 20),
+        "{} bytes for {live} live",
+        stats.file_bytes
+    );
+}
+
+/// Deleting most of a file and then writing on, as a delete-heavy workload
+/// does, brings the file back near its live size.
+#[test]
+fn a_delete_heavy_file_shrinks_as_it_commits() {
+    let db = Db::open_with(Memory::new(), random_options()).unwrap();
+    let mut model = fill(&db);
+    let mut keys: Vec<u64> = model.keys().copied().collect();
+    for i in (1..keys.len()).rev() {
+        keys.swap(i, rand::random_range(0..=i));
+    }
+    let (gone, kept) = keys.split_at(keys.len() - keys.len().div_ceil(10));
+    for chunk in gone.chunks(2000) {
+        db.write(|tx| {
+            let mut rows = tx.open(ROWS)?;
+            for key in chunk {
+                rows.remove(key)?;
+                model.remove(key);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    db.write(|tx| {
+        tx.open(BLOBS)?
+            .retain(|key, _| key.is_multiple_of(10))
+            .map(drop)
+    })
+    .unwrap();
+    for _ in 0..100 {
+        let key = *rand::seq::IndexedRandom::choose(kept, &mut rand::rng()).unwrap();
+        let value = value();
+        db.write(|tx| tx.open(ROWS)?.insert(key, &value).map(drop))
+            .unwrap();
+        model.insert(key, value);
+    }
+    assert_tight(&db);
+    assert_eq!(rows(&db), model);
+    db.check_integrity().unwrap();
+}
+
+/// `compact` shrinks a file with no commits to follow, and leaves a reader's
+/// snapshot as it was, pages and all, until the reader is done.
+#[test]
+fn compact_shrinks_what_no_commit_will() {
+    let mem = Memory::new();
+    let options = random_options();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let model = fill(&db);
+    let snapshot = db.begin_read();
+    let blobs: Vec<(u64, Vec<u8>)> = snapshot
+        .open(BLOBS)
+        .unwrap()
+        .iter()
+        .map(Result::unwrap)
+        .collect();
+    db.write(|tx| {
+        tx.open(BLOBS)?.retain(|key, _| key.is_multiple_of(10))?;
+        tx.open(ROWS)?.remove_range(1000..).map(drop)
+    })
+    .unwrap();
+    db.compact().unwrap();
+    let held: Vec<(u64, Vec<u8>)> = snapshot
+        .open(BLOBS)
+        .unwrap()
+        .iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(held, blobs);
+    assert_eq!(
+        snapshot
+            .open(ROWS)
+            .unwrap()
+            .iter()
+            .map(Result::unwrap)
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        model
+    );
+    drop(snapshot);
+
+    db.compact().unwrap();
+    assert_tight(&db);
+    let kept: std::collections::BTreeMap<u64, Vec<u8>> =
+        model.into_iter().filter(|&(key, _)| key < 1000).collect();
+    assert_eq!(rows(&db), kept);
+    db.check_integrity().unwrap();
+    drop(db);
+    let db = Db::open_with(mem, options).unwrap();
+    assert_eq!(db.recovery(), None);
+    assert_eq!(rows(&db), kept);
+    let blobs: Vec<(u64, Vec<u8>)> = blobs
+        .into_iter()
+        .filter(|(key, _)| key.is_multiple_of(10))
+        .collect();
+    assert_eq!(
+        db.read(|rx| rx.open(BLOBS)?.iter().collect::<Result<Vec<_>, _>>())
+            .unwrap(),
+        blobs
+    );
 }

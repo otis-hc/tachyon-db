@@ -102,11 +102,19 @@ impl WriteSet {
     }
 
     /// Makes `ptr` writable in this transaction, copying it to a new page.
-    fn cow(&mut self, pager: &Pager, ptr: NodePtr) -> Result<NodePtr> {
+    pub(super) fn cow(&mut self, pager: &Pager, ptr: NodePtr) -> Result<NodePtr> {
         if ptr.txn == self.txn {
             return Ok(ptr);
         }
         let node = pager.node(&ptr)?;
+        self.cow_loaded(ptr, node)
+    }
+
+    /// [`cow`](Self::cow) for a node already read.
+    pub(super) fn cow_loaded(&mut self, ptr: NodePtr, node: Arc<Node>) -> Result<NodePtr> {
+        if ptr.txn == self.txn {
+            return Ok(ptr);
+        }
         self.alloc.free_later(self.txn, ptr.page, 1)?;
         let page = self.alloc.alloc(1)?;
         self.dirty.insert(page, node);
@@ -128,11 +136,11 @@ impl WriteSet {
         }
     }
 
-    fn take(&mut self, page: u64) -> Result<Arc<Node>> {
+    pub(super) fn take(&mut self, page: u64) -> Result<Arc<Node>> {
         self.dirty.remove(&page).ok_or_else(missing)
     }
 
-    fn put(&mut self, page: u64, node: Arc<Node>) {
+    pub(super) fn put(&mut self, page: u64, node: Arc<Node>) {
         self.dirty.insert(page, node);
     }
 }

@@ -5,11 +5,10 @@
 //! `1 | BlobRef` points at a blob:
 //!
 //! ```text
-//! len u64 | crc32c u32 | txn u64 | count u16 | (start page u64, pages u32) * count
+//! len u64 | id u64 | txn u64 | count u16 | (start page u64, pages u32) * count
 //! ```
 //!
-//! In an encrypted file the top bit of `len` is set, and a random 16-byte id
-//! takes the CRC's place.
+//! In an encrypted file the top bit of `len` is set, and the id takes 16 bytes.
 //!
 //! Blob pages are written ahead of the commit, outside the checksum chain of
 //! the tree. The reference's `txn` is what lets recovery find and check the
@@ -19,10 +18,10 @@
 //! starts. In an encrypted file that's a tag: the page holds `page size - 16`
 //! bytes, sealed under a key derived from the blob's id, with the page's index
 //! in the blob as the nonce, so pages can't move within a blob or between blobs.
-//! In a plain file it's a CRC32C over the page and its place, which is the
-//! blob's transaction, first page and the page's index. The reference's CRC32C
-//! covers those checks in order, which a full read and recovery compare too:
-//! transaction ids repeat after a rollback, so a stale page can pass its own.
+//! In a plain file it's a CRC32C over the blob's id, the page's index and the
+//! page. Ids are random, because transaction ids and pages repeat after a
+//! rollback: a page left by a blob that was rolled back must fail its check,
+//! which also lets a mirror's other copy take its place.
 
 mod reader;
 mod writer;
@@ -30,7 +29,11 @@ mod writer;
 pub use reader::BlobReader;
 pub(crate) use writer::ExtentWriter;
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    hash::{BuildHasher, RandomState},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     Error, Result,
@@ -39,7 +42,7 @@ use crate::{
     checksum,
     crypto::{self, TAG_LEN, Tag, Wiped},
     num::{add, mul, overflow, to_u64, to_usize},
-    pager::{BLOB_CRC_LEN, Check, Pager, meta::FIRST_DATA_PAGE},
+    pager::{BLOB_CRC_LEN, Pager, meta::FIRST_DATA_PAGE},
 };
 
 pub(crate) const INLINE: u8 = 0;
@@ -58,11 +61,31 @@ pub(crate) struct Extent {
     pub(crate) pages: u64,
 }
 
+/// What ties a blob's pages to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlobId {
+    Plain(u64),
+    /// Derives the key that seals the pages.
+    Sealed(Tag),
+}
+
+impl BlobId {
+    /// A fresh id: random for an encrypted blob, and for a plain one unlike
+    /// any a process before a rollback could have picked, as the hasher's keys
+    /// are random per process.
+    pub(crate) fn new(pager: &Pager) -> Result<Self> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        Ok(match pager.crypt() {
+            Some(crypt) => Self::Sealed(crypt.random_id()?),
+            None => Self::Plain(RandomState::new().hash_one(COUNT.fetch_add(1, Ordering::Relaxed))),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BlobRef {
     pub(crate) len: u64,
-    /// The CRC32C of its pages' checks, or the id of an encrypted blob.
-    pub(crate) check: Check,
+    pub(crate) id: BlobId,
     /// The transaction that wrote it.
     pub(crate) txn: u64,
     pub(crate) extents: Vec<Extent>,
@@ -134,12 +157,12 @@ impl BlobRef {
             REF_HEADER.saturating_add(self.extents.len().saturating_mul(EXTENT_LEN)),
         );
         out.put_u8(BLOB);
-        match self.check {
-            Check::Crc(crc) => {
+        match self.id {
+            BlobId::Plain(id) => {
                 out.put_u64(self.len);
-                out.put_u32(crc);
+                out.put_u64(id);
             }
-            Check::Tag(id) => {
+            BlobId::Sealed(id) => {
                 out.put_u64(self.len | SEALED);
                 out.extend_from_slice(&id);
             }
@@ -159,11 +182,10 @@ impl BlobRef {
         let mut r = Reader::new(body);
         let raw_len = r.u64()?;
         let len = raw_len & !SEALED;
-        let check = if raw_len & SEALED != 0 {
-            let id: Tag = r.take(TAG_LEN)?.try_into().map_err(|_| overflow())?;
-            Check::Tag(id)
+        let id = if raw_len & SEALED != 0 {
+            BlobId::Sealed(r.take(TAG_LEN)?.try_into().map_err(|_| overflow())?)
         } else {
-            Check::Crc(r.u32()?)
+            BlobId::Plain(r.u64()?)
         };
         let (txn, count) = (r.u64()?, r.u16()?);
         let extents = (0..count)
@@ -183,7 +205,7 @@ impl BlobRef {
         }
         Ok(Self {
             len,
-            check,
+            id,
             txn,
             extents,
         })
@@ -201,48 +223,28 @@ impl BlobRef {
         }
         Ok(())
     }
-
-    /// What ties a plain blob's pages to it, from its transaction and first page.
-    fn page_seed(&self, txn: u64) -> u32 {
-        page_seed(txn, self.extents.first().map_or(0, |e| e.start))
-    }
 }
 
-fn page_seed(txn: u64, first_page: u64) -> u32 {
-    checksum::update(
-        checksum::crc32c(&txn.to_le_bytes()),
-        &first_page.to_le_bytes(),
-    )
-}
-
-fn page_crc(seed: u32, index: u64, body: &[u8]) -> u32 {
-    checksum::update(checksum::update(seed, &index.to_le_bytes()), body)
+fn page_crc(id: u64, index: u64, body: &[u8]) -> u32 {
+    let place = checksum::update(checksum::crc32c(&id.to_le_bytes()), &index.to_le_bytes());
+    checksum::update(place, body)
 }
 
 /// Appends `plain`, cut into `payload`-sized pieces, as whole plain pages that
-/// end in their checks, which it adds to `whole`; `first` is the first piece's
-/// index in the blob.
-fn seal_crc_pages(seed: u32, first: u64, plain: &[u8], payload: usize, whole: &mut u32) -> Vec<u8> {
+/// end in their checks; `first` is the first piece's index in the blob.
+fn seal_crc_pages(id: u64, first: u64, plain: &[u8], payload: usize) -> Vec<u8> {
     let pages = plain.len().div_ceil(payload.max(1));
     let mut out = Vec::with_capacity(pages.saturating_mul(payload.saturating_add(BLOB_CRC_LEN)));
     for (index, piece) in (first..).zip(plain.chunks(payload.max(1))) {
         out.extend_from_slice(piece);
-        let crc = page_crc(seed, index, piece).to_le_bytes();
-        out.extend_from_slice(&crc);
-        *whole = checksum::update(*whole, &crc);
+        out.extend_from_slice(&page_crc(id, index, piece).to_le_bytes());
     }
     out
 }
 
 /// Checks whole plain pages and closes the gaps their checks leave, shrinking
-/// `pages` to the bytes they hold; adds the checks to `whole`.
-fn open_crc_pages(
-    seed: u32,
-    first: u64,
-    pages: &mut Vec<u8>,
-    page_size: usize,
-    whole: &mut u32,
-) -> Result<()> {
+/// `pages` to the bytes they hold.
+fn open_crc_pages(id: u64, first: u64, pages: &mut Vec<u8>, page_size: usize) -> Result<()> {
     let payload = page_size.saturating_sub(BLOB_CRC_LEN);
     let (mut start, mut kept, mut index) = (0, 0, first);
     while start < pages.len() {
@@ -251,10 +253,9 @@ fn open_crc_pages(
             .get(start..end)
             .ok_or(Error::Corruption("short blob page"))?;
         let (body, stored) = page.split_at(payload);
-        if stored != page_crc(seed, index, body).to_le_bytes() {
+        if stored != page_crc(id, index, body).to_le_bytes() {
             return Err(Error::Corruption("blob page checksum mismatch"));
         }
-        *whole = checksum::update(*whole, stored);
         pages.copy_within(start..start.saturating_add(payload), kept);
         kept = kept.saturating_add(payload);
         start = end;
@@ -265,14 +266,12 @@ fn open_crc_pages(
 }
 
 /// Reads and checks contiguous pages of a blob from its page `first`, at most
-/// a batch, leaving what they hold in `out` and adding a plain blob's page
-/// checks to `whole`.
+/// a batch, leaving what they hold in `out`.
 pub(crate) fn load_pages(
     pager: &Pager,
     blob: &BlobRef,
     first: u64,
     out: &mut Vec<u8>,
-    whole: &mut u32,
 ) -> Result<()> {
     let mut skip = first;
     for e in &blob.extents {
@@ -282,20 +281,12 @@ pub(crate) fn load_pages(
         }
         let run = e.pages.saturating_sub(skip).min(to_u64(BATCH_PAGES));
         out.resize(to_usize(mul(run, to_u64(pager.page_size()))?)?, 0);
-        let before = *whole;
         return pager.read_verified(add(e.start, skip)?, out, |pages| {
-            *whole = before;
-            match (blob.check, pager.crypt()) {
-                (Check::Tag(id), Some(crypt)) => {
+            match (blob.id, pager.crypt()) {
+                (BlobId::Sealed(id), Some(crypt)) => {
                     crypto::open_blob_pages(&*crypt.blob_key(&id)?, first, pages, pager.page_size())
                 }
-                (Check::Crc(_), None) => open_crc_pages(
-                    blob.page_seed(blob.txn),
-                    first,
-                    pages,
-                    pager.page_size(),
-                    whole,
-                ),
+                (BlobId::Plain(id), None) => open_crc_pages(id, first, pages, pager.page_size()),
                 _ => Err(Error::Corruption("blob of the wrong kind")),
             }
         });
@@ -303,24 +294,23 @@ pub(crate) fn load_pages(
     Err(Error::Corruption("blob longer than its extents"))
 }
 
-/// Hands every batch of a blob's bytes to `f`, in order, then checks the
-/// whole of a plain blob.
-fn for_each_batch(pager: &Pager, blob: &BlobRef, mut f: impl FnMut(&[u8])) -> Result<()> {
+/// Hands every batch of a blob's bytes to `f`, in order.
+pub(crate) fn for_each_batch(
+    pager: &Pager,
+    blob: &BlobRef,
+    mut f: impl FnMut(&[u8]),
+) -> Result<()> {
     let mut left = blob.len;
     let mut page = 0;
-    let mut crc = 0;
     let mut batch = Wiped::default();
     while left > 0 {
-        load_pages(pager, blob, page, &mut batch, &mut crc)?;
+        load_pages(pager, blob, page, &mut batch)?;
         let bytes = to_u64(batch.len()).min(left);
         let held = batch.get(..to_usize(bytes)?).ok_or_else(overflow)?;
         f(held);
         left = left.saturating_sub(bytes);
         let run = batch.len().div_ceil(pager.blob_payload().max(1));
         page = add(page, to_u64(run))?;
-    }
-    if matches!(blob.check, Check::Crc(whole) if whole != crc) {
-        return Err(Error::Corruption("blob checksum mismatch"));
     }
     Ok(())
 }

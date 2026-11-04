@@ -1,7 +1,7 @@
 //! Repairing what the storage damages, between the pager and the backend.
 //!
 //! Above this layer a page is just smaller. Below it, a page is
-//! `payload | crc32c | padding | parity`, read as a matrix of `stripes` columns
+//! `payload | crc | padding | parity`, read as a matrix of `stripes` columns
 //! and [`CODEWORD`] rows: each column is one Reed-Solomon codeword, so damage
 //! that's contiguous on disk spreads over all of them.
 //!
@@ -29,10 +29,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{IoBackend, PageWrite};
+use super::{IoBackend, PageWrite, read_retrying};
 use crate::{
     Protection,
-    checksum::{crc32c, update},
+    checksum::update_iso_hdlc,
     ecc::{self, CODEWORD, MESSAGE},
     num::{to_u64, usize_from},
     pager::meta::{FIRST_DATA_PAGE, Header},
@@ -77,8 +77,10 @@ pub(crate) fn stored_pages(protection: Protection, pages: &[u64]) -> Vec<u64> {
     stored
 }
 
+/// Under another polynomial than the pager's CRC32C over the same bytes, so
+/// damage must defeat both.
 fn block_crc(page: u64, payload: &[u8]) -> u32 {
-    update(crc32c(payload), &page.to_le_bytes())
+    update_iso_hdlc(update_iso_hdlc(0, payload), &page.to_le_bytes())
 }
 
 /// A backend, with [`Protection`] applied to everything but page 0, which the
@@ -369,6 +371,50 @@ impl Protected {
                 } else if first_good && first != second && page >= FIRST_DATA_PAGE {
                     self.write_back(copy, &first);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes every copy of the `(start, pages)` runs back as it's stored, a
+    /// copy that can't be read taking the other's bytes.
+    ///
+    /// After a failed sync, Linux keeps pages that never reached the disk in
+    /// its cache, marked clean: they read back as written, and no later sync
+    /// writes them. Writing them again is what makes the next sync cover them.
+    pub(crate) fn rewrite(&self, runs: &[(u64, u64)]) -> io::Result<()> {
+        for &(start, pages) in runs {
+            for page in start..start.saturating_add(pages) {
+                let placed = self.place(page);
+                let mut copies = vec![self.offset_of(placed)?];
+                if self.header.protection == Protection::Mirror {
+                    copies.push(self.offset_of(placed | COPY_BIT)?);
+                }
+                let mut held = Vec::with_capacity(copies.len());
+                let mut failure = None;
+                for &offset in &copies {
+                    let mut block = vec![0; self.page_size];
+                    match read_retrying(&*self.backend, offset, &mut block) {
+                        Ok(()) => held.push(Some(block)),
+                        Err(e) => {
+                            held.push(None);
+                            failure = Some(e);
+                        }
+                    }
+                }
+                let readable = held.iter().flatten().next().cloned();
+                let Some(readable) = readable else {
+                    return Err(failure.unwrap_or_else(|| io::Error::other("no copy to rewrite")));
+                };
+                let writes = copies
+                    .into_iter()
+                    .zip(held)
+                    .map(|(offset, block)| PageWrite {
+                        offset,
+                        data: block.unwrap_or_else(|| readable.clone()),
+                    })
+                    .collect();
+                self.backend.write_batch(writes)?;
             }
         }
         Ok(())

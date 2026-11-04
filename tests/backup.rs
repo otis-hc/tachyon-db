@@ -253,18 +253,21 @@ fn files_appear_whole_and_never_replace_anything() {
 
     let db = Db::open(&source, options.clone()).unwrap();
     put(&db, 1, &value);
-    // Crashed backups left these under the names this process tries first.
+    // Crashed backups left these under the names this process tries first,
+    // beside one that another backup still has open.
     let crashed: Vec<PathBuf> = (0..8)
         .map(|attempt| backup.with_added_extension(format!("{}-{attempt}.tmp", process::id())))
         .collect();
     for path in &crashed {
         fs::write(path, b"left by a crash").unwrap();
     }
+    let running = &crashed[rand::random_range(0..crashed.len())];
+    let held = fs::File::open(running).unwrap();
+    held.try_lock().unwrap();
     db.backup_to(&backup, BackupMode::AsStored).unwrap();
-    assert_eq!(leftovers(&backup).len(), crashed.len());
-    for path in crashed {
-        fs::remove_file(path).unwrap();
-    }
+    assert_eq!(leftovers(&backup), std::slice::from_ref(running));
+    drop(held);
+    fs::remove_file(running).unwrap();
 
     let live = db.backup_to(&source, BackupMode::AsStored).unwrap_err();
     assert!(matches!(&live, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));

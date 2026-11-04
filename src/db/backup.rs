@@ -26,7 +26,6 @@ use super::Db;
 use crate::io::Posix;
 use crate::{
     Durability, Error, Options, Result,
-    alloc::store,
     io::{IoBackend, PageWrite, Protected, whole_pages},
     num::{add, to_u64},
     pager::{
@@ -56,8 +55,9 @@ impl Db {
     /// in constant memory. Commits made meanwhile aren't included.
     ///
     /// Free pages are zeroed, so deleted rows stay behind, though those short of
-    /// the last page in use still take up room in the backup. Stored pages are copied without being checked:
-    /// [`restore_with`](Self::restore_with) is what verifies them. The backup
+    /// the last page in use still take up room in the backup. Every page is
+    /// checked first, as [`check_integrity`](Self::check_integrity) would, so
+    /// damage fails the backup instead of reaching it. The backup
     /// keeps the file from reusing pages while it runs, so a slow `out` behind
     /// a busy writer grows the file.
     ///
@@ -83,9 +83,9 @@ impl Db {
     /// ```
     ///
     /// # Errors
-    /// Fails if `out` or the backend does, or with [`Error::Corruption`] if
-    /// neither the free list nor the trees load. `out` may have received part
-    /// of a backup.
+    /// Fails if `out` or the backend does, or with [`Error::Corruption`] for
+    /// damage [`Protection`](crate::Protection) can't repair. `out` may have
+    /// received part of a backup.
     pub fn backup(&self, out: impl Write, mode: BackupMode) -> Result<()> {
         if self.leaves_as_plaintext(mode) {
             let plain = Self::in_memory(self.plain_options())?;
@@ -103,8 +103,8 @@ impl Db {
     /// that no other attempt uses. With [`BackupMode::Plaintext`], that holds
     /// decrypted data until it's renamed. On Unix only the owner can read it,
     /// whatever the database's own mode. A failed backup removes its temporary
-    /// file. A crash can leave it, for you to delete, but it never blocks
-    /// another backup.
+    /// file. A crash can leave it, and the next backup or restore to `path`
+    /// removes it, leaving alone any that another attempt still has open.
     ///
     /// # Errors
     /// Fails as [`backup`](Self::backup) does, and with
@@ -112,11 +112,10 @@ impl Db {
     /// replaces a file, which might be the live database.
     #[cfg(any(unix, windows))]
     pub fn backup_to(&self, path: impl AsRef<Path>, mode: BackupMode) -> Result<()> {
-        write_new_file(path.as_ref(), |tmp| {
+        write_new_file(path.as_ref(), |mut file| {
             if self.leaves_as_plaintext(mode) {
-                self.copy_to(&Self::open(tmp, self.plain_options())?)
+                self.copy_to(&Self::open_with(Posix::locked(file), self.plain_options())?)
             } else {
-                let mut file = fs::OpenOptions::new().write(true).open(tmp)?;
                 self.write_image(&mut file)?;
                 Ok(file.sync_all()?)
             }
@@ -146,8 +145,8 @@ impl Db {
     #[cfg(any(unix, windows))]
     pub fn restore(backup: impl Read, path: impl AsRef<Path>, options: Options) -> Result<Self> {
         let path = path.as_ref();
-        write_new_file(path, |tmp| {
-            Self::restore_with(backup, Posix::open(tmp)?, options.clone()).map(drop)
+        write_new_file(path, |file| {
+            Self::restore_with(backup, Posix::locked(file), options.clone()).map(drop)
         })?;
         Self::open(path, options)
     }
@@ -225,10 +224,9 @@ impl Db {
         let rx = self.begin_read();
         let pager = &self.inner.pager;
         let meta = rx.snapshot().published.meta;
-        let alloc = match store::load(pager, meta.freelist, meta.next_page) {
-            Ok((alloc, _)) => alloc,
-            Err(_) => super::recovery::rebuild(pager, &meta)?,
-        };
+        // The copy below takes stored pages as they are, unchecked, and in a
+        // mirror the first copy of each, which this makes the right one.
+        let alloc = super::recovery::read_all(pager, &meta)?;
         let mut free: Vec<_> = alloc.unused().collect();
         free.sort_unstable();
 
@@ -281,14 +279,16 @@ fn write_zeros(out: &mut impl Write, pager: &Pager, count: u64) -> Result<()> {
 }
 
 /// Has `fill` build a new file beside `path`, which gets that file only if
-/// `fill` succeeds.
+/// `fill` succeeds. The file is locked until `fill` drops it, which tells a
+/// later attempt that it's in use rather than left by a crash.
 #[cfg(any(unix, windows))]
-fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn write_new_file(path: &Path, fill: impl FnOnce(fs::File) -> Result<()>) -> Result<()> {
     if path.try_exists()? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
-    let tmp = create_tmp(path)?;
-    let result = fill(&tmp).and_then(|()| publish(&tmp, path));
+    remove_leftovers(path);
+    let (tmp, locked) = create_tmp(path)?;
+    let result = fill(locked).and_then(|()| publish(&tmp, path));
     if result.is_err() {
         drop(fs::remove_file(&tmp));
     }
@@ -298,17 +298,68 @@ fn write_new_file(path: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result
     Ok(())
 }
 
-/// Creates an empty file beside `path`, under a name of its own, so one that a
-/// crash left behind doesn't stand in the way. An existing file is never
-/// opened, as anyone who can write to the directory could have put it there.
+/// Best effort: removes the temporary files of `path` that crashed attempts
+/// left, which can hold decrypted data. Only names are removed, and a file is
+/// never written, so one planted here can't harm what it links to.
 #[cfg(any(unix, windows))]
-fn create_tmp(path: &Path) -> Result<PathBuf> {
+fn remove_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| is_tmp_of(name, n));
+        // Not following links, nor opening what could block, like a FIFO.
+        if !ours || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let leftover = entry.path();
+        if fs::File::open(&leftover).is_ok_and(|file| file.try_lock().is_ok()) {
+            drop(fs::remove_file(&leftover));
+        }
+    }
+}
+
+/// Whether `file` is named as [`create_tmp`] names those of `name`.
+#[cfg(any(unix, windows))]
+fn is_tmp_of(name: &str, file: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    file.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, attempt)| digits(pid) && digits(attempt))
+}
+
+/// Creates an empty file beside `path`, under a name of its own, so one that a
+/// crash left behind doesn't stand in the way, and locks it. An existing file
+/// is never opened, as anyone who can write to the directory could have put
+/// it there.
+#[cfg(any(unix, windows))]
+fn create_tmp(path: &Path) -> Result<(PathBuf, fs::File)> {
     static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
     for _ in 0..16 {
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_added_extension(format!("{}-{attempt}.tmp", process::id()));
         match create_private(&tmp) {
-            Ok(_) => return Ok(tmp),
+            Ok(file) => {
+                let locked = file.try_lock().map_err(io::Error::from);
+                if let Err(e) = locked {
+                    drop(fs::remove_file(&tmp));
+                    return Err(e.into());
+                }
+                return Ok((tmp, file));
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -319,7 +370,7 @@ fn create_tmp(path: &Path) -> Result<PathBuf> {
 #[cfg(any(unix, windows))]
 fn create_private(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
+    options.create_new(true).read(true).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)

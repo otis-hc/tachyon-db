@@ -5,12 +5,14 @@
 
 mod cursor;
 pub(crate) mod node;
+mod relocate;
 mod write;
 
 use std::sync::Arc;
 
 pub(crate) use cursor::{Cursor, Entry};
 pub(crate) use node::Node;
+pub(crate) use relocate::relocate;
 pub(crate) use write::{WriteSet, flush, insert, remove};
 
 use crate::{Error, Result, pager::NodePtr, pager::Pager, txn::Snapshot};
@@ -68,6 +70,19 @@ pub(crate) trait Source {
     /// A write transaction's change counter for a table; see [`Range`](crate::Range).
     fn table_generation(&self, _index: usize) -> Option<u64> {
         None
+    }
+}
+
+/// Reads past the page cache, which would hide damage on disk.
+pub(crate) struct Disk<'a>(pub(crate) &'a Pager);
+
+impl Source for Disk<'_> {
+    fn pager(&self) -> &Pager {
+        self.0
+    }
+
+    fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
+        Node::decode(self.0.read_checked(ptr)?).map(Arc::new)
     }
 }
 

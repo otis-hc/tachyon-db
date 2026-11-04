@@ -109,8 +109,10 @@ impl Change {
 pub(crate) struct Allocator {
     /// Start page to length.
     free: BTreeMap<u64, u64>,
-    /// `(length, start)` of every free extent, for best-fit allocation.
+    /// `(length, start)` of every free extent, for fitting allocations.
     by_len: BTreeSet<(u64, u64)>,
+    /// Pages in `free`.
+    free_pages: u64,
     /// Freeing transaction to the extents it freed.
     pending: BTreeMap<u64, Vec<(u64, u64)>>,
     next_page: u64,
@@ -127,6 +129,7 @@ impl Allocator {
         Self {
             free: BTreeMap::new(),
             by_len: BTreeSet::new(),
+            free_pages: 0,
             pending: BTreeMap::new(),
             next_page,
             log: Vec::new(),
@@ -139,9 +142,17 @@ impl Allocator {
         self.next_page
     }
 
-    /// Best fit, else extends the file.
+    /// The lowest-addressed extent that fits, else extends the file. Taking
+    /// the lowest moves live pages to the front as they're rewritten, so the
+    /// end of the file empties and can be cut off.
     pub(crate) fn alloc(&mut self, pages: u64) -> Result<u64> {
-        let Some(&(len, start)) = self.by_len.range((pages, 0)..).next() else {
+        let lowest = if pages == 1 {
+            self.free.iter().next().map(|(&start, &len)| (len, start))
+        } else {
+            let fits = self.by_len.range((pages, 0)..).copied();
+            fits.min_by_key(|&(_, start)| start)
+        };
+        let Some((len, start)) = lowest else {
             return self.alloc_tail(pages);
         };
         self.set_free(start, None);
@@ -149,6 +160,32 @@ impl Allocator {
             self.set_free(add(start, pages)?, Some(len.saturating_sub(pages)));
         }
         Ok(start)
+    }
+
+    /// Takes up to `pages` from the lowest free extent, if it starts below
+    /// `below`, without reaching past it. Returns where they start and how
+    /// many there are.
+    pub(crate) fn alloc_below(&mut self, pages: u64, below: u64) -> Result<Option<(u64, u64)>> {
+        let Some((&start, &len)) = self.free.iter().next() else {
+            return Ok(None);
+        };
+        let taken = len.min(pages).min(below.saturating_sub(start));
+        if taken == 0 {
+            return Ok(None);
+        }
+        self.set_free(start, None);
+        if len > taken {
+            self.set_free(add(start, taken)?, Some(len.saturating_sub(taken)));
+        }
+        Ok(Some((start, taken)))
+    }
+
+    /// Free pages below page `below`.
+    pub(crate) fn free_below(&self, below: u64) -> u64 {
+        self.free
+            .range(..below)
+            .map(|(&start, &len)| len.min(below.saturating_sub(start)))
+            .fold(0, u64::saturating_add)
     }
 
     pub(crate) fn alloc_tail(&mut self, pages: u64) -> Result<u64> {
@@ -244,6 +281,16 @@ impl Allocator {
             taken: ready,
         });
         result
+    }
+
+    /// The page a one-page [`alloc`](Self::alloc) would take, if it's free.
+    pub(crate) fn first_free(&self) -> Option<u64> {
+        self.free.keys().next().copied()
+    }
+
+    /// Pages free for reuse now.
+    pub(crate) const fn free_pages(&self) -> u64 {
+        self.free_pages
     }
 
     /// Every extent not in use: free and pending.
@@ -407,9 +454,11 @@ impl Allocator {
         };
         if let Some(old) = old {
             self.by_len.remove(&(old, start));
+            self.free_pages = self.free_pages.saturating_sub(old);
         }
         if let Some(len) = len {
             self.by_len.insert((len, start));
+            self.free_pages = self.free_pages.saturating_add(len);
         }
         old
     }
@@ -430,6 +479,7 @@ mod tests {
     fn state(alloc: &Allocator) -> State {
         let by_len: BTreeSet<_> = alloc.free.iter().map(|(&s, &l)| (l, s)).collect();
         assert_eq!(alloc.by_len, by_len);
+        assert_eq!(alloc.free_pages, alloc.free.values().sum());
         (alloc.free.clone(), alloc.pending.clone(), alloc.next_page)
     }
 

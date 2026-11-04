@@ -43,23 +43,25 @@ pub(crate) fn load(
 }
 
 /// Persists `alloc` on top of the chain at `head`, queueing the pages in
-/// `writes`; returns the new head and the pages of the whole chain.
+/// `writes`; returns the new head and the pages of the whole chain. With
+/// `rewrite`, the chain is replaced by a fresh snapshot, in the lowest pages.
 pub(crate) fn store(
     pager: &Pager,
     alloc: &mut Allocator,
     txn: u64,
-    head: Option<NodePtr>,
-    chain: &[u64],
+    (head, chain): (Option<NodePtr>, &[u64]),
+    rewrite: bool,
     writes: &mut Vec<PageWrite>,
 ) -> Result<(Option<NodePtr>, Vec<u64>)> {
     let room = pager.page_size().saturating_sub(HEADER);
     let pages_for = |bytes: usize| bytes.div_ceil(room).max(1);
-    if head.is_some() && alloc.log_len() == 0 {
+    let append = head.is_some() && !rewrite;
+    if append && alloc.log_len() == 0 {
         alloc.clear_log();
         return Ok((head, chain.to_vec()));
     }
     let (log, snapshot) = (pages_for(alloc.log_len()), pages_for(alloc.snapshot_len()));
-    if head.is_some()
+    if append
         && log < snapshot
         && chain.len().saturating_add(log) <= snapshot.saturating_mul(2).saturating_add(CHAIN_SLACK)
     {

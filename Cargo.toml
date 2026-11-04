@@ -30,7 +30,9 @@ rustcrypto = [
 ]
 
 [package.metadata.docs.rs]
-all-features = true
+# Not `all-features`: `aws-lc-rs-fips` hides `Provider::AwsLc` and needs Go to build.
+features = ["tokio", "glomar", "aws-lc-rs", "rustcrypto"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"], optional = true }
@@ -38,7 +40,7 @@ aes-gcm-siv = { version = "0.12", default-features = false, features = ["aes"], 
 aws-lc-rs = { version = "1", default-features = false, optional = true }
 ctr = { version = "0.10", features = ["zeroize"], optional = true }
 getrandom = { version = "0.4", optional = true }
-glomar = { version = "0.1", optional = true }
+glomar = { version = "0.2", optional = true }
 hkdf = { version = "0.13", optional = true }
 hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }

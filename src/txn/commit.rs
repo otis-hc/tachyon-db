@@ -3,15 +3,18 @@
 //! `db/recovery.rs`.
 //!
 //! Once a commit is durable the file gives back what lies past its last page
-//! in use, as far as the meta slot it didn't write allows.
+//! in use, as far as the meta slot it didn't write allows. While much of the
+//! file is free, a commit also moves some pages off its end; see
+//! `compact.rs`.
 
-use super::{WriteTxn, write::TxState};
+use super::{WriteTxn, compact, write::TxState};
 use crate::{
     Durability, Error, Result,
     alloc::store,
     btree,
     db::Inner,
-    pager::{Meta, meta::meta_pages},
+    num::to_u64,
+    pager::{Meta, Pager, meta::meta_pages},
 };
 
 /// Tail a commit leaves alone: the next ones would likely regrow it, and on
@@ -40,8 +43,31 @@ impl WriteTxn {
         if !st.ws.modified {
             return Ok(());
         }
-        Unfinished::new(&db).finish(write_commit(&db, st))
+        Unfinished::new(&db).finish(write_commit(&db, st, compact::NODES_PER_COMMIT))
     }
+
+    /// Commits a round of compaction many commits' worth in size, and commits
+    /// even with nothing left to move, as reclaiming pages freed earlier may
+    /// have shortened the file. Returns its pages after, and whether enough
+    /// was free to compact.
+    pub(crate) fn compact(mut self) -> Result<(u64, bool)> {
+        let db = std::sync::Arc::clone(&self.db);
+        let st = self.cell.get_mut();
+        st.check_failed()?;
+        let due = compact::tail(st, slack_pages(&db.pager)).is_some();
+        st.ws.modified = true;
+        let nodes = compact::NODES_PER_COMMIT.saturating_mul(compact::ROUND_COMMITS);
+        Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
+        let state = st.state.as_ref().ok_or(Error::Poisoned)?;
+        Ok((state.meta.next_page, due))
+    }
+}
+
+/// Free pages below which compaction isn't worth it: what a trim leaves.
+fn slack_pages(pager: &Pager) -> u64 {
+    TRIM_SLACK
+        .checked_div(to_u64(pager.page_size()))
+        .unwrap_or(0)
 }
 
 /// Poisons the database if dropped before [`finish`](Self::finish) sees
@@ -70,10 +96,15 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
+/// Writes the commit, compacting up to `nodes` nodes first if it's due.
+fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<()> {
     let pager = &db.pager;
     let txn = st.ws.txn;
     let (mut writes, mut written) = (Vec::new(), Vec::new());
+    let tail = compact::tail(st, slack_pages(pager));
+    if let Some(above) = tail {
+        compact::step(pager, st, above, nodes)?;
+    }
 
     for table in st.tables.iter_mut().filter(|t| t.changed && !t.deleted) {
         if let Some(root) = table.meta.root {
@@ -100,12 +131,13 @@ fn write_commit(db: &Inner, st: &mut TxState) -> Result<()> {
         .transpose()?;
 
     let state = st.state.as_mut().ok_or(Error::Poisoned)?;
+    let in_tail = tail.is_some_and(|above| state.freelist_pages.iter().any(|&p| p >= above));
     let (freelist, freelist_pages) = store::store(
         pager,
         &mut st.ws.alloc,
         txn,
-        state.stored_freelist(),
-        &state.freelist_pages,
+        (state.stored_freelist(), &state.freelist_pages),
+        in_tail,
         &mut writes,
     )?;
 

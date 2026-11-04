@@ -81,7 +81,7 @@ impl TxState {
         Ok(())
     }
 
-    fn position(&self, name: &str) -> Option<usize> {
+    pub(super) fn position(&self, name: &str) -> Option<usize> {
         self.tables
             .iter()
             .position(|t| !t.deleted && t.name == name)
@@ -96,7 +96,7 @@ impl TxState {
     }
 
     /// The table for a change, marked as changed.
-    fn change(&mut self, index: usize) -> Result<&mut OpenTable> {
+    pub(super) fn change(&mut self, index: usize) -> Result<&mut OpenTable> {
         self.table(index)?;
         let table = self
             .tables
@@ -105,6 +105,17 @@ impl TxState {
         table.changed = true;
         table.generation = table.generation.wrapping_add(1);
         Ok(table)
+    }
+
+    /// Takes in a table changed without a handle, as compaction changes them.
+    pub(super) fn adopt(&mut self, name: &str, meta: TableMeta) {
+        self.tables.push(OpenTable {
+            name: name.to_owned(),
+            meta,
+            changed: true,
+            deleted: false,
+            generation: 0,
+        });
     }
 
     /// Runs `f`, failing the transaction if it fails part-way.
@@ -129,11 +140,11 @@ impl WriteTxn {
     /// its uncommitted changes and hands it back.
     pub(crate) fn begin(db: &Arc<Inner>, mut state: WriterState) -> Result<Self> {
         // Pages freed by transaction N are unreachable from snapshot N on,
-        // but stay needed until N is durable: a crash falls back to the
-        // durable state.
+        // but stay needed while a meta slot may hold an older commit: open
+        // falls back to it if the newer one fails its checks.
         let reusable = db
             .oldest_reader()
-            .map_or(state.durable_txn, |r| r.min(state.durable_txn));
+            .map_or(state.oldest_slot_txn, |r| r.min(state.oldest_slot_txn));
         let ws = WriteSet::new(
             &db.pager,
             state.meta.txn.saturating_add(1),

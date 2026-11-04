@@ -37,6 +37,11 @@ impl Posix {
         })?;
         Ok(Self { file })
     }
+
+    /// Takes a file the caller has opened for reading and writing, and locked.
+    pub(crate) const fn locked(file: File) -> Self {
+        Self { file }
+    }
 }
 
 /// Makes a newly created file's directory entry durable.

@@ -11,7 +11,7 @@ use crate::{
 
 const MAGIC: [u8; 8] = *b"TACHYDB\0";
 const META_MAGIC: [u8; 8] = *b"TACHMETA";
-const FORMAT_VERSION: u32 = 7;
+const FORMAT_VERSION: u32 = 8;
 pub(crate) const HEADER_LEN: usize = 24;
 /// Where page 0 holds the header, in the first 4 KiB, which every page size
 /// has. A file is unusable without one, so one must survive. Each copy is an

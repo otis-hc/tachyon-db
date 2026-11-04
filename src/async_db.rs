@@ -88,17 +88,11 @@ impl AsyncDb {
     /// Panics outside a tokio runtime, or if `f` panics.
     pub async fn write<T, F>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&mut WriteTxn) -> Result<T> + Send + 'static,
+        F: FnOnce(&WriteTxn) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
         let db = self.db.clone();
-        run(move || {
-            let mut tx = db.begin_write()?;
-            let out = f(&mut tx)?;
-            tx.commit()?;
-            Ok(out)
-        })
-        .await
+        run(move || db.write(f)).await
     }
 
     /// Runs [`Db::sync`] on the blocking pool.
