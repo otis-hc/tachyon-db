@@ -1,8 +1,5 @@
 //! Concurrent transactions through `AsyncDb` on a tokio runtime.
 
-#![cfg(feature = "tokio")]
-#![allow(clippy::unwrap_used, reason = "tests report failure by panicking")]
-
 use tachyon_db::{AsyncDb, Db, Options};
 
 #[test]

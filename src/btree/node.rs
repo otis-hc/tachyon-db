@@ -556,9 +556,9 @@ impl Entries {
     }
 
     /// Replaces the value at `at`, returning the old one.
-    pub(crate) fn replace(&mut self, at: usize, value: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn replace(&mut self, at: usize, value: &[u8]) -> Result<Wiped<u8>> {
         let old = *self.slots.get(at).ok_or_else(corrupt)?;
-        let old_value = entry(&self.arena, old).1.to_vec();
+        let old_value = Wiped(entry(&self.arena, old).1.to_vec());
         let vlen = u16::try_from(value.len()).map_err(|_| overflow())?;
         let (key, old_lens) = {
             let (k, v) = entry(&self.arena, old);
@@ -585,7 +585,7 @@ impl Entries {
     }
 
     /// Removes the entry at `at`, returning its value.
-    pub(crate) fn remove(&mut self, at: usize) -> Result<Vec<u8>> {
+    pub(crate) fn remove(&mut self, at: usize) -> Result<Wiped<u8>> {
         if at >= self.slots.len() {
             return Err(corrupt());
         }
@@ -595,7 +595,7 @@ impl Entries {
             .live
             .saturating_sub(key.len().saturating_add(value.len()));
         self.lens = self.lens.saturating_sub(lens_size(key, value));
-        Ok(value.to_vec())
+        Ok(Wiped(value.to_vec()))
     }
 
     fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Slot> {

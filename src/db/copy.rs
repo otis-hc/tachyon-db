@@ -10,6 +10,7 @@ use crate::{
     blob::{self, ExtentWriter, Stored},
     btree::{Cursor, Entry},
     catalog::TableMeta,
+    crypto::Wiped,
     num::to_u64,
     txn::Snapshot,
 };
@@ -22,9 +23,8 @@ impl Db {
     /// Copies the latest committed state into `target`, an empty database,
     /// with its pages packed full.
     ///
-    /// Files give back free space at their end by themselves. To reclaim the
-    /// holes before the last page in use, copy to a new file and replace the
-    /// old one with it.
+    /// Commits and [`compact`](Self::compact) shrink a file in place; a copy
+    /// also packs every page full, so a new file can replace the old one.
     /// `target`'s options apply, so this is also how to encrypt or decrypt a
     /// database, change its key, or change its page size. Writers can keep
     /// committing to `self` in the meantime, but those commits aren't copied.
@@ -85,7 +85,7 @@ impl Db {
     }
 }
 
-/// Copies one table and returns the bytes it copied.
+/// Copies one entry and returns the bytes it copied.
 fn copy_entry(snapshot: &Snapshot, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u64> {
     let value = entry.value();
     tx.check_key(entry.key())?;
@@ -105,7 +105,7 @@ fn copy_entry(snapshot: &Snapshot, tx: &WriteTxn, table: usize, entry: &Entry) -
 fn copy_blob(snapshot: Snapshot, tx: &WriteTxn, table: usize, stored: &[u8]) -> Result<Vec<u8>> {
     let mut reader = BlobReader::new(snapshot, stored)?;
     let mut writer = ExtentWriter::new();
-    let mut buf = vec![0; BUF];
+    let mut buf = Wiped(vec![0; BUF]);
     tx.blob_start(table)?;
     loop {
         let n = reader.read(&mut buf)?;

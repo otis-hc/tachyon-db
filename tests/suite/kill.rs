@@ -2,14 +2,6 @@
 //! it returns, and is killed at a random moment. No reported commit may be lost,
 //! and no commit may be half there.
 
-#![cfg(unix)]
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::arithmetic_side_effects,
-    reason = "tests report failure by panicking"
-)]
-
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
@@ -61,7 +53,7 @@ fn child() {
 /// Starts a child, kills it mid-work, and returns the last commit it reported.
 fn run_and_kill(path: &Path, floor: u64) -> u64 {
     let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "child", "--ignored"])
+        .args(["--exact", "kill::child", "--ignored"])
         .env(DB_PATH, path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -86,7 +78,7 @@ fn run_and_kill(path: &Path, floor: u64) -> u64 {
 
 #[test]
 fn killed_process_loses_nothing_reported() {
-    let dir = env::temp_dir().join(format!("tachyon-kill-{:x}", rand::random::<u64>()));
+    let dir = crate::common::temp_path("kill");
     fs::create_dir(&dir).unwrap();
     for protection in [Protection::None, Protection::Ecc, Protection::Mirror] {
         let path = dir.join(format!("{protection:?}"));

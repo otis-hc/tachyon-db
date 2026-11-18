@@ -46,7 +46,9 @@
 //! | Avoid copying what you read | [`Table::get_ref`], [`Range::refs`], [`Ref`] |
 //! | Store structures | [`record!`] |
 //! | Stream large values | [`TableMut::writer`], [`Table::reader`] |
+//! | Write large values while others commit | [`Db::stage`], [`TableMut::attach`] |
 //! | List keys without reading values | [`Range::keys`] |
+//! | Look rows up by something other than their key | [`IndexedDef`], [`Query`] |
 //! | Encrypt the file | [`Encryption`], [`Options::encryption`] |
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
@@ -72,9 +74,10 @@
 //! and spares the next open checking the last commit, whose damage then shows
 //! when it's read, as with any older commit.
 //!
-//! If a commit fails after it has started writing, the handle is poisoned and
-//! later transactions fail with [`Error::Poisoned`]. Reopening the file
-//! recovers the last committed state.
+//! If a commit or [`Db::sync`] fails, as on a full disk, the next write
+//! transaction recovers the last committed state from the disk, as reopening
+//! would, and fails with the storage's error for as long as that does. Once the
+//! storage works again, so does the handle; there's nothing to reopen.
 //!
 //! Checksums detect damage to committed pages. Repairing it is opt-in: flipped
 //! bits with [`Protection::Ecc`], and whole lost pages with
@@ -153,12 +156,15 @@ mod types;
 
 #[cfg(feature = "tokio")]
 pub use async_db::AsyncDb;
-pub use blob::BlobReader;
+pub use blob::{BlobReader, BlobStager, StagedBlob};
 pub use crypto::{Cipher, Encryption, EncryptionKey, Provider};
 pub use db::{BackupMode, Db, Recovery, Stats};
 pub use error::{Error, Result};
 pub use options::{Durability, Options, Protection};
 pub use record::{Field, List};
-pub use table::{BlobWriter, Keys, Range, Ref, Refs, Table, TableDef, TableMut};
+pub use table::{
+    AnyIndex, BlobWriter, Index, IndexedDef, IndexedMut, IndexedTable, Keys, Query, QueryKeys,
+    Range, Ref, Refs, Table, TableDef, TableMut,
+};
 pub use txn::{ReadTxn, WriteTxn};
 pub use types::{AsValue, Key, KeyPart, Value};

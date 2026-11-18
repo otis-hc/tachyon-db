@@ -29,10 +29,11 @@ impl WriteTxn {
     /// Fails with [`Error::BlobWriterOpen`] if a [`BlobWriter`](crate::BlobWriter)
     /// was leaked instead of dropped, or if the backend fails, as it can on a
     /// full disk even for a transaction that only deletes, since pages are
-    /// copied before they're freed. A failure after writing begins poisons the
-    /// database, as does a panic, so reopen it to recover the last committed
-    /// state. That may or may not be this one: once its pages are written, a
-    /// failure can't tell whether they reached the disk.
+    /// copied before they're freed. After a failure once writing began, or a
+    /// panic, the next write transaction recovers the last committed state
+    /// from the disk, as reopening would. That may or may not be this one:
+    /// once its pages are written, a failure can't tell whether they reached
+    /// the disk, and until a writer has looked, readers see the one before.
     pub fn commit(mut self) -> Result<()> {
         let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
@@ -43,24 +44,36 @@ impl WriteTxn {
         if !st.ws.modified {
             return Ok(());
         }
-        Unfinished::new(&db).finish(write_commit(&db, st, compact::NODES_PER_COMMIT))
+        Unfinished::new(&db)
+            .finish(write_commit(&db, st, compact::NODES_PER_COMMIT))
+            .map(drop)
     }
 
     /// Commits a round of compaction many commits' worth in size, and commits
     /// even with nothing left to move, as reclaiming pages freed earlier may
-    /// have shortened the file. Returns its pages after, and whether enough
-    /// was free to compact.
-    pub(crate) fn compact(mut self) -> Result<(u64, bool)> {
+    /// have shortened the file.
+    pub(crate) fn compact(mut self) -> Result<Round> {
         let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
         st.check_failed()?;
-        let due = compact::tail(st, slack_pages(&db.pager)).is_some();
         st.ws.modified = true;
         let nodes = compact::NODES_PER_COMMIT.saturating_mul(compact::ROUND_COMMITS);
-        Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
+        let passed = Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
         let state = st.state.as_ref().ok_or(Error::Poisoned)?;
-        Ok((state.meta.next_page, due))
+        Ok(Round {
+            pages: state.meta.next_page,
+            passed,
+        })
     }
+}
+
+/// What a round of [`Db::compact`](crate::Db::compact) did.
+pub(crate) struct Round {
+    /// The file's length in pages after it.
+    pub(crate) pages: u64,
+    /// Whether it finished a pass over every table; `None` if too little was
+    /// free to compact.
+    pub(crate) passed: Option<bool>,
 }
 
 /// Free pages below which compaction isn't worth it: what a trim leaves.
@@ -97,14 +110,15 @@ impl Drop for Unfinished<'_> {
 }
 
 /// Writes the commit, compacting up to `nodes` nodes first if it's due.
-fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<()> {
+/// Returns whether compaction finished a pass, or `None` if it wasn't due.
+fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<bool>> {
     let pager = &db.pager;
     let txn = st.ws.txn;
     let (mut writes, mut written) = (Vec::new(), Vec::new());
     let tail = compact::tail(st, slack_pages(pager));
-    if let Some(above) = tail {
-        compact::step(pager, st, above, nodes)?;
-    }
+    let passed = tail
+        .map(|above| compact::step(pager, st, above, nodes))
+        .transpose()?;
 
     for table in st.tables.iter_mut().filter(|t| t.changed && !t.deleted) {
         if let Some(root) = table.meta.root {
@@ -132,19 +146,22 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<()> {
 
     let state = st.state.as_mut().ok_or(Error::Poisoned)?;
     let in_tail = tail.is_some_and(|above| state.freelist_pages.iter().any(|&p| p >= above));
+    let mut alloc = st.ws.alloc();
     let (freelist, freelist_pages) = store::store(
         pager,
-        &mut st.ws.alloc,
+        &mut alloc,
         txn,
         (state.stored_freelist(), &state.freelist_pages),
         in_tail,
         &mut writes,
     )?;
+    let next_page = alloc.next_page();
+    drop(alloc);
 
     let meta = Meta {
         txn,
         durable_txn: state.durable_txn,
-        next_page: st.ws.alloc.next_page(),
+        next_page,
         catalog,
         freelist,
     };
@@ -157,20 +174,17 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<()> {
     if durable {
         pager.sync()?;
     }
-    let older_pages = state.durable_pages;
 
     for (ptr, node) in written {
         pager.cache(&ptr, node);
     }
     state.meta = meta;
     state.latest_slot = slot;
-    if durable {
-        state.mark_durable();
-    }
     state.freelist_pages = freelist_pages;
+    let keep = durable.then(|| state.mark_durable());
     db.publish(meta);
-    if durable {
-        pager.trim(meta.next_page.max(older_pages), TRIM_SLACK);
+    if let Some(keep) = keep {
+        db.trim(keep, TRIM_SLACK);
     }
-    Ok(())
+    Ok(passed)
 }

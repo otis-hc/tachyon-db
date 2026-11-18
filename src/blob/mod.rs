@@ -24,13 +24,14 @@
 //! which also lets a mirror's other copy take its place.
 
 mod reader;
+mod stage;
 mod writer;
 
 pub use reader::BlobReader;
-pub(crate) use writer::ExtentWriter;
+pub use stage::{BlobStager, StagedBlob};
+pub(crate) use writer::{Below, ExtentWriter, Place, Written};
 
 use std::{
-    borrow::Cow,
     hash::{BuildHasher, RandomState},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -121,18 +122,23 @@ pub(crate) fn extents(stored: &[u8]) -> Result<Vec<Extent>> {
 }
 
 /// Frees the pages of a replaced or deleted value once no reader needs them.
-pub(crate) fn release(ws: &mut WriteSet, stored: &[u8]) -> Result<()> {
+pub(crate) fn release(ws: &WriteSet, stored: &[u8]) -> Result<()> {
     extents(stored)?
         .iter()
-        .try_for_each(|e| ws.alloc.free_later(ws.txn, e.start, e.pages))
+        .try_for_each(|e| ws.alloc().free_later(ws.txn, e.start, e.pages))
 }
 
-/// The value's bytes, reading blobs fully and checking their checksum.
+/// Runs `f` on the value's bytes, reading a blob fully and checking its
+/// checksum into a buffer wiped afterwards.
 #[inline]
-pub(crate) fn load<'a>(pager: &Pager, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+pub(crate) fn with_value<T>(
+    pager: &Pager,
+    stored: &[u8],
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     match decode(stored)? {
-        Stored::Inline(value) => Ok(Cow::Borrowed(value)),
-        Stored::Blob(blob) => read_all(pager, &blob).map(Cow::Owned),
+        Stored::Inline(value) => f(value),
+        Stored::Blob(blob) => f(&read_all(pager, &blob)?),
     }
 }
 
@@ -315,13 +321,14 @@ pub(crate) fn for_each_batch(
     Ok(())
 }
 
-pub(crate) fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Vec<u8>> {
+pub(crate) fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Wiped<u8>> {
     blob.check_len(pager)?;
     // Checked first, as a corrupt length must not reach the allocator.
     if blob.len > pager.io().size()? {
         return Err(Error::Corruption("blob longer than the file"));
     }
-    let mut out = Vec::new();
+    // Exact, so filling it never leaves a copy behind in a smaller one.
+    let mut out = Wiped(Vec::new());
     out.reserve_exact(to_usize(blob.len)?);
     for_each_batch(pager, blob, |bytes| out.extend_from_slice(bytes))?;
     Ok(out)

@@ -543,10 +543,10 @@ mod tests {
             .unwrap();
     }
 
-    /// Up to the code's limit in every column, anywhere in the page, and the
-    /// repair reaches the disk.
+    /// Up to the code's limit in every column, anywhere in the page, or a
+    /// burst, and the repair reaches the disk.
     #[test]
-    fn repairs_scattered_flips_and_heals_the_disk() {
+    fn repairs_flips_and_bursts_and_heals_the_disk() {
         let (memory, io) = protected(Protection::Ecc);
         let data = write_random(&io);
         let healthy = memory.to_bytes();
@@ -565,16 +565,12 @@ mod tests {
         assert_eq!(read(&io), data);
         assert_eq!(io.repaired(), 1);
         assert_eq!(memory.to_bytes(), healthy);
-    }
 
-    #[test]
-    fn repairs_a_burst() {
-        let (memory, io) = protected(Protection::Ecc);
-        let data = write_random(&io);
         let mut burst = [0; 240];
         rand::fill(&mut burst[..]);
         damage(&memory, 4096 + rand::random_range(0..3800), &burst);
         assert_eq!(read(&io), data);
+        assert_eq!(memory.to_bytes(), healthy);
     }
 
     /// Beyond repair it hands back something the pager's check refuses, and

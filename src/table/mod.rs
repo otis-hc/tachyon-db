@@ -1,6 +1,8 @@
 //! Typed tables over the B+tree, which itself only knows about bytes.
 
 mod guard;
+mod index;
+mod query;
 mod range;
 mod write;
 
@@ -14,6 +16,9 @@ use std::{
 };
 
 pub use guard::Ref;
+pub use index::{AnyIndex, Index, IndexedDef, IndexedMut, IndexedTable};
+pub(crate) use index::{INDEX_SEP, check_name};
+pub use query::{Query, QueryKeys};
 pub use range::{Keys, Range, Refs};
 pub use write::{BlobWriter, TableMut};
 
@@ -117,6 +122,14 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
         }
     }
 
+    const fn tree(&self) -> Tree<'t> {
+        Tree {
+            src: self.txn,
+            root: self.root,
+            watch: None,
+        }
+    }
+
     /// Returns a copy of the value stored under `key`, decoded.
     ///
     /// # Errors
@@ -151,7 +164,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// [`keys`](Range::keys) to leave values unread.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'t, K, V> {
-        Range::new(self.txn, Ok(self.root), &range)
+        let (start, end) = range_bounds::<K, _>(&range);
+        Range::seek(self.txn, Ok(self.root), start, end)
     }
 
     /// Iterates over every entry in key order. Call `.rev()` for descending.
@@ -166,7 +180,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// itself.
     #[must_use]
     pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'t, K, V> {
-        prefix_range(self.txn, Ok(self.root), encode_arg(prefix))
+        let (start, end) = prefix_bounds(encode_arg(prefix));
+        Range::seek(self.txn, Ok(self.root), start, end)
     }
 
     /// Returns the entry with the smallest key.
@@ -257,6 +272,22 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Table<'_, K, V> {
     }
 }
 
+/// A table's tree as a query reads it, and in a write transaction, the
+/// table's handle index and generation, which tell when it changed.
+#[derive(Clone, Copy)]
+struct Tree<'t> {
+    src: &'t dyn Source,
+    root: Option<NodePtr>,
+    watch: Option<(usize, u64)>,
+}
+
+impl Tree<'_> {
+    fn changed(&self) -> bool {
+        self.watch
+            .is_some_and(|(index, generation)| self.src.table_generation(index) != Some(generation))
+    }
+}
+
 fn encode<T: Value + ?Sized>(value: &T) -> Vec<u8> {
     let mut out = Vec::new();
     value.encode(&mut out);
@@ -281,16 +312,24 @@ thread_local! {
 
 /// Runs `f` on a buffer the thread keeps, so encoding needs no allocation
 /// past the first. A nested call just gets a fresh one. Wiped after each use,
-/// or the thread would keep plaintext long after the database is gone.
+/// a panic in a caller's encoding included, or the thread would keep plaintext
+/// long after the database is gone.
 fn with_buf<R>(cell: &'static LocalKey<Cell<Vec<u8>>>, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    let mut buf = cell.try_with(Cell::take).unwrap_or_default();
-    buf.clear();
-    let out = f(&mut buf);
-    wipe(&mut buf);
-    if buf.capacity() <= MAX_KEPT {
-        cell.try_with(|kept| kept.set(buf)).ok();
+    struct Lease(&'static LocalKey<Cell<Vec<u8>>>, Vec<u8>);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let mut buf = std::mem::take(&mut self.1);
+            wipe(&mut buf);
+            if buf.capacity() <= MAX_KEPT {
+                self.0.try_with(|kept| kept.set(buf)).ok();
+            }
+        }
     }
-    out
+
+    let mut lease = Lease(cell, cell.try_with(Cell::take).unwrap_or_default());
+    lease.1.clear();
+    f(&mut lease.1)
 }
 
 /// Runs `f` on the encoding of `key`.
@@ -306,7 +345,7 @@ fn decode_entry<K: Key + ?Sized, V: Value + ?Sized>(
     entry: &btree::Entry,
 ) -> Result<(K::Owned, V::Owned)> {
     let key = K::decode(entry.key())?;
-    let value = V::decode(&blob::load(src.pager(), entry.value())?)?;
+    let value = blob::with_value(src.pager(), entry.value(), V::decode)?;
     Ok((key, value))
 }
 
@@ -318,7 +357,7 @@ fn get<V: Value + ?Sized>(
     key: &[u8],
 ) -> Result<Option<V::Owned>> {
     btree::get(src, root, key)?
-        .map(|entry| V::decode(&blob::load(src.pager(), entry.value())?))
+        .map(|entry| blob::with_value(src.pager(), entry.value(), V::decode))
         .transpose()
 }
 
@@ -332,13 +371,21 @@ fn get_ref<K: Key + ?Sized, V: Value + ?Sized>(
         .transpose()
 }
 
-fn prefix_range<K: Key + ?Sized, V: Value + ?Sized>(
-    src: &dyn Source,
-    root: Result<Option<NodePtr>>,
-    start: Vec<u8>,
-) -> Range<'_, K, V> {
-    let end = prefix_end(&start);
-    Range::seek(src, root, Bound::Included(start), end)
+/// A key range's bounds, encoded.
+type Bounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+fn range_bounds<K: Key + ?Sized, KR: Borrow<K>>(range: &impl RangeBounds<KR>) -> Bounds {
+    let encode = |key: &KR| encode::<K>(key.borrow());
+    (
+        range.start_bound().map(encode),
+        range.end_bound().map(encode),
+    )
+}
+
+/// The bounds of every key that starts with `prefix`.
+fn prefix_bounds(prefix: Vec<u8>) -> Bounds {
+    let end = prefix_end(&prefix);
+    (Bound::Included(prefix), end)
 }
 
 /// The smallest key after every key that starts with `prefix`: drop

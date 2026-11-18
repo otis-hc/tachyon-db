@@ -47,8 +47,9 @@ fn main() -> tachyon_db::Result<()> {
 ## Why use it
 
 It's for programs that want storage inside the process, looked up by key, with
-Rust types rather than SQL. If you need ad hoc queries, joins or other tools
-reading the file, use SQLite.
+Rust types rather than SQL. Declared [indexes](#indexes) cover lookups by
+other fields, filtered and in order. If you need ad hoc queries, joins or other
+tools reading the file, use SQLite.
 
 Reads don't have to copy anything. `get_ref` and `range(..).refs()` hand out
 `&str` and `&[u8]` straight from the cached page, and [records](#records) go
@@ -62,14 +63,18 @@ The crate itself has no `unsafe`, which `lib.rs` forbids, and no dependencies
 unless you turn on a feature. Crash recovery is tested by cutting the power on
 a simulated disk, where each unsynced write survives whole, torn or not at all,
 then flipping bits in every page, and by killing a real process mid-commit. The
-same tests run against encrypted files.
+same tests run against encrypted files. On ext4 and XFS, root-only tests record
+every write and flush the kernel sends a disk with `dm-log-writes`, then rebuild
+the disk a power cut at each flush could leave, unflushed writes dropped or torn,
+and fail a live database's writes with `dm-flakey` and a full disk. These model
+a disk that honours flushes; one that lies about them can't be tested in software.
 
 ## Tables
 
 Keys are integers, `bool`, strings, byte strings, or tuples of these, such as
 `(u64, String)`. Tuple keys sort element by element. Any number of tables can
-be open in a write transaction, for instance to build an index while iterating
-its source:
+be open in a write transaction, for instance to fill one while iterating
+another:
 
 ```rust
 use tachyon_db::{Db, Options};
@@ -93,6 +98,35 @@ fn main() -> tachyon_db::Result<()> {
 
 Write tables also have `extend`, `remove_range`, `retain`, `pop_first` and
 `pop_last`.
+
+## Staging large values
+
+A `writer` streams inside the write transaction, so other commits wait for the
+whole upload. `Db::stage` streams outside it instead, on any thread, and a
+short transaction attaches the result together with its metadata. The pages are
+handed over, not copied:
+
+```rust,no_run
+use std::{fs::File, io};
+use tachyon_db::{Db, Options};
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::open("app.db", Options::default())?;
+
+    let mut stager = db.stage();
+    io::copy(&mut File::open("track.flac")?, &mut stager)?;
+    let staged = stager.finish()?;
+
+    let tx = db.begin_write()?;
+    tx.table::<u64, u64>("track_sizes")?.insert(1, staged.len())?;
+    tx.table::<u64, [u8]>("audio")?.attach(1, staged)?;
+    tx.commit()?;
+    Ok(())
+}
+```
+
+Until attached, staged pages are leased in memory only: dropping the stager or
+the `StagedBlob`, rolling back the attaching transaction, or a crash frees them.
 
 ## Records
 
@@ -147,6 +181,61 @@ wide as the record's length needs, and a `{ id: u64, name: String }` costs its
 
 A record's name and fields are stored with its tables, so opening one after
 changing them fails with `TypeMismatch` instead of misreading the data.
+
+## Indexes
+
+An index files each row under keys taken from it. Declared once with its
+table, every write through `WriteTxn::indexed` keeps it in step, in the same
+transaction. One index drives a query and gives its order; `and` keeps the rows
+also filed under a key of another, with one lookup each. There's no planner:
+drive by the most selective index, or by the one whose order you want.
+
+```rust
+use tachyon_db::{Db, Index, IndexedDef, Options, TableDef, record};
+
+record! {
+    pub struct Issue => IssueRef {
+        pub author: u64,
+        pub open: bool,
+        pub labels: Vec<u32>,
+    }
+}
+
+const BY_AUTHOR: Index<Issue, u64> = Index::new("by_author", |issue| issue.author);
+const BY_OPEN: Index<Issue, bool> = Index::new("by_open", |issue| issue.open);
+const BY_LABEL: Index<Issue, u32> = Index::multi("by_label", |issue| issue.labels.clone());
+const ISSUES: IndexedDef<u64, Issue> =
+    IndexedDef::new(TableDef::new("issues"), &[&BY_AUTHOR, &BY_OPEN, &BY_LABEL]);
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::in_memory(Options::default())?;
+    db.write(|tx| {
+        let mut issues = tx.indexed(ISSUES)?;
+        issues.insert(1, Issue { author: 7, open: true, labels: vec![2] })?;
+        issues.insert(2, Issue { author: 7, open: false, labels: vec![2, 3] })?;
+        issues.insert(3, Issue { author: 9, open: true, labels: vec![] })?;
+        Ok(())
+    })?;
+
+    // author:7 label:2 is:open
+    let rx = db.begin_read();
+    let issues = rx.indexed(ISSUES)?;
+    let found: Vec<u64> = issues
+        .eq(&BY_LABEL, 2)
+        .and(&BY_AUTHOR, 7)
+        .and(&BY_OPEN, true)
+        .keys()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(found, [1]);
+    Ok(())
+}
+```
+
+Each index is a table of keys only, filed beside its own and hidden from
+`list_tables`. An index added to the declaration is built from the rows already
+there, and one taken out is deleted, so give an index a new name when its
+function changes. Once a table has indexes, plain handles can still read it but
+not change it.
 
 ## Encryption
 
@@ -320,7 +409,11 @@ with its salt.
   starts over, and a file with a header but no meta is damaged, so it's refused
   rather than taken for a new one.
 - A commit copies before it frees, so even a delete needs free space: on a full disk
-  it can fail. The database then needs reopening, and has lost nothing committed.
+  it can fail, having lost nothing committed. Once there's room the next write
+  transaction recovers in place, as a reopen would, and carries on.
+- After any failed commit or sync, that recovery rewrites every page it trusts
+  before syncing again: Linux can leave writes a failed sync lost readable in its
+  cache and marked clean, so a sync alone would never write them.
 - The free list is stored as a snapshot plus each commit's changes, so a commit
   writes what it changed rather than the whole list. It only repeats what the
   trees say, so one that won't load is rebuilt from them.

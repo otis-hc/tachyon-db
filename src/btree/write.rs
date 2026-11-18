@@ -3,7 +3,7 @@
 //! A transaction's changed nodes live in its `WriteSet`, under freshly
 //! allocated pages, and reach the disk only through [`flush`] at commit.
 
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use super::{
     MAX_DEPTH, Source,
@@ -12,8 +12,10 @@ use super::{
 };
 use crate::{
     Error, Result,
-    alloc::Allocator,
+    alloc::{Allocator, Shared},
+    crypto::Wiped,
     io::PageWrite,
+    num::lock,
     pager::{Check, NodePtr, PageMap, Pager},
 };
 
@@ -25,7 +27,7 @@ const fn missing() -> Error {
 /// Pointers with `txn == self.txn` refer to dirty nodes.
 pub(crate) struct WriteSet {
     pub(crate) txn: u64,
-    pub(crate) alloc: Allocator,
+    alloc: Shared,
     dirty: PageMap<Arc<Node>>,
     pub(crate) modified: bool,
     /// The check of pointers to dirty nodes, until flushed.
@@ -33,7 +35,7 @@ pub(crate) struct WriteSet {
 }
 
 impl WriteSet {
-    pub(crate) fn new(pager: &Pager, txn: u64, alloc: Allocator) -> Self {
+    pub(crate) fn new(pager: &Pager, txn: u64, alloc: Shared) -> Self {
         Self {
             txn,
             pending: pager.pending_check(),
@@ -41,6 +43,12 @@ impl WriteSet {
             dirty: PageMap::default(),
             modified: false,
         }
+    }
+
+    /// The allocator, locked until the guard drops. Blob stagers share it, so
+    /// hold it only briefly, and never across a call that locks it again.
+    pub(crate) fn alloc(&self) -> MutexGuard<'_, Allocator> {
+        lock(&self.alloc)
     }
 
     /// Reads through the write set, for lookups before mutating.
@@ -74,24 +82,24 @@ impl WriteSet {
             if ptr.txn == txn {
                 own.push(ptr.page);
             } else {
-                alloc.free_later(txn, ptr.page, 1)?;
+                lock(alloc).free_later(txn, ptr.page, 1)?;
             }
             if let Node::Leaf(leaf) = node {
                 for (_, v) in leaf.entries() {
-                    value(alloc, v)?;
+                    value(&mut lock(alloc), v)?;
                 }
             }
             Ok(())
         })?;
         for page in own {
             dirty.remove(&page);
-            alloc.free_now(page, 1)?;
+            lock(alloc).free_now(page, 1)?;
         }
         Ok(())
     }
 
     fn add(&mut self, node: Node) -> Result<NodePtr> {
-        let page = self.alloc.alloc(1)?;
+        let page = self.alloc().alloc(1)?;
         self.dirty.insert(page, Arc::new(node));
         self.modified = true;
         Ok(NodePtr {
@@ -115,8 +123,8 @@ impl WriteSet {
         if ptr.txn == self.txn {
             return Ok(ptr);
         }
-        self.alloc.free_later(self.txn, ptr.page, 1)?;
-        let page = self.alloc.alloc(1)?;
+        self.alloc().free_later(self.txn, ptr.page, 1)?;
+        let page = self.alloc().alloc(1)?;
         self.dirty.insert(page, node);
         self.modified = true;
         Ok(NodePtr {
@@ -130,9 +138,9 @@ impl WriteSet {
         self.modified = true;
         if ptr.txn == self.txn {
             self.dirty.remove(&ptr.page);
-            self.alloc.free_now(ptr.page, 1)
+            self.alloc().free_now(ptr.page, 1)
         } else {
-            self.alloc.free_later(self.txn, ptr.page, 1)
+            self.alloc().free_later(self.txn, ptr.page, 1)
         }
     }
 
@@ -172,7 +180,7 @@ pub(crate) fn insert(
     root: &mut Option<NodePtr>,
     key: &[u8],
     value: &[u8],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Wiped<u8>>> {
     let ptr = match *root {
         Some(ptr) => ws.cow(pager, ptr)?,
         None => ws.add(Node::Leaf(Entries::default()))?,
@@ -189,7 +197,7 @@ fn insert_at(
     key: &[u8],
     value: &[u8],
     depth: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Wiped<u8>>> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
@@ -221,7 +229,7 @@ pub(crate) fn remove(
     ws: &mut WriteSet,
     root: &mut Option<NodePtr>,
     key: &[u8],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Wiped<u8>>> {
     if super::get(&ws.view(pager), *root, key)?.is_none() {
         return Ok(None);
     }
@@ -240,7 +248,7 @@ fn remove_at(
     page: u64,
     key: &[u8],
     depth: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Wiped<u8>>> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }

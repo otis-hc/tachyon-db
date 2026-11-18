@@ -93,7 +93,7 @@ impl Walk<'_> {
         }
         let room = self
             .ws
-            .alloc
+            .alloc()
             .first_free()
             .is_some_and(|free| free < self.above);
         if moved.is_empty() && !(ptr.page >= self.above && room) {

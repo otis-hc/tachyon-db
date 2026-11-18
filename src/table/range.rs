@@ -1,13 +1,8 @@
 //! Iterating a key range from either end.
 
-use std::{
-    borrow::Borrow,
-    fmt,
-    marker::PhantomData,
-    ops::{Bound, RangeBounds},
-};
+use std::{fmt, marker::PhantomData, ops::Bound};
 
-use super::{Ref, decode_entry, encode};
+use super::{Ref, decode_entry};
 use crate::{
     Error, Key, Result, Value,
     btree::{Cursor, Entry, Source},
@@ -39,16 +34,6 @@ pub struct Range<'t, K: Key + ?Sized, V: Value + ?Sized> {
 }
 
 impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
-    pub(super) fn new<KR: Borrow<K>, R: RangeBounds<KR>>(
-        src: &'t dyn Source,
-        root: Result<Option<NodePtr>>,
-        range: &R,
-    ) -> Self {
-        let start = range.start_bound().map(|k| encode(k.borrow()));
-        let end = range.end_bound().map(|k| encode(k.borrow()));
-        Self::seek(src, root, start, end)
-    }
-
     pub(super) fn seek(
         src: &'t dyn Source,
         root: Result<Option<NodePtr>>,

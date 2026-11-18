@@ -23,7 +23,7 @@ impl WriteTxn {
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
 
         let mut tables = Vec::new();
-        let mut budget = st.ws.alloc.next_page();
+        let mut budget = st.ws.alloc().next_page();
         if let Some(catalog) = st.catalog {
             btree::walk(&disk, catalog, &mut budget, &|_| true, &mut |ptr, node| {
                 used.push((ptr.page, 1));
@@ -66,7 +66,7 @@ impl WriteTxn {
         drop(protected.scrub(&used));
         drop(protected.heal_head());
 
-        used.extend(st.ws.alloc.unused());
+        used.extend(st.ws.alloc().unused());
         used.sort_unstable();
         let mut expected = 0;
         for (start, pages) in used {
@@ -79,7 +79,7 @@ impl WriteTxn {
             }
             expected = add(start, pages)?;
         }
-        if expected != st.ws.alloc.next_page() {
+        if expected != st.ws.alloc().next_page() {
             return Err(Error::Corruption(
                 "pages unaccounted for at the end of the file",
             ));

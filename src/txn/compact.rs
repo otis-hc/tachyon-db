@@ -9,7 +9,7 @@
 use super::write::TxState;
 use crate::{
     Result,
-    blob::{self, BlobRef, ExtentWriter, Stored},
+    blob::{self, Below, BlobRef, ExtentWriter, Stored, Written},
     btree,
     catalog::TableMeta,
     error::Error,
@@ -38,15 +38,23 @@ pub(crate) struct Resume {
 /// many pages in use as there are free ones before it. `None` while too few
 /// pages are free to be worth it: under `min_free`, or under an eighth of the
 /// file. Pages freed lately don't count until they can be reused.
+///
+/// Also `None` while the last commit isn't durable: what a commit moves off
+/// stays reserved until then, so moving more only grows the file.
 pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
-    let alloc = &st.ws.alloc;
-    let (next, free) = (alloc.next_page(), alloc.free_pages());
-    (free >= min_free && free >= next >> FREE_SHARE_SHIFT).then(|| next.saturating_sub(free))
+    let state = st.state.as_ref()?;
+    let (next, free) = {
+        let alloc = st.ws.alloc();
+        (alloc.next_page(), alloc.free_pages())
+    };
+    let due = free >= min_free && free >= next >> FREE_SHARE_SHIFT;
+    (due && state.durable_txn == state.meta.txn).then(|| next.saturating_sub(free))
 }
 
 /// Moves up to `nodes` nodes, and some blobs, from page `above` on to lower
-/// pages, going on from where the last call stopped.
-pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) -> Result<()> {
+/// pages, going on from where the last call stopped. Returns whether it
+/// reached the end of the last table, so the next call starts over.
+pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) -> Result<bool> {
     let mut names = Vec::new();
     if let Some(root) = st.catalog {
         let mut unbounded = usize::MAX;
@@ -64,30 +72,29 @@ pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) ->
     let resume = std::mem::take(&mut st.state.as_mut().ok_or(Error::Poisoned)?.compact_from);
     let mut budget = nodes;
     let mut blob_pages = Budget(to_u64(nodes).saturating_mul(BLOB_PAGES_PER_NODE));
-    let mut next = Resume::default();
+    let mut next = None;
     for name in names.into_iter().filter(|name| **name >= *resume.table) {
         let from = if *name == *resume.table {
             &*resume.key
         } else {
             &[]
         };
-        if budget == 0 {
-            next = Resume {
-                table: name.into(),
-                key: from.into(),
-            };
-            break;
-        }
-        if let Some(key) = table(pager, st, &name, from, above, &mut budget, &mut blob_pages)? {
-            next = Resume {
+        let key = if budget == 0 {
+            Some(from.into())
+        } else {
+            table(pager, st, &name, from, above, &mut budget, &mut blob_pages)?
+        };
+        if let Some(key) = key {
+            next = Some(Resume {
                 table: name.into(),
                 key,
-            };
+            });
             break;
         }
     }
-    st.state.as_mut().ok_or(Error::Poisoned)?.compact_from = next;
-    Ok(())
+    let finished = next.is_none();
+    st.state.as_mut().ok_or(Error::Poisoned)?.compact_from = next.unwrap_or_default();
+    Ok(finished)
 }
 
 /// One table's share of a step; returns where to go on from in it, if the
@@ -181,38 +188,41 @@ fn move_blob(
         .extents
         .iter()
         .fold(0u64, |sum, e| sum.saturating_add(e.pages));
-    if st.ws.alloc.free_below(above) < size {
+    if st.ws.alloc().free_below(above) < size {
         return Ok(0);
     }
-    let mut writer = ExtentWriter::below(above);
+    let mut writer = ExtentWriter::new();
     let mut failed = None;
     let read = blob::for_each_batch(pager, old, |bytes| {
         if failed.is_none() {
-            failed = writer.write(pager, &mut st.ws, bytes).err();
+            failed = writer
+                .write(pager, &mut Below(&mut st.ws, above), bytes)
+                .err();
         }
     });
     if let Some(e) = failed {
-        writer.abort(&mut st.ws)?;
+        writer.abort(&st.ws)?;
         return Err(e);
     }
     // A damaged blob stays where it is, for its reads to report.
     if read.is_err() {
-        writer.abort(&mut st.ws)?;
+        writer.abort(&st.ws)?;
         return Ok(size);
     }
-    let copy = writer.finish(pager, &mut st.ws)?;
-    let placed = blob::extents(&copy)?;
-    if placed
-        .iter()
-        .any(|e| e.start.saturating_add(e.pages) > above)
+    let copy = writer.finish(pager, &mut Below(&mut st.ws, above))?;
+    if let Written::Blob(placed) = &copy
+        && reaches(placed) > above
     {
+        let mut alloc = st.ws.alloc();
         placed
+            .extents
             .iter()
-            .try_for_each(|e| st.ws.alloc.free_now(e.start, e.pages))?;
+            .try_for_each(|e| alloc.free_now(e.start, e.pages))?;
         return Ok(size);
     }
+    let copy = copy.stored(st.ws.txn)?;
     if let Some(replaced) = btree::insert(pager, &mut st.ws, root, key, &copy)? {
-        blob::release(&mut st.ws, &replaced)?;
+        blob::release(&st.ws, &replaced)?;
     }
     Ok(size)
 }

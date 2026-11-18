@@ -56,7 +56,7 @@ pub struct Recovery {
     pub reason: String,
 }
 
-pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> {
+pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Allocator, Option<Recovery>)> {
     let mut candidates = Vec::new();
     // What each meta page holds, if it reads.
     let mut held = Vec::new();
@@ -128,9 +128,9 @@ pub(super) fn recover(pager: &Pager) -> Result<(WriterState, Option<Recovery>)> 
                         durable_pages: meta.next_page,
                         oldest_slot_txn,
                         compact_from: crate::txn::Resume::default(),
-                        alloc,
                         freelist_pages,
                     },
+                    alloc,
                     reason.map(|reason| Recovery {
                         restored_txn: meta.txn,
                         discarded_txn: discarded,

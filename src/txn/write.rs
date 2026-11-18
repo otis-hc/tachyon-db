@@ -3,18 +3,19 @@
 use std::{
     borrow::Cow,
     cell::{Ref, RefCell, RefMut},
-    fmt, mem,
+    fmt,
     sync::Arc,
 };
 
 use super::commit::Unfinished;
 use crate::{
-    Error, Key, Result, TableDef, TableMut, Value,
-    blob::{self, ExtentWriter},
+    Error, IndexedDef, IndexedMut, Key, Result, TableDef, TableMut, Value,
+    blob::{self, ExtentWriter, StagedBlob},
     btree::{self, Node, Source, WriteSet, max_entry, max_inline},
     catalog::TableMeta,
     db::{Inner, WriterState},
     pager::{NodePtr, Pager},
+    table::check_name,
 };
 
 /// The one write transaction of a database.
@@ -68,6 +69,8 @@ pub(super) struct OpenTable {
     pub(super) meta: TableMeta,
     pub(super) changed: bool,
     pub(super) deleted: bool,
+    /// Has indexes, which only an [`IndexedMut`] keeps in step.
+    indexed: bool,
     /// Bumped on every change, so iterators notice changes made through
     /// another handle.
     generation: u64,
@@ -114,6 +117,7 @@ impl TxState {
             meta,
             changed: true,
             deleted: false,
+            indexed: false,
             generation: 0,
         });
     }
@@ -136,9 +140,8 @@ impl TxState {
 }
 
 impl WriteTxn {
-    /// Takes the allocator from `state`; dropping the transaction undoes
-    /// its uncommitted changes and hands it back.
-    pub(crate) fn begin(db: &Arc<Inner>, mut state: WriterState) -> Result<Self> {
+    /// Dropping the transaction undoes its uncommitted changes.
+    pub(crate) fn begin(db: &Arc<Inner>, state: WriterState) -> Result<Self> {
         // Pages freed by transaction N are unreachable from snapshot N on,
         // but stay needed while a meta slot may hold an older commit: open
         // falls back to it if the newer one fails its checks.
@@ -148,7 +151,7 @@ impl WriteTxn {
         let ws = WriteSet::new(
             &db.pager,
             state.meta.txn.saturating_add(1),
-            mem::take(&mut state.alloc),
+            Arc::clone(&db.alloc),
         );
         let mut tx = Self {
             db: Arc::clone(db),
@@ -161,7 +164,7 @@ impl WriteTxn {
                 blob_open: false,
             }),
         };
-        tx.cell.get_mut().ws.alloc.reclaim(reusable)?;
+        tx.cell.get_mut().ws.alloc().reclaim(reusable)?;
         Ok(tx)
     }
 
@@ -175,6 +178,7 @@ impl WriteTxn {
         &self,
         name: &str,
     ) -> Result<TableMut<'_, K, V>> {
+        check_name(name)?;
         let index = self.open_table(name, &K::type_name(), &V::type_name())?;
         Ok(TableMut::new(self, index))
     }
@@ -190,13 +194,42 @@ impl WriteTxn {
         self.table(def.name())
     }
 
-    /// Deletes table `name` and everything in it, and returns whether it
-    /// existed. Open handles to it fail with [`Error::TableNotFound`] from then
-    /// on.
+    /// Opens the table `def` declares, creating it if it doesn't exist, with
+    /// its indexes. Indexes `def` lists that the file doesn't have yet are
+    /// built from the rows, and those it no longer lists are deleted; see
+    /// [`IndexedDef`].
+    ///
+    /// Once a table has indexes, changing it through [`table`](Self::table)
+    /// fails with [`Error::TableIndexed`], so they can't fall out of step.
     ///
     /// # Errors
-    /// Fails if the backend does, or if stored data fails its checks.
+    /// Fails as [`table`](Self::table) does, with [`Error::InvalidName`] for an
+    /// invalid table or index name, and with [`Error::TypeMismatch`] if an
+    /// index exists with another key type. Failing to build or delete an index
+    /// fails the transaction.
+    pub fn indexed<K: Key + ?Sized, V: Value + ?Sized + 'static>(
+        &self,
+        def: IndexedDef<K, V>,
+    ) -> Result<IndexedMut<'_, K, V>> {
+        IndexedMut::open(self, def)
+    }
+
+    /// Deletes table `name`, everything in it and its indexes, and returns
+    /// whether it existed. Open handles to it fail with
+    /// [`Error::TableNotFound`] from then on.
+    ///
+    /// # Errors
+    /// Fails with [`Error::InvalidName`] for a name holding `\0`, if the
+    /// backend does, or if stored data fails its checks.
     pub fn delete_table(&self, name: &str) -> Result<bool> {
+        check_name(name)?;
+        for index in self.index_tables(name)? {
+            self.delete_one(&index)?;
+        }
+        self.delete_one(name)
+    }
+
+    pub(crate) fn delete_one(&self, name: &str) -> Result<bool> {
         let pager = &self.db.pager;
         let mut st = self.st_mut()?;
         st.check_failed()?;
@@ -215,7 +248,7 @@ impl WriteTxn {
             }
             btree::remove(pager, &mut st.ws, &mut st.catalog, name.as_bytes())?;
             if let Some(root) = root {
-                let (txn, mut budget) = (st.ws.txn, st.ws.alloc.next_page());
+                let (txn, mut budget) = (st.ws.txn, st.ws.alloc().next_page());
                 st.ws
                     .free_tree(pager, root, &mut budget, &mut |alloc, value| {
                         blob::extents(value)?
@@ -227,7 +260,7 @@ impl WriteTxn {
         })
     }
 
-    /// The names of all tables, in sorted order.
+    /// The names of all tables, in sorted order. Index tables aren't listed.
     ///
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
@@ -239,6 +272,50 @@ impl WriteTxn {
     /// Discards every change. Dropping the transaction does the same; this
     /// just says so out loud.
     pub fn abort(self) {}
+
+    /// Runs `f`, a change made of several, and fails the transaction if `f`
+    /// does, as part of it may have been made.
+    pub(crate) fn all_or_nothing<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        {
+            let st = self.st()?;
+            st.check_failed()?;
+            if st.blob_open {
+                return Err(Error::BlobWriterOpen);
+            }
+        }
+        let result = f();
+        if result.is_err() {
+            self.st_mut()?.failed = true;
+        }
+        result
+    }
+
+    /// The whole names of `table`'s index tables.
+    pub(crate) fn index_tables(&self, table: &str) -> Result<Vec<String>> {
+        let st = self.st()?;
+        super::index_tables(&st.ws.view(&self.db.pager), st.catalog, table)
+    }
+
+    /// Sets whether the table may change only through an
+    /// [`IndexedMut`].
+    pub(crate) fn set_indexed(&self, index: usize, indexed: bool) -> Result<()> {
+        let mut st = self.st_mut()?;
+        st.table(index)?;
+        if let Some(table) = st.tables.get_mut(index) {
+            table.indexed = indexed;
+        }
+        Ok(())
+    }
+
+    /// Fails unless a plain [`TableMut`] may change the table.
+    pub(crate) fn check_unindexed(&self, index: usize) -> Result<()> {
+        let st = self.st()?;
+        let table = st.table(index)?;
+        if table.indexed {
+            return Err(Error::TableIndexed(table.name.clone()));
+        }
+        Ok(())
+    }
 
     pub(super) fn st(&self) -> Result<Ref<'_, TxState>> {
         self.cell
@@ -260,9 +337,11 @@ impl WriteTxn {
             return Ok(i);
         }
         let view = st.ws.view(&self.db.pager);
+        let mut indexed = false;
         let meta = if let Some(entry) = btree::get(&view, st.catalog, name.as_bytes())? {
             let meta = TableMeta::decode(entry.value())?;
             meta.check_types(name, key_type, value_type)?;
+            indexed = !super::index_tables(&view, st.catalog, name)?.is_empty();
             meta
         } else {
             self.check_key(name.as_bytes())?;
@@ -280,6 +359,7 @@ impl WriteTxn {
             meta,
             changed: false,
             deleted: false,
+            indexed,
             generation: 0,
         });
         Ok(st.tables.len().saturating_sub(1))
@@ -291,8 +371,12 @@ impl WriteTxn {
         let io = pager.protected();
         let st = self.st()?;
         let file = io.raw().size()?;
-        let live_end = io.stored_bytes(st.ws.alloc.next_page());
-        let unused: u64 = st.ws.alloc.unused().map(|(_, pages)| pages).sum();
+        let (next, unused) = {
+            let alloc = st.ws.alloc();
+            let unused: u64 = alloc.unused().map(|(_, pages)| pages).sum();
+            (alloc.next_page(), unused)
+        };
+        let live_end = io.stored_bytes(next);
         let free = file
             .saturating_sub(live_end)
             .saturating_add(io.stored_bytes(unused));
@@ -383,7 +467,19 @@ impl WriteTxn {
         self.st_mut()?.mutate(|st| {
             let mut writer = ExtentWriter::new();
             writer.write(pager, &mut st.ws, value)?;
-            writer.finish(pager, &mut st.ws)
+            writer.finish(pager, &mut st.ws)?.stored(st.ws.txn)
+        })
+    }
+
+    /// Takes a staged blob into the transaction and returns its stored form.
+    pub(crate) fn attach_blob(&self, index: usize, mut blob: StagedBlob) -> Result<Vec<u8>> {
+        let mut st = self.st_mut()?;
+        st.table(index)?;
+        blob.check(&self.db)?;
+        st.mutate(|st| {
+            st.ws.modified = true;
+            let txn = st.ws.txn;
+            blob.attach(&mut st.ws.alloc(), txn)
         })
     }
 
@@ -403,16 +499,16 @@ impl WriteTxn {
             .guard(|st| writer.write(&self.db.pager, &mut st.ws, data))
     }
 
-    pub(crate) fn blob_finish(&self, writer: ExtentWriter) -> Result<Vec<u8>> {
+    pub(crate) fn blob_finish(&self, mut writer: ExtentWriter) -> Result<Vec<u8>> {
         let mut st = self.st_mut()?;
         st.blob_open = false;
-        st.guard(|st| writer.finish(&self.db.pager, &mut st.ws))
+        st.guard(|st| writer.finish(&self.db.pager, &mut st.ws)?.stored(st.ws.txn))
     }
 
     pub(crate) fn blob_abort(&self, writer: ExtentWriter) {
         if let Ok(mut st) = self.cell.try_borrow_mut() {
             st.blob_open = false;
-            if writer.abort(&mut st.ws).is_err() {
+            if writer.abort(&st.ws).is_err() {
                 st.failed = true;
             }
         }
@@ -422,10 +518,8 @@ impl WriteTxn {
         // After a failed fsync the kernel may have dropped dirty pages.
         Unfinished::new(&self.db).finish(self.db.pager.sync())?;
         if let Some(state) = &mut self.cell.get_mut().state {
-            let older_pages = state.durable_pages;
-            state.mark_durable();
-            let keep = state.meta.next_page.max(older_pages);
-            self.db.pager.trim(keep, super::commit::TRIM_SLACK);
+            let keep = state.mark_durable();
+            self.db.trim(keep, super::commit::TRIM_SLACK);
         }
         Ok(())
     }
@@ -441,7 +535,7 @@ impl Source for WriteTxn {
     }
 
     fn page_limit(&self) -> u64 {
-        self.st().map_or(u64::MAX, |st| st.ws.alloc.next_page())
+        self.st().map_or(u64::MAX, |st| st.ws.alloc().next_page())
     }
 
     fn table_generation(&self, index: usize) -> Option<u64> {
@@ -453,10 +547,9 @@ impl Source for WriteTxn {
 impl Drop for WriteTxn {
     fn drop(&mut self) {
         let st = self.cell.get_mut();
-        if let Some(mut state) = st.state.take() {
+        if let Some(state) = st.state.take() {
             // A no-op after a commit, which persisted the log.
-            st.ws.alloc.rollback();
-            state.alloc = mem::take(&mut st.ws.alloc);
+            st.ws.alloc().rollback();
             self.db.release_writer(state);
         }
     }

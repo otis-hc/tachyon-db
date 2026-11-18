@@ -1,12 +1,6 @@
 //! Reads in place allocate nothing, measured by counting every allocation
 //! this thread makes.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::arithmetic_side_effects,
-    reason = "tests report failure by panicking"
-)]
-
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,

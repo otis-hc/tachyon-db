@@ -1,13 +1,5 @@
 //! Backups: what leaves the process, and what a restore accepts.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "tests report failure by panicking"
-)]
-
 use std::{
     fs,
     io::{self, Write},
@@ -15,37 +7,17 @@ use std::{
     process,
 };
 
-use tachyon_db::{
-    BackupMode, Db, Encryption, EncryptionKey, Error, Options, Provider, TableDef, io::Memory,
-};
+use tachyon_db::{BackupMode, Db, Encryption, EncryptionKey, Error, Options, TableDef, io::Memory};
+
+use crate::common::{bytes, contains, every_cipher, temp_path};
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 
-fn every_cipher() -> impl Iterator<Item = Encryption> {
-    Provider::ALL.iter().flat_map(|&provider| {
-        provider.ciphers().iter().map(move |&cipher| Encryption {
-            key: EncryptionKey::new(rand::random()),
-            provider,
-            cipher,
-        })
-    })
-}
-
-fn options(encryption: &Encryption) -> Options {
+fn keyed(encryption: Option<Encryption>) -> Options {
     Options {
-        encryption: Some(encryption.clone()),
+        encryption,
         ..Options::default()
     }
-}
-
-fn bytes(len: usize) -> Vec<u8> {
-    let mut out = vec![0; len];
-    rand::fill(&mut out[..]);
-    out
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn put(db: &Db, key: u64, value: &[u8]) {
@@ -76,52 +48,34 @@ fn leftovers(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn temp_path() -> PathBuf {
-    std::env::temp_dir().join(format!("tachyon-backup-{:x}.db", rand::random::<u64>()))
-}
-
+/// An encrypted backup shows nothing and restores only with the same key,
+/// while a plaintext one has to be asked for and opens without one.
 #[test]
-fn encrypted_backup_needs_the_same_key_and_shows_nothing() {
+fn an_encrypted_backup_stays_encrypted_unless_asked() {
     for encryption in every_cipher() {
         let (small, blob) = (bytes(32), bytes(100_000));
-        let db = Db::in_memory(options(&encryption)).unwrap();
+        let db = Db::in_memory(keyed(Some(encryption.clone()))).unwrap();
         put(&db, 1, &small);
         put(&db, 2, &blob);
 
         let backup = image(&db, BackupMode::default());
-        assert!(!contains(&backup, &small));
-        assert!(!contains(&backup, &blob[..64]));
-
+        assert!(!contains(&backup, &small) && !contains(&backup, &blob[..64]));
         let other = Encryption {
             key: EncryptionKey::new(rand::random()),
-            ..encryption
+            ..encryption.clone()
         };
-        let wrong =
-            Db::restore_with(backup.as_slice(), Memory::new(), options(&other)).unwrap_err();
-        assert!(matches!(wrong, Error::WrongKey));
-
-        let restored =
-            Db::restore_with(backup.as_slice(), Memory::new(), options(&encryption)).unwrap();
-        assert_eq!(get(&restored, 1), Some(small));
+        let restore = |options| Db::restore_with(backup.as_slice(), Memory::new(), options);
+        assert!(matches!(restore(keyed(Some(other))), Err(Error::WrongKey)));
+        let restored = restore(keyed(Some(encryption))).unwrap();
+        assert_eq!(get(&restored, 1).as_ref(), Some(&small));
         assert_eq!(get(&restored, 2), Some(blob));
-
         put(&restored, 3, b"after");
         restored.check_integrity().unwrap();
-    }
-}
-
-#[test]
-fn plaintext_is_opt_in_and_opens_without_a_key() {
-    for encryption in every_cipher() {
-        let value = bytes(32);
-        let db = Db::in_memory(options(&encryption)).unwrap();
-        put(&db, 1, &value);
 
         let backup = image(&db, BackupMode::Plaintext);
-        assert!(contains(&backup, &value));
-        let restored =
-            Db::restore_with(backup.as_slice(), Memory::new(), Options::default()).unwrap();
-        assert_eq!(get(&restored, 1), Some(value));
+        assert!(contains(&backup, &small));
+        let restored = Db::restore_with(backup.as_slice(), Memory::new(), keyed(None)).unwrap();
+        assert_eq!(get(&restored, 1), Some(small));
     }
 }
 
@@ -174,19 +128,15 @@ impl Write for CommitsMidway {
 #[test]
 fn commits_during_a_backup_do_not_disturb_it() {
     for encryption in every_cipher().map(Some).chain([None]) {
-        let options = Options {
-            encryption,
-            ..Options::default()
-        };
+        let options = keyed(encryption);
         let rows = 500;
         let db = Db::in_memory(options.clone()).unwrap();
         let values: Vec<_> = (0..rows).map(|_| bytes(500)).collect();
         db.write(|tx| {
             let mut table = tx.open(ROWS)?;
-            for (key, value) in (0..).zip(&values) {
-                table.insert(key, value.as_slice())?;
-            }
-            Ok(())
+            (0..)
+                .zip(&values)
+                .try_for_each(|(key, value)| table.insert(key, value.as_slice()).map(drop))
         })
         .unwrap();
 
@@ -198,10 +148,8 @@ fn commits_during_a_backup_do_not_disturb_it() {
         db.backup(&mut sink, BackupMode::AsStored).unwrap();
 
         let restored = Db::restore_with(sink.out.as_slice(), Memory::new(), options).unwrap();
-        assert_eq!(restored.read(|rx| Ok(rx.open(ROWS)?.len())).unwrap(), rows);
-        for (key, value) in (0..).zip(values) {
-            assert_eq!(get(&restored, key), Some(value));
-        }
+        let held = restored.read(|rx| rx.open(ROWS)?.iter().collect::<Result<Vec<_>, _>>());
+        assert!(held.unwrap().into_iter().map(|(_, v)| v).eq(values));
     }
 }
 
@@ -214,7 +162,7 @@ fn a_damaged_backup_is_refused() {
     let restore = |image: &[u8]| Db::restore_with(image, Memory::new(), Options::default());
 
     assert!(restore(&[]).is_err());
-    assert!(restore(&vec![0; 8192]).is_err());
+    assert!(restore(&[0; 8192]).is_err());
     // A cut that only takes the free list loses nothing, which is rebuilt.
     for pages in 1..backup.chunks(4096).len() {
         if let Ok(db) = restore(&backup[..pages * 4096]) {
@@ -243,12 +191,9 @@ fn a_damaged_backup_is_refused() {
 
 #[test]
 fn files_appear_whole_and_never_replace_anything() {
-    let encryption = every_cipher().next();
-    let options = Options {
-        encryption,
-        ..Options::default()
-    };
-    let (source, backup, target) = (temp_path(), temp_path(), temp_path());
+    let options = keyed(every_cipher().next());
+    let [source, backup, target, plain, failed] = ["src", "backup", "target", "plain", "failed"]
+        .map(|tag| temp_path(&format!("backup-{tag}")));
     let value = bytes(32);
 
     let db = Db::open(&source, options.clone()).unwrap();
@@ -273,16 +218,14 @@ fn files_appear_whole_and_never_replace_anything() {
     assert!(matches!(&live, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
 
     let restored = Db::restore(fs::File::open(&backup).unwrap(), &target, options.clone()).unwrap();
-    assert_eq!(get(&restored, 1), Some(value.clone()));
+    assert_eq!(get(&restored, 1).as_ref(), Some(&value));
     drop(restored);
 
     let again = Db::restore(fs::File::open(&backup).unwrap(), &target, options.clone());
     assert!(again.is_err());
-    let failed = temp_path();
     assert!(Db::restore(&b"not a backup"[..], &failed, options).is_err());
     assert!(!failed.exists() && leftovers(&failed).is_empty());
 
-    let plain = temp_path();
     db.backup_to(&plain, BackupMode::Plaintext).unwrap();
     assert_eq!(
         get(&Db::open(&plain, Options::default()).unwrap(), 1),

@@ -10,6 +10,7 @@ use crate::{
     Key, Result, Value,
     blob::{self, BlobRef, Stored},
     btree::{Entry, Source},
+    crypto::Wiped,
     num::to_u64,
     txn::Snapshot,
 };
@@ -35,11 +36,11 @@ pub struct Ref<K: Key + ?Sized, V: Value + ?Sized> {
 }
 
 enum OffPage {
-    Read(Vec<u8>),
+    Read(Wiped<u8>),
     Unread {
         snapshot: Snapshot,
         blob: BlobRef,
-        bytes: OnceLock<Vec<u8>>,
+        bytes: OnceLock<Wiped<u8>>,
     },
 }
 

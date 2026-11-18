@@ -56,7 +56,7 @@ pub struct BlobReader {
 }
 
 enum Data {
-    Inline(Vec<u8>),
+    Inline(Wiped<u8>),
     Paged(Box<Paged>),
 }
 
@@ -71,7 +71,7 @@ struct Paged {
 impl BlobReader {
     pub(crate) fn new(snapshot: Snapshot, stored: &[u8]) -> Result<Self> {
         let (data, len) = match decode(stored)? {
-            Stored::Inline(value) => (Data::Inline(value.to_vec()), to_u64(value.len())),
+            Stored::Inline(value) => (Data::Inline(Wiped(value.to_vec())), to_u64(value.len())),
             Stored::Blob(blob) => {
                 blob.check_len(&snapshot.db.pager)?;
                 let len = blob.len;

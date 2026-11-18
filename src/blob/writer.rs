@@ -1,6 +1,8 @@
 //! Streaming writes: a value goes to fresh extents through one fixed-size
 //! buffer, so its size never reaches memory.
 
+use std::mem;
+
 use super::{BlobId, BlobRef, Extent, inline, max_extents, seal_crc_pages};
 use crate::{
     Error, Result,
@@ -12,46 +14,111 @@ use crate::{
 };
 
 /// Bytes buffered between writes; a multiple of every page size.
-const CHUNK: usize = 256 << 10;
+pub(crate) const CHUNK: usize = 256 << 10;
+
+/// Where a blob's pages go.
+pub(crate) trait Place {
+    /// Room for up to `run` more pages of a blob laid out in `extents`: where
+    /// it starts and how many pages it has.
+    fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)>;
+}
+
+impl Place for WriteSet {
+    /// Extends the last extent in place when possible. Once the reference
+    /// nears its extent limit, grows at the file's end, which extends it unless
+    /// a staged blob's lease is in the way.
+    fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)> {
+        self.modified = true;
+        let mut alloc = self.alloc();
+        if let Some(last) = extents.last() {
+            let end = add(last.start, last.pages)?;
+            if alloc.alloc_at(end, run)? {
+                return Ok((end, run));
+            }
+        }
+        let start = if extents.len().saturating_add(1) >= max_extents(pager.page_size()) {
+            alloc.alloc_tail(run)?
+        } else {
+            alloc.alloc(run)?
+        };
+        Ok((start, run))
+    }
+}
+
+/// Fills the lowest free pages below a page first, however short their runs,
+/// to move a blob toward the front of the file.
+pub(crate) struct Below<'a>(pub(crate) &'a mut WriteSet, pub(crate) u64);
+
+impl Place for Below<'_> {
+    fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)> {
+        if extents.len().saturating_add(1) < max_extents(pager.page_size()) {
+            let low = self.0.alloc().alloc_below(run, self.1)?;
+            if let Some(found) = low {
+                self.0.modified = true;
+                return Ok(found);
+            }
+        }
+        self.0.place(pager, extents, run)
+    }
+}
+
+/// A value once written: in a leaf, or a blob whose `txn` is left to whoever
+/// stores the reference.
+pub(crate) enum Written {
+    Inline(Wiped<u8>),
+    Blob(BlobRef),
+}
+
+impl Written {
+    /// The stored form, as written by transaction `txn`.
+    pub(crate) fn stored(self, txn: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Inline(value) => Ok(inline(&value)),
+            Self::Blob(mut blob) => {
+                blob.txn = txn;
+                blob.encode()
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Self::Inline(value) => to_u64(value.0.len()),
+            Self::Blob(blob) => blob.len,
+        }
+    }
+}
+
+const fn unwritten() -> BlobRef {
+    BlobRef {
+        len: 0,
+        // Replaced on the first flush.
+        id: BlobId::Plain(0),
+        txn: 0,
+        extents: Vec::new(),
+    }
+}
 
 pub(crate) struct ExtentWriter {
     buf: Wiped<u8>,
     blob: BlobRef,
     /// Pages written so far.
     pages: u64,
-    /// Fill the lowest free pages below this one first, whatever their runs.
-    below: Option<u64>,
 }
 
 impl ExtentWriter {
     pub(crate) fn new() -> Self {
         Self {
             buf: Wiped(Vec::with_capacity(CHUNK)),
-            blob: BlobRef {
-                len: 0,
-                // Replaced on the first flush.
-                id: BlobId::Plain(0),
-                txn: 0,
-                extents: Vec::new(),
-            },
+            blob: unwritten(),
             pages: 0,
-            below: None,
-        }
-    }
-
-    /// A writer that fills the lowest free pages below page `below` first,
-    /// however short their runs, to move a blob toward the front of the file.
-    pub(crate) fn below(below: u64) -> Self {
-        Self {
-            below: Some(below),
-            ..Self::new()
         }
     }
 
     pub(crate) fn write(
         &mut self,
         pager: &Pager,
-        ws: &mut WriteSet,
+        to: &mut dyn Place,
         mut data: &[u8],
     ) -> Result<()> {
         // Whole pages, as only the last one may be padded.
@@ -67,31 +134,32 @@ impl ExtentWriter {
             self.blob.len = add(self.blob.len, to_u64(head.len()))?;
             data = rest;
             if self.buf.len() >= limit {
-                self.flush(pager, ws)?;
+                self.flush(pager, to)?;
             }
         }
         Ok(())
     }
 
-    /// The stored form: inline if it fits in a leaf, else a blob reference.
-    pub(crate) fn finish(mut self, pager: &Pager, ws: &mut WriteSet) -> Result<Vec<u8>> {
+    /// Inline if it fits in a leaf, else a blob. Leaves the writer empty.
+    pub(crate) fn finish(&mut self, pager: &Pager, to: &mut dyn Place) -> Result<Written> {
         if self.blob.extents.is_empty() && self.buf.len() < max_inline(pager.page_size()) {
-            return Ok(inline(&self.buf));
+            return Ok(Written::Inline(mem::take(&mut self.buf)));
         }
-        self.flush(pager, ws)?;
-        self.blob.txn = ws.txn;
-        self.blob.encode()
+        self.flush(pager, to)?;
+        self.pages = 0;
+        Ok(Written::Blob(mem::replace(&mut self.blob, unwritten())))
     }
 
     /// Returns the pages of an unfinished value.
-    pub(crate) fn abort(self, ws: &mut WriteSet) -> Result<()> {
+    pub(crate) fn abort(self, ws: &WriteSet) -> Result<()> {
+        let mut alloc = ws.alloc();
         self.blob
             .extents
             .iter()
-            .try_for_each(|e| ws.alloc.free_now(e.start, e.pages))
+            .try_for_each(|e| alloc.free_now(e.start, e.pages))
     }
 
-    fn flush(&mut self, pager: &Pager, ws: &mut WriteSet) -> Result<()> {
+    fn flush(&mut self, pager: &Pager, to: &mut dyn Place) -> Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -110,12 +178,20 @@ impl ExtentWriter {
         };
         self.buf.clear();
         self.pages = add(self.pages, to_u64(count))?;
-        ws.modified = true;
         let mut writes = Vec::new();
         let mut left = &data[..];
         while !left.is_empty() {
             let run = to_u64(left.len().div_ceil(pager.page_size()));
-            let (start, placed) = self.place(pager, ws, run)?;
+            let (start, placed) = to.place(pager, &self.blob.extents, run)?;
+            match self.blob.extents.last_mut() {
+                Some(last) if add(last.start, last.pages)? == start => {
+                    last.pages = add(last.pages, placed)?;
+                }
+                _ => self.blob.extents.push(Extent {
+                    start,
+                    pages: placed,
+                }),
+            }
             let (head, rest) = left.split_at(to_usize(placed)?.saturating_mul(pager.page_size()));
             writes.push(PageWrite {
                 offset: pager.offset(start)?,
@@ -124,41 +200,5 @@ impl ExtentWriter {
             left = rest;
         }
         pager.write(writes)
-    }
-
-    /// Puts up to `run` pages somewhere, returning where and how many.
-    fn place(&mut self, pager: &Pager, ws: &mut WriteSet, run: u64) -> Result<(u64, u64)> {
-        let room = self.blob.extents.len().saturating_add(1) < max_extents(pager.page_size());
-        if let Some(below) = self.below.filter(|_| room)
-            && let Some((start, pages)) = ws.alloc.alloc_below(run, below)?
-        {
-            match self.blob.extents.last_mut() {
-                Some(last) if add(last.start, last.pages)? == start => {
-                    last.pages = add(last.pages, pages)?;
-                }
-                _ => self.blob.extents.push(Extent { start, pages }),
-            }
-            return Ok((start, pages));
-        }
-        Ok((self.place_whole(pager, ws, run)?, run))
-    }
-
-    /// Extends the last extent in place when possible; once the reference
-    /// nears its extent limit, grows at the file's end, which always extends.
-    fn place_whole(&mut self, pager: &Pager, ws: &mut WriteSet, run: u64) -> Result<u64> {
-        if let Some(last) = self.blob.extents.last_mut() {
-            let end = add(last.start, last.pages)?;
-            if ws.alloc.alloc_at(end, run)? {
-                last.pages = add(last.pages, run)?;
-                return Ok(end);
-            }
-        }
-        let start = if self.blob.extents.len().saturating_add(1) >= max_extents(pager.page_size()) {
-            ws.alloc.alloc_tail(run)?
-        } else {
-            ws.alloc.alloc(run)?
-        };
-        self.blob.extents.push(Extent { start, pages: run });
-        Ok(start)
     }
 }

@@ -1,11 +1,11 @@
 //! The table API: several handles at once, tuple keys, reverse ranges, and
 //! the runtime guards for what the borrow checker cannot see.
 
-#![allow(clippy::unwrap_used, reason = "tests report failure by panicking")]
-
 use std::io::Write;
 
 use tachyon_db::{Db, Error, Options, TableDef};
+
+use crate::common::temp_path;
 
 const COUNTS: TableDef<str, u64> = TableDef::new("counts");
 
@@ -139,63 +139,10 @@ fn commit_refuses_a_forgotten_blob_writer() {
     db.check_integrity().unwrap();
 }
 
-/// Waiters on the write lock must all fail once a commit poisons the
-/// database, however they interleave with it.
-#[test]
-fn poison_wakes_every_writer() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    use tachyon_db::io::{IoBackend, Memory, PageWrite};
-
-    #[derive(Debug)]
-    struct Failing(Memory, Arc<AtomicBool>);
-
-    impl IoBackend for Failing {
-        fn size(&self) -> std::io::Result<u64> {
-            self.0.size()
-        }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-            self.0.read_at(offset, buf)
-        }
-        fn write_batch(&self, writes: Vec<PageWrite>) -> std::io::Result<()> {
-            self.0.write_batch(writes)
-        }
-        fn sync(&self) -> std::io::Result<()> {
-            if self.1.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("injected"));
-            }
-            self.0.sync()
-        }
-        fn name(&self) -> &'static str {
-            "failing"
-        }
-    }
-
-    let fail = Arc::new(AtomicBool::new(false));
-    let backend = Failing(Memory::new(), Arc::clone(&fail));
-    let db = Db::open_with(backend, Options::default()).unwrap();
-    let tx = db.begin_write().unwrap();
-    let waiters: Vec<_> = (0..4)
-        .map(|_| {
-            let db = db.clone();
-            std::thread::spawn(move || matches!(db.begin_write(), Err(Error::Poisoned)))
-        })
-        .collect();
-    fail.store(true, Ordering::Relaxed);
-    tx.table::<u64, u64>("t").unwrap().insert(1, 1).unwrap();
-    assert!(tx.commit().is_err());
-    for waiter in waiters {
-        assert!(waiter.join().unwrap());
-    }
-}
-
 /// Options no open can use are refused before the file is created.
 #[test]
 fn bad_options_leave_no_file() {
-    let path = std::env::temp_dir().join(format!("tachyon-bad-{:x}.db", rand::random::<u64>()));
+    let path = temp_path("bad");
     let options = Options {
         page_size: rand::random_range(4097..8192),
         ..Options::default()

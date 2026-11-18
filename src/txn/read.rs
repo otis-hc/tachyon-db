@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    Error, Key, Result, Table, TableDef, Value,
+    Error, IndexedDef, IndexedTable, Key, Result, Table, TableDef, Value,
     btree::{self, Node, Source},
     catalog::TableMeta,
     db::Inner,
@@ -76,12 +76,22 @@ impl ReadTxn {
     /// Fails with [`Error::TableNotFound`] if there's no such table, and with
     /// [`Error::TypeMismatch`] if it was created with other key or value types.
     pub fn table<K: Key + ?Sized, V: Value + ?Sized>(&self, name: &str) -> Result<Table<'_, K, V>> {
-        let catalog = self.snapshot.published.meta.catalog;
-        let (root, len) = btree::find(self, catalog, name.as_bytes(), |leaf, i| {
-            TableMeta::open(leaf.value(i), name, &K::type_name(), &V::type_name())
-        })?
-        .ok_or_else(|| Error::TableNotFound(name.to_owned()))??;
+        let (root, len) = self.open_table(name, &K::type_name(), &V::type_name())?;
         Ok(Table::new(self, root, len))
+    }
+
+    /// The root and length of table `name`, which must hold `key_type -> value_type`.
+    pub(crate) fn open_table(
+        &self,
+        name: &str,
+        key_type: &str,
+        value_type: &str,
+    ) -> Result<(Option<NodePtr>, u64)> {
+        let catalog = self.snapshot.published.meta.catalog;
+        btree::find(self, catalog, name.as_bytes(), |leaf, i| {
+            TableMeta::open(leaf.value(i), name, key_type, value_type)
+        })?
+        .ok_or_else(|| Error::TableNotFound(name.to_owned()))?
     }
 
     /// Opens the table `def` declares.
@@ -95,7 +105,21 @@ impl ReadTxn {
         self.table(def.name())
     }
 
-    /// The names of all tables, in sorted order.
+    /// Opens the table `def` declares along with its indexes, for lookups by
+    /// them; see [`IndexedDef`].
+    ///
+    /// # Errors
+    /// Fails as [`table`](Self::table) does, and with [`Error::InvalidName`]
+    /// for an invalid table or index name. A lookup by an index that no write
+    /// transaction has built yet fails with [`Error::TableNotFound`].
+    pub fn indexed<K: Key + ?Sized, V: Value + ?Sized + 'static>(
+        &self,
+        def: IndexedDef<K, V>,
+    ) -> Result<IndexedTable<'_, K, V>> {
+        IndexedTable::open(self, def)
+    }
+
+    /// The names of all tables, in sorted order. Index tables aren't listed.
     ///
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.

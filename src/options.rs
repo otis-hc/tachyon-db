@@ -34,7 +34,8 @@ pub enum Durability {
     /// any commit made since the last [`Db::sync`](crate::Db::sync).
     ///
     /// Call `sync` periodically: pages freed by a commit can't be reused until
-    /// it is durable, so the file keeps growing without it.
+    /// it is durable, so the file keeps growing without it, and only the first
+    /// commit after a sync compacts the file.
     Eventual,
 }
 

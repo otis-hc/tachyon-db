@@ -85,8 +85,10 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    /// RFC 3720's CRC32C vectors, and the check value of the CRC catalogue's
+    /// CRC-32/ISO-HDLC entry.
     #[test]
-    fn rfc3720_vectors() {
+    fn standard_vectors() {
         let ascending: Vec<u8> = (0..32).collect();
         let descending: Vec<u8> = (0..32).rev().collect();
         assert_eq!(crc32c(&[0; 32]), 0x8A91_36AA);
@@ -94,11 +96,6 @@ mod tests {
         assert_eq!(crc32c(&ascending), 0x46DD_794E);
         assert_eq!(crc32c(&descending), 0x113F_DB5C);
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
-    }
-
-    /// The check value of the CRC catalogue's CRC-32/ISO-HDLC entry.
-    #[test]
-    fn iso_hdlc_check_value() {
         assert_eq!(update_iso_hdlc(0, b"123456789"), 0xCBF4_3926);
     }
 

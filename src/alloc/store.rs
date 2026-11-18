@@ -77,11 +77,11 @@ pub(crate) fn store(
     for &page in chain {
         alloc.free_later(txn, page, 1)?;
     }
-    // Allocating never adds extents, so the snapshot cannot outgrow the
-    // pages counted before allocating them.
-    let fresh = (0..pages_for(alloc.snapshot_len()))
-        .map(|_| alloc.alloc(1))
-        .collect::<Result<Vec<_>>>()?;
+    // Growing the file past a staged lease adds extents, which must fit too.
+    let mut fresh = Vec::new();
+    while fresh.len() < pages_for(alloc.snapshot_len()) {
+        fresh.push(alloc.alloc(1)?);
+    }
     let head = write_chain(pager, txn, None, &fresh, &alloc.encode_snapshot(), writes)?;
     alloc.clear_log();
     Ok((Some(head), fresh))

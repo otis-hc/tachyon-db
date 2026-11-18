@@ -18,8 +18,8 @@ pub enum Error {
     /// A change failed part-way, so this transaction can't commit and has to
     /// be dropped. The database itself is fine.
     TransactionFailed,
-    /// An earlier commit failed part-way, so this handle can't tell what
-    /// reached the disk. Reopen the database to recover its last commit.
+    /// A failed sync lost commits that readers still hold, so writing waits
+    /// until they end. See [`Db::begin_write`](crate::Db::begin_write).
     Poisoned,
     /// An encoded key or table name is longer than a quarter of a page.
     KeyTooLarge {
@@ -49,6 +49,17 @@ pub enum Error {
     /// A [`BlobWriter`](crate::BlobWriter) is open, which rules out other
     /// changes to the transaction. Finish or drop it first.
     BlobWriterOpen,
+    /// A [`StagedBlob`](crate::StagedBlob) can't be attached here: it was
+    /// staged on another database, or before this one recovered from a failed
+    /// commit, which drops what was staged. Stage it again.
+    StagedBlobInvalid,
+    /// The table has indexes, so changing it through a plain
+    /// [`TableMut`](crate::TableMut) would leave them stale. Change it through
+    /// [`WriteTxn::indexed`](crate::WriteTxn::indexed).
+    TableIndexed(String),
+    /// A table or index name holds a `\0`, which separates them in the
+    /// catalog, or an index name is empty or declared twice.
+    InvalidName(String),
     /// The key doesn't open this file, or it isn't an encrypted database. An
     /// encrypted file has no marker, so the two can't be told apart.
     WrongKey,
@@ -65,7 +76,7 @@ impl fmt::Display for Error {
             Self::TransactionFailed => {
                 f.write_str("a change failed part-way; drop this transaction")
             }
-            Self::Poisoned => f.write_str("an earlier commit failed; reopen the database"),
+            Self::Poisoned => f.write_str("a failed sync lost commits that readers still hold"),
             Self::KeyTooLarge { len, max } => write!(f, "key of {len} bytes exceeds {max}"),
             Self::TableNotFound(name) => write!(f, "table {name:?} does not exist"),
             Self::TypeMismatch {
@@ -76,6 +87,16 @@ impl fmt::Display for Error {
             Self::InvalidOptions(what) => write!(f, "invalid options: {what}"),
             Self::TableModified => f.write_str("table changed by another handle during iteration"),
             Self::BlobWriterOpen => f.write_str("a blob writer is open in this transaction"),
+            Self::StagedBlobInvalid => {
+                f.write_str("staged blob belongs to another database or was lost to a recovery")
+            }
+            Self::TableIndexed(name) => {
+                write!(
+                    f,
+                    "table {name:?} has indexes; change it through WriteTxn::indexed"
+                )
+            }
+            Self::InvalidName(name) => write!(f, "invalid table or index name {name:?}"),
             Self::WrongKey => f.write_str("wrong key, or not an encrypted database"),
             Self::Crypto(what) => write!(f, "encryption failure: {what}"),
         }

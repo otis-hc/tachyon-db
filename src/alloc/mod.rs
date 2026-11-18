@@ -15,10 +15,16 @@
 //! 2 txn u64 start u64 len u64  extent freed by txn, pending
 //! 3 txn u64                    pending extents up to txn reclaimed
 //! ```
+//!
+//! Blob stagers lease pages outside the log; see [`stage`].
 
+mod stage;
 pub(crate) mod store;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     Error, Result,
@@ -44,6 +50,9 @@ const fn outside() -> Error {
     Error::Corruption("freed pages outside the file")
 }
 
+/// The allocator, shared by the write transaction and blob stagers.
+pub(crate) type Shared = Arc<Mutex<Allocator>>;
+
 #[derive(Debug)]
 enum Change {
     /// The free extent at `start` changed length; `None` is absent.
@@ -62,35 +71,49 @@ enum Change {
         upto: u64,
         taken: BTreeMap<u64, Vec<(u64, u64)>>,
     },
+    /// A staged lease became (`Some`) or stopped being (`None`) a free extent
+    /// on disk, staying out of `free` either way.
+    Staged {
+        start: u64,
+        len: Option<u64>,
+    },
+    /// A staged lease was attached, `used` pages of it; its spare stayed
+    /// staged if `kept`. Nothing on disk.
+    Attach {
+        start: u64,
+        pages: u64,
+        used: u64,
+        kept: bool,
+    },
 }
 
 impl Change {
     const fn encoded_len(&self) -> usize {
         match self {
-            Self::Free { new: Some(_), .. } => SET_LEN,
-            Self::Free { new: None, .. } => DEL_LEN,
+            Self::Free { new: Some(_), .. } | Self::Staged { len: Some(_), .. } => SET_LEN,
+            Self::Free { new: None, .. } | Self::Staged { len: None, .. } => DEL_LEN,
             Self::Pending { .. } => PENDING_LEN,
             Self::Reclaim { .. } => RECLAIM_LEN,
+            Self::Attach { .. } => 0,
         }
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
         match *self {
             Self::Free {
-                start,
-                new: Some(len),
-                ..
-            } => {
-                out.put_u8(SET);
-                out.put_u64(start);
-                out.put_u64(len);
+                start, new: len, ..
             }
-            Self::Free {
-                start, new: None, ..
-            } => {
-                out.put_u8(DEL);
-                out.put_u64(start);
+            | Self::Staged { start, len } => {
+                if let Some(len) = len {
+                    out.put_u8(SET);
+                    out.put_u64(start);
+                    out.put_u64(len);
+                } else {
+                    out.put_u8(DEL);
+                    out.put_u64(start);
+                }
             }
+            Self::Attach { .. } => {}
             Self::Pending { txn, start, pages } => {
                 out.put_u8(PENDING);
                 out.put_u64(txn);
@@ -122,6 +145,15 @@ pub(crate) struct Allocator {
     log_len: usize,
     /// `next_page` when the log started.
     log_base: u64,
+    /// Entries of `log` from before the transaction changed anything, which
+    /// rollback keeps.
+    base: usize,
+    /// Encoded size of those.
+    base_len: usize,
+    /// Pages leased to blob stagers: start to length.
+    staged: BTreeMap<u64, u64>,
+    /// Leases released mid-transaction, to go back once it ends.
+    deferred: Vec<u64>,
 }
 
 impl Allocator {
@@ -135,6 +167,10 @@ impl Allocator {
             log: Vec::new(),
             log_len: 0,
             log_base: next_page,
+            base: 0,
+            base_len: 0,
+            staged: BTreeMap::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -188,8 +224,9 @@ impl Allocator {
             .fold(0, u64::saturating_add)
     }
 
+    /// Extends the file, past any staged leases in the way.
     pub(crate) fn alloc_tail(&mut self, pages: u64) -> Result<u64> {
-        let start = self.next_page;
+        let start = self.tail_room(pages)?;
         self.next_page = add(start, pages)?;
         Ok(start)
     }
@@ -198,6 +235,9 @@ impl Allocator {
     pub(crate) fn alloc_at(&mut self, start: u64, pages: u64) -> Result<bool> {
         let end = add(start, pages)?;
         if start == self.next_page {
+            if self.staged.range(start..end).next().is_some() {
+                return Ok(false);
+            }
             self.next_page = end;
             return Ok(true);
         }
@@ -224,6 +264,9 @@ impl Allocator {
         if pages == 0 || start < FIRST_DATA_PAGE || end > self.next_page {
             return Err(outside());
         }
+        if self.staged_overlaps(start, end) {
+            return Err(double_free());
+        }
         if let Some((&s, &len)) = self.free.range(..=start).next_back() {
             let e = add(s, len)?;
             if e > start {
@@ -244,7 +287,7 @@ impl Allocator {
             }
         }
         if end == self.next_page {
-            self.next_page = start;
+            self.cut_to(start);
         } else {
             self.set_free(start, Some(end.saturating_sub(start)));
         }
@@ -293,15 +336,24 @@ impl Allocator {
         self.free_pages
     }
 
-    /// Every extent not in use: free and pending.
+    /// Every extent not in use: free, staged and pending.
     pub(crate) fn unused(&self) -> impl Iterator<Item = (u64, u64)> {
         let pending = self.pending.values().flatten().copied();
-        self.free.iter().map(|(&s, &l)| (s, l)).chain(pending)
+        self.free
+            .iter()
+            .map(|(&s, &l)| (s, l))
+            .chain(self.staged_on_disk())
+            .chain(pending)
     }
 
-    /// Undoes every change since the last [`clear_log`](Self::clear_log).
+    /// Undoes the transaction's changes since the last
+    /// [`clear_log`](Self::clear_log), keeping those of blob stagers.
     pub(crate) fn rollback(&mut self) {
-        while let Some(change) = self.log.pop() {
+        let mut detached = Vec::new();
+        while self.log.len() > self.base {
+            let Some(change) = self.log.pop() else {
+                break;
+            };
             match change {
                 Change::Free { start, old, .. } => drop(self.apply_free(start, old)),
                 Change::Pending { txn, .. } => {
@@ -313,10 +365,26 @@ impl Allocator {
                     }
                 }
                 Change::Reclaim { taken, .. } => self.pending.extend(taken),
+                Change::Staged { .. } => {}
+                Change::Attach {
+                    start,
+                    pages,
+                    used,
+                    kept,
+                } => {
+                    if kept {
+                        let spare = start.saturating_add(used);
+                        self.staged.remove(&spare);
+                        self.deferred.retain(|&s| s != spare);
+                    }
+                    detached.push((start, pages));
+                }
             }
         }
-        self.log_len = 0;
+        self.log_len = self.base_len;
         self.next_page = self.log_base;
+        // Best effort: what fails stays out of use until the database reopens.
+        drop(self.detach(detached));
     }
 
     /// Encoded size of the changes since the last [`clear_log`](Self::clear_log).
@@ -338,20 +406,28 @@ impl Allocator {
         self.log.clear();
         self.log_len = 0;
         self.log_base = self.next_page;
+        self.mark_base();
+        // Best effort, as in `rollback`.
+        drop(self.settle());
     }
 
     /// Encoded size of [`encode_snapshot`](Self::encode_snapshot).
     pub(crate) fn snapshot_len(&self) -> usize {
         let pending: usize = self.pending.values().map(Vec::len).sum();
+        let extents = self
+            .free
+            .len()
+            .saturating_add(self.staged_on_disk().count());
         SET_LEN
-            .saturating_mul(self.free.len())
+            .saturating_mul(extents)
             .saturating_add(PENDING_LEN.saturating_mul(pending))
     }
 
     /// The log that rebuilds the current state from empty.
     pub(crate) fn encode_snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.snapshot_len());
-        for (&start, &len) in &self.free {
+        let free = self.free.iter().map(|(&s, &l)| (s, l));
+        for (start, len) in free.chain(self.staged_on_disk()) {
             Change::Free {
                 start,
                 old: None,
@@ -483,9 +559,38 @@ mod tests {
         (alloc.free.clone(), alloc.pending.clone(), alloc.next_page)
     }
 
-    /// Random operations against a per-page model. Along the way, the
-    /// persisted snapshot plus logs must rebuild the state, and a rollback
-    /// must return to the last persisted one.
+    /// The state as persisted: leases on disk are free extents of their own.
+    fn on_disk(alloc: &Allocator) -> State {
+        let (mut free, pending, next) = state(alloc);
+        free.extend(alloc.staged_on_disk());
+        (free, pending, next)
+    }
+
+    /// Checks that `persisted` plus the pending log rebuild what's on disk, and
+    /// that exactly the pages not `used` are listed unused or lie past the end.
+    fn check(alloc: &Allocator, persisted: &[u8], used: &[bool]) {
+        let mut all = persisted.to_vec();
+        all.extend(alloc.encode_log());
+        let rebuilt = Allocator::decode(&all, alloc.next_page()).unwrap();
+        assert_eq!(state(&rebuilt), on_disk(alloc));
+        let mut unused = vec![false; used.len()];
+        for (start, len) in alloc.unused() {
+            for p in start..start + len {
+                let p = usize::try_from(p).unwrap();
+                assert!(!unused[p], "page {p} listed twice");
+                unused[p] = true;
+            }
+        }
+        let tail = usize::try_from(alloc.next_page()).unwrap();
+        for (p, &used) in used.iter().enumerate() {
+            assert_eq!(unused[p] || p >= tail, !used, "page {p}");
+        }
+    }
+
+    /// Random operations against a per-page model, staging included. Along the
+    /// way, the persisted snapshot plus logs must rebuild the state as it is on
+    /// disk, and a rollback must return to the last persisted one, but for
+    /// leases, which outlive it.
     #[test]
     fn matches_page_model() {
         #[derive(Clone, Copy, PartialEq, Debug)]
@@ -493,25 +598,34 @@ mod tests {
             Used,
             Pending(u64),
             Free,
+            Staged,
+        }
+        /// Marks pages as `to`, after checking they were `from`.
+        fn mark(model: &mut Vec<Page>, start: u64, pages: u64, to: Page, from: Option<Page>) {
+            for p in start..start + pages {
+                let p = usize::try_from(p).unwrap();
+                if p >= model.len() {
+                    model.resize(p + 1, Page::Free);
+                }
+                if let Some(from) = from {
+                    assert_eq!(model[p], from, "page {p} taken twice");
+                }
+                model[p] = to;
+            }
         }
         let first = usize::try_from(FIRST_DATA_PAGE).unwrap();
         let mut alloc = Allocator::new(FIRST_DATA_PAGE);
         let mut model = vec![Page::Used; first];
-        let (mut persisted, mut committed) = (Vec::new(), (state(&alloc), model.clone()));
-        let steps = 2000;
+        let (mut persisted, mut committed) = (Vec::new(), model.clone());
+        let mut leases: Vec<(u64, u64)> = Vec::new();
+        let steps = 4000;
         for txn in 1..steps {
-            match rand::random_range(0..12) {
+            let lease = rand::random_range(0..leases.len().max(1));
+            match rand::random_range(0..16) {
                 0..4 => {
                     let n = rand::random_range(1..8);
                     let start = alloc.alloc(n).unwrap();
-                    for p in start..start + n {
-                        let p = usize::try_from(p).unwrap();
-                        if p >= model.len() {
-                            model.resize(p + 1, Page::Free);
-                        }
-                        assert_eq!(model[p], Page::Free, "allocated a page in use");
-                        model[p] = Page::Used;
-                    }
+                    mark(&mut model, start, n, Page::Used, Some(Page::Free));
                 }
                 4..8 => {
                     let used: Vec<usize> = (first..model.len())
@@ -538,8 +652,29 @@ mod tests {
                 }
                 9 => {
                     alloc.rollback();
-                    model.clone_from(&committed.1);
-                    assert_eq!(state(&alloc), committed.0);
+                    model.clone_from(&committed);
+                }
+                10 | 11 => {
+                    let n = rand::random_range(1..64);
+                    let after = leases.last().filter(|_| rand::random_bool(0.5));
+                    let start = alloc.stage(n, after.map(|&(s, len)| s + len)).unwrap();
+                    mark(&mut model, start, n, Page::Staged, Some(Page::Free));
+                    mark(&mut committed, start, n, Page::Staged, None);
+                    leases.push((start, n));
+                }
+                12 if !leases.is_empty() => {
+                    let (start, n) = leases.swap_remove(lease);
+                    alloc.unstage(start).unwrap();
+                    mark(&mut model, start, n, Page::Free, None);
+                    mark(&mut committed, start, n, Page::Free, None);
+                }
+                13 if !leases.is_empty() => {
+                    let (start, n) = leases.swap_remove(lease);
+                    let used = rand::random_range(1..=n);
+                    alloc.attach(start, used).unwrap();
+                    mark(&mut model, start, n, Page::Free, None);
+                    mark(&mut model, start, used, Page::Used, None);
+                    mark(&mut committed, start, n, Page::Free, None);
                 }
                 _ => {
                     if rand::random_bool(0.3) {
@@ -549,27 +684,11 @@ mod tests {
                         persisted.extend(alloc.encode_log());
                     }
                     alloc.clear_log();
-                    let rebuilt = Allocator::decode(&persisted, alloc.next_page()).unwrap();
-                    assert_eq!(state(&rebuilt), state(&alloc));
-                    committed = (state(&alloc), model.clone());
+                    committed.clone_from(&model);
                 }
             }
-            let mut unused = vec![false; model.len()];
-            for (start, len) in alloc.unused() {
-                for p in start..start + len {
-                    let p = usize::try_from(p).unwrap();
-                    assert!(!unused[p], "page {p} listed twice");
-                    unused[p] = true;
-                }
-            }
-            let tail = usize::try_from(alloc.next_page()).unwrap();
-            for (p, page) in model.iter().enumerate() {
-                assert_eq!(
-                    unused[p] || p >= tail,
-                    *page != Page::Used,
-                    "page {p}: {page:?}"
-                );
-            }
+            let used: Vec<_> = model.iter().map(|&page| page == Page::Used).collect();
+            check(&alloc, &persisted, &used);
         }
     }
 }

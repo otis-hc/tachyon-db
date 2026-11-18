@@ -1,18 +1,9 @@
 //! Model-based test: random transactions run against the engine and a
 //! `BTreeMap`; any difference is a bug. Old snapshots are checked too.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "tests report failure by panicking"
-)]
-
-mod common;
-
-use common::{Model, TABLE, contents, random_key, random_op};
 use tachyon_db::{Db, Durability, Options, ReadTxn, io::Memory};
+
+use crate::common::{Model, TABLE, contents, random_key, random_txn};
 
 const ROUNDS: usize = 400;
 
@@ -110,11 +101,8 @@ fn matches_btreemap() {
     let mut snapshot: Option<(ReadTxn, Model)> = None;
 
     for round in 0..ROUNDS {
-        let tx = db.begin_write().unwrap();
         let mut next = model.clone();
-        for _ in 0..rand::random_range(1..40) {
-            random_op(&tx, &mut next);
-        }
+        let tx = random_txn(&db, &mut next, rand::random_range(1..40));
         // The transaction sees its own writes.
         let key = random_key();
         assert_eq!(
@@ -161,4 +149,70 @@ fn matches_btreemap() {
     db.sync().unwrap();
     db.check_integrity().unwrap();
     assert_eq!(db.begin_read().list_tables().unwrap(), Vec::<String>::new());
+}
+
+/// Readers on other threads keep whole snapshots while the writer rewrites,
+/// deletes, compacts and syncs: each commit stamps every row it keeps with
+/// one version, so a page reused under a reader shows up as a mix.
+#[test]
+fn readers_on_other_threads_see_whole_commits() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let stamp = |key: u64, version: u64| (key ^ version).to_le_bytes()[0];
+    let db = open(&Memory::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (db, done) = (db.clone(), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut reads = 0_u64;
+                while !done.load(Ordering::Relaxed) {
+                    let rx = db.begin_read();
+                    let Ok(table) = rx.table::<u64, [u8]>(TABLE) else {
+                        continue;
+                    };
+                    let mut versions = std::collections::BTreeSet::new();
+                    for entry in &table {
+                        let (key, value) = entry.unwrap();
+                        let version = u64::from_le_bytes(value[..8].try_into().unwrap());
+                        assert!(value[8..].iter().all(|&b| b == stamp(key, version)));
+                        versions.insert(version);
+                    }
+                    assert!(versions.len() <= 1, "rows of commits {versions:?}");
+                    reads += 1;
+                }
+                reads
+            })
+        })
+        .collect();
+
+    for version in 0..300_u64 {
+        db.write(|tx| {
+            let mut table = tx.table::<u64, [u8]>(TABLE)?;
+            table.retain(|_, _| rand::random_bool(0.8))?;
+            for key in 0..rand::random_range(50..400) {
+                // Some past the inline limit, so blobs get reused too.
+                let len = if rand::random_bool(0.05) { 9000 } else { 40 };
+                let mut value = version.to_le_bytes().to_vec();
+                value.resize(len, stamp(key, version));
+                table.insert(key, value)?;
+            }
+            table.retain(|_, v| v[..8] == version.to_le_bytes())
+        })
+        .unwrap();
+        if rand::random_bool(0.1) {
+            db.sync().unwrap();
+        }
+        if rand::random_bool(0.04) {
+            db.compact().unwrap();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    for reader in readers {
+        assert!(reader.join().unwrap() > 0);
+    }
+    db.check_integrity().unwrap();
 }

@@ -17,8 +17,8 @@ use std::{
 };
 
 use crate::{
-    Durability, Encryption, Error, Options, Protection, ReadTxn, Result, WriteTxn,
-    alloc::Allocator,
+    BlobStager, Durability, Encryption, Error, Options, Protection, ReadTxn, Result, WriteTxn,
+    alloc::{Allocator, Shared},
     crypto::Crypt,
     ecc::{self, CODEWORD},
     io::{IoBackend, Memory, PageWrite, Protected, read_retrying, spare_offset, stored_pages},
@@ -68,6 +68,11 @@ pub(crate) struct Inner {
     published: Mutex<Vec<Weak<Published>>>,
     poisoned: AtomicBool,
     recovery: Option<Recovery>,
+    /// Shared by the write transaction and blob stagers.
+    pub(crate) alloc: Shared,
+    /// Counts recoveries, which replace `alloc` and end every lease taken from
+    /// the one before. Stagers write under the read lock.
+    pub(crate) stage_gate: RwLock<u64>,
 }
 
 /// How a database file's space is used; see [`Db::stats`].
@@ -108,8 +113,6 @@ pub(crate) struct WriterState {
     pub(crate) oldest_slot_txn: u64,
     /// Where compaction goes on from.
     pub(crate) compact_from: crate::txn::Resume,
-    /// Held by the write transaction while one runs.
-    pub(crate) alloc: Allocator,
     /// Pages holding the persisted allocator of `meta`.
     pub(crate) freelist_pages: Vec<u64>,
 }
@@ -123,8 +126,10 @@ impl WriterState {
             .filter(|_| !self.freelist_pages.is_empty())
     }
 
-    /// Records that everything up to `meta` has reached the disk.
-    pub(crate) const fn mark_durable(&mut self) {
+    /// Records that everything up to `meta` has reached the disk. Returns the
+    /// pages a trim must keep: as many as either meta slot reaches.
+    pub(crate) fn mark_durable(&mut self) -> u64 {
+        let keep = self.meta.next_page.max(self.durable_pages);
         // The old durable slot becomes the fallback, now as synced as the other.
         if self.latest_slot != self.durable_slot {
             self.oldest_slot_txn = self.durable_txn;
@@ -132,6 +137,7 @@ impl WriterState {
         self.durable_txn = self.meta.txn;
         self.durable_slot = self.latest_slot;
         self.durable_pages = self.meta.next_page;
+        keep
     }
 
     /// Tells the next open that the last commit is whole, so it has nothing to
@@ -233,12 +239,12 @@ impl Db {
             (Protected::new(io, header, head), crypt)
         };
         let pager = Pager::new(io, options.cache_bytes, crypt);
-        let (state, recovery) = recovery::recover(&pager)?;
+        let (state, alloc, recovery) = recovery::recover(&pager)?;
         // Best effort: what's in memory is enough to run on.
         drop(pager.protected().heal_head());
         let repaired = recovery.is_some();
         let db = Self {
-            inner: Arc::new(Inner::new(pager, options, state, recovery)),
+            inner: Arc::new(Inner::new(pager, options, state, alloc, recovery)),
         };
         Ok((db, created || repaired))
     }
@@ -251,6 +257,43 @@ impl Db {
         ReadTxn::begin(&self.inner)
     }
 
+    /// Starts streaming a value to disk without the write transaction, so
+    /// other commits go on while it's written. A short transaction then stores
+    /// it with [`TableMut::attach`](crate::TableMut::attach), atomically with
+    /// whatever else it changes.
+    ///
+    /// Stagers run side by side, each on its own thread if need be. Their pages
+    /// count as free in [`stats`](Self::stats) until attached, and a crash or
+    /// a dropped [`StagedBlob`](crate::StagedBlob) frees them.
+    ///
+    /// ```
+    /// use std::{io::Write, thread};
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// let mut stager = db.stage();
+    /// let staged = thread::spawn(move || -> tachyon_db::Result<_> {
+    ///     stager.write_all(&[7; 1 << 20])?;
+    ///     stager.finish()
+    /// });
+    /// // Meanwhile, commits go on.
+    /// let tx = db.begin_write()?;
+    /// tx.table::<str, u64>("counters")?.insert("tracks", 1)?;
+    /// tx.commit()?;
+    ///
+    /// let tx = db.begin_write()?;
+    /// tx.table::<str, u64>("meta")?.insert("track", 1 << 20)?;
+    /// tx.table::<str, [u8]>("audio")?.attach("track", staged.join().unwrap()?)?;
+    /// tx.commit()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn stage(&self) -> BlobStager {
+        BlobStager::new(&self.inner)
+    }
+
     /// Starts the write transaction, waiting while another one is active.
     ///
     /// A thread holding a write transaction deadlocks if it calls this, or
@@ -258,11 +301,20 @@ impl Db {
     /// [`stats`](Self::stats), [`check_integrity`](Self::check_integrity), or
     /// [`sync`](Self::sync) under [`Durability::Eventual`].
     ///
+    /// After a failed commit or [`sync`](Self::sync), this first recovers the
+    /// last committed state from the disk, as reopening would, so an error
+    /// such as a full disk lasts only while the storage keeps failing.
+    ///
     /// # Errors
-    /// Fails with [`Error::Poisoned`] after a failed commit, and with
-    /// [`Error::Corruption`] if the free list is inconsistent.
+    /// Fails if that recovery does: with [`Error::Io`] while the storage still
+    /// fails, and with [`Error::Poisoned`] while readers hold commits that a
+    /// failed sync lost. Also fails with [`Error::Corruption`] if the free list
+    /// is inconsistent.
     pub fn begin_write(&self) -> Result<WriteTxn> {
-        let state = self.inner.acquire_writer(true)?.ok_or(Error::Poisoned)?;
+        let state = self
+            .inner
+            .acquire_writer(true)?
+            .ok_or(Error::Corruption("no writer state"))?;
         WriteTxn::begin(&self.inner, state)
     }
 
@@ -322,8 +374,10 @@ impl Db {
     /// [`Durability::Immediate`] it returns at once, having nothing to do.
     ///
     /// # Errors
-    /// Fails if the backend does, which poisons the database, as the kernel
-    /// may have dropped the dirty pages. Also fails as
+    /// Fails if the backend does, as [`commit`](WriteTxn::commit) can. The
+    /// kernel may have dropped the unsynced pages, so the next write
+    /// transaction recovers from the disk first, which can roll back to the
+    /// last sync that succeeded. Also fails as
     /// [`begin_write`](Self::begin_write) does.
     pub fn sync(&self) -> Result<()> {
         if self.inner.options.durability == Durability::Immediate {
@@ -337,11 +391,14 @@ impl Db {
     ///
     /// Commits do this on their own while an eighth or more of the file is
     /// unused, moving a few pages off its end each time, so a database that
-    /// keeps being written stays near its live size whatever it deletes. This
+    /// keeps being written stays near its live size whatever it deletes.
+    /// Under [`Durability::Eventual`] only the first commit after each sync
+    /// does, as pages moved off stay reserved until a sync anyway. This
     /// does it at once, which suits a large delete with no commits to follow.
-    /// It commits in rounds, waiting for the active write transaction before
-    /// each, and stops once a few rounds in a row leave the file as long. A
-    /// reader keeps the pages its snapshot needs, so those it holds stay.
+    /// It commits and syncs in rounds, waiting for the active write
+    /// transaction before each, and stops once a few passes over every table
+    /// leave the file no shorter. A reader keeps the pages its snapshot needs,
+    /// so those it holds stay.
     ///
     /// ```
     /// use tachyon_db::{Db, Options};
@@ -361,25 +418,33 @@ impl Db {
     /// Fails as [`begin_write`](Self::begin_write), [`commit`](WriteTxn::commit)
     /// and [`sync`](Self::sync) do.
     pub fn compact(&self) -> Result<()> {
-        /// Rounds in a row that leave the file as long before this gives up,
-        /// as when a reader holds the pages it would free.
-        const IDLE_ROUNDS: usize = 3;
-        let (mut last, mut idle) = (None, 0);
-        while idle < IDLE_ROUNDS {
-            let (pages, due) = self.begin_write()?.compact()?;
+        /// Passes over every table in a row that leave the file no shorter
+        /// before this gives up, as when a reader holds the pages it would free.
+        const IDLE_PASSES: usize = 3;
+        let (mut shortest, mut idle) = (u64::MAX, 0_usize);
+        loop {
+            let round = self.begin_write()?.compact()?;
+            // What a round moves off is reusable, and cut off the end, only
+            // once it's durable.
+            self.sync()?;
             // A commit cuts the file only down to where the one before it
-            // ended, which the other meta slot may need.
-            if !due && last == Some(pages) {
-                break;
+            // ended, which the other meta slot may need, so a round that
+            // shrinks it gets another.
+            if round.pages < shortest {
+                (shortest, idle) = (round.pages, 0);
+                continue;
             }
-            idle = if last == Some(pages) {
-                idle.saturating_add(1)
-            } else {
-                0
-            };
-            last = Some(pages);
+            match round.passed {
+                None => return Ok(()),
+                Some(true) => {
+                    idle = idle.saturating_add(1);
+                    if idle == IDLE_PASSES {
+                        return Ok(());
+                    }
+                }
+                Some(false) => {}
+            }
         }
-        self.sync()
     }
 
     /// Reports how the file's space is used. This waits for the active write
@@ -471,8 +536,8 @@ impl fmt::Debug for Db {
 }
 
 /// Writes both meta slots, then the header's first sector, then the rest of
-/// the head, syncing between them. A file with a header therefore has its metas, and one
-/// without is [`unfinished`] and starts over.
+/// the head, syncing between them. A file with a header therefore has its
+/// metas, and one without is [`unfinished`] and starts over.
 fn create(
     io: Box<dyn IoBackend>,
     options: &Options,
@@ -673,7 +738,13 @@ impl Drop for Inner {
 }
 
 impl Inner {
-    fn new(pager: Pager, options: Options, state: WriterState, recovery: Option<Recovery>) -> Self {
+    fn new(
+        pager: Pager,
+        options: Options,
+        state: WriterState,
+        alloc: Allocator,
+        recovery: Option<Recovery>,
+    ) -> Self {
         let latest = Arc::new(Published::new(state.meta));
         Self {
             pager,
@@ -684,6 +755,8 @@ impl Inner {
             writer_free: Condvar::new(),
             poisoned: AtomicBool::new(false),
             recovery,
+            alloc: Arc::new(Mutex::new(alloc)),
+            stage_gate: RwLock::new(0),
         }
     }
 
@@ -712,14 +785,19 @@ impl Inner {
     }
 
     /// Takes the writer state, waiting for it if `wait`, else `None` if busy.
+    /// After a failed commit, whoever takes it first rebuilds it from the
+    /// disk, which leaves it to the next one if that fails too.
     pub(crate) fn acquire_writer(&self, wait: bool) -> Result<Option<WriterState>> {
         let mut slot = lock(&self.writer);
         loop {
-            if self.poisoned.load(Ordering::Acquire) {
-                return Err(Error::Poisoned);
-            }
-            if let Some(state) = slot.take() {
-                return Ok(Some(state));
+            if slot.is_some() {
+                if self.poisoned.load(Ordering::Acquire) {
+                    // Before trying, so an error or a panic still hands on.
+                    self.writer_free.notify_one();
+                    *slot = Some(self.recover()?);
+                    self.poisoned.store(false, Ordering::Release);
+                }
+                return Ok(slot.take());
             }
             if !wait {
                 return Ok(None);
@@ -736,11 +814,40 @@ impl Inner {
         self.writer_free.notify_one();
     }
 
+    /// Marks the writer state as out of step with the disk. Its holder is
+    /// cutting a commit short, so nobody else can take it before this lands.
     pub(crate) fn poison(&self) {
-        // Under the lock, or a writer between its check and its wait would
-        // miss the wakeup.
-        let _slot = lock(&self.writer);
         self.poisoned.store(true, Ordering::Release);
-        self.writer_free.notify_all();
+    }
+
+    /// Cuts the file back to `keep` pages, sparing leases past it.
+    pub(crate) fn trim(&self, keep: u64, slack: u64) {
+        let alloc = lock(&self.alloc);
+        self.pager.trim(keep.max(alloc.staged_end()), slack);
+    }
+
+    /// The writer state as reopening would find it, which it also publishes.
+    /// Blobs staged before it are lost, as their leases were never persisted.
+    fn recover(&self) -> Result<WriterState> {
+        // Held throughout, so no stager writes while recovery rewrites.
+        let mut epoch = write(&self.stage_gate);
+        let (state, alloc, _) = recovery::recover(&self.pager)?;
+        *lock(&self.alloc) = alloc;
+        *epoch = epoch.wrapping_add(1);
+        drop(epoch);
+        let txn = state.meta.txn;
+        if self.pin_latest().meta.txn != txn {
+            self.publish(state.meta);
+        }
+        // A failed sync can lose published commits. Their pages are free to
+        // the recovered state, so nothing gets written while one is read.
+        let rolled_back = lock(&self.published)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|p| p.meta.txn > txn);
+        if rolled_back {
+            return Err(Error::Poisoned);
+        }
+        Ok(state)
     }
 }

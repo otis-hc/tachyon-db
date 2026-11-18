@@ -1,14 +1,6 @@
 //! Records: every field kind through a real table, offset widths at their
 //! boundaries, schema changes, and damaged bytes.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "tests report failure by panicking"
-)]
-
 use tachyon_db::{Db, Error, Options, TableDef, Value, record};
 
 record! {

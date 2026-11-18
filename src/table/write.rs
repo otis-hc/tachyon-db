@@ -8,11 +8,11 @@ use std::{
 };
 
 use super::{
-    Range, Ref, VALUE_BUF, decode_entry, encode, encode_arg, get, get_ref, prefix_end, with_buf,
-    with_key,
+    Range, Ref, Tree, VALUE_BUF, decode_entry, encode_arg, get, get_ref, prefix_bounds,
+    range_bounds, with_buf, with_key,
 };
 use crate::{
-    AsValue, Error, Key, Result, Value, WriteTxn,
+    AsValue, Error, Key, Result, StagedBlob, Value, WriteTxn,
     blob::{self, ExtentWriter},
     btree::{self, Source},
     pager::NodePtr,
@@ -28,6 +28,9 @@ const BATCH: usize = 256;
 /// inserting into another. If another handle changes a table in the middle of
 /// iterating it, the [`Range`] fails with
 /// [`Error::TableModified`].
+///
+/// A table with indexes can be read through a `TableMut`, but changing it
+/// fails with [`Error::TableIndexed`]; [`WriteTxn::indexed`] changes it.
 ///
 /// ```
 /// use tachyon_db::{Db, Options};
@@ -50,6 +53,8 @@ const BATCH: usize = 256;
 pub struct TableMut<'t, K: Key + ?Sized, V: Value + ?Sized> {
     txn: &'t WriteTxn,
     index: usize,
+    /// Owned by an [`IndexedMut`](super::IndexedMut), which keeps the indexes in step.
+    keeps_indexes: bool,
     types: PhantomData<fn(&K, &V)>,
 }
 
@@ -58,8 +63,56 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         Self {
             txn,
             index,
+            keeps_indexes: false,
             types: PhantomData,
         }
+    }
+
+    pub(super) const fn keeping_indexes(txn: &'t WriteTxn, index: usize) -> Self {
+        Self {
+            txn,
+            index,
+            keeps_indexes: true,
+            types: PhantomData,
+        }
+    }
+
+    pub(super) const fn txn(&self) -> &'t WriteTxn {
+        self.txn
+    }
+
+    pub(super) fn tree(&self) -> Result<Tree<'_>> {
+        let (root, generation) = self.txn.table_state(self.index)?;
+        Ok(Tree {
+            src: self.src(),
+            root,
+            watch: Some((self.index, generation)),
+        })
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.keeps_indexes {
+            return Ok(());
+        }
+        self.txn.check_unindexed(self.index)
+    }
+
+    /// Stores the encoding of a `V` under an encoded key.
+    pub(super) fn put_encoded(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        self.txn.check_key(key)?;
+        if !self.txn.fits_leaf(value) {
+            let stored = self.txn.store_blob(self.index, value)?;
+            return self.txn.put(self.index, key, &stored);
+        }
+        with_buf(&VALUE_BUF, |inline| {
+            inline.push(blob::INLINE);
+            inline.extend_from_slice(value);
+            self.txn.put(self.index, key, inline)
+        })
+    }
+
+    pub(super) fn delete_encoded(&self, key: &[u8]) -> Result<bool> {
+        self.txn.delete(self.index, key)
     }
 
     fn root(&self) -> Result<Option<NodePtr>> {
@@ -67,7 +120,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     }
 
     /// A range over this table that fails if another handle changes it.
-    fn scan(&self, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> Range<'_, K, V> {
+    pub(super) fn scan(&self, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> Range<'_, K, V> {
         match self.txn.table_state(self.index) {
             Ok((root, generation)) => {
                 Range::seek(self.src(), Ok(root), start, end).watch(self.index, generation)
@@ -84,9 +137,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// was replaced. Values too large for a leaf become blobs automatically.
     ///
     /// # Errors
-    /// Fails with [`Error::KeyTooLarge`] for a key
-    /// over a quarter of a page, or if the backend does.
+    /// Fails with [`Error::KeyTooLarge`] for a key over a quarter of a page, or
+    /// if the backend does.
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
+        self.check_writable()?;
         with_key(key, |key| {
             self.txn.check_key(key)?;
             if let Some(bytes) = value.encoded().filter(|b| !self.txn.fits_leaf(b)) {
@@ -123,6 +177,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove(&mut self, key: impl AsValue<K>) -> Result<bool> {
+        self.check_writable()?;
         with_key(key, |key| self.txn.delete(self.index, key))
     }
 
@@ -132,8 +187,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
-        let start = range.start_bound().map(|k| encode(k.borrow()));
-        let end = range.end_bound().map(|k| encode(k.borrow()));
+        let (start, end) = range_bounds::<K, _>(&range);
         let mut removed = 0u64;
         loop {
             let mut range = self.scan(start.clone(), end.clone());
@@ -230,6 +284,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Deletes a key a scan just found. Only keys out of order on the disk
     /// can hide from a lookup, and a retry would find them again forever.
     fn delete_found(&self, key: &[u8]) -> Result<()> {
+        self.check_writable()?;
         if self.txn.delete(self.index, key)? {
             Ok(())
         } else {
@@ -270,8 +325,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// `.rev()` for descending.
     #[must_use]
     pub fn range<KR: Borrow<K>, R: RangeBounds<KR>>(&self, range: R) -> Range<'_, K, V> {
-        let start = range.start_bound().map(|k| encode(k.borrow()));
-        let end = range.end_bound().map(|k| encode(k.borrow()));
+        let (start, end) = range_bounds::<K, _>(&range);
         self.scan(start, end)
     }
 
@@ -285,9 +339,8 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// `prefix`; see [`Table::prefix`](super::Table::prefix).
     #[must_use]
     pub fn prefix(&self, prefix: impl AsValue<K>) -> Range<'_, K, V> {
-        let start = encode_arg(prefix);
-        let end = prefix_end(&start);
-        self.scan(Bound::Included(start), end)
+        let (start, end) = prefix_bounds(encode_arg(prefix));
+        self.scan(start, end)
     }
 
     /// Returns the entry with the smallest key.
@@ -330,11 +383,10 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
     /// [`Table::reader`](super::Table::reader) has an example.
     ///
     /// # Errors
-    /// Fails with [`Error::KeyTooLarge`] for a key
-    /// over a quarter of a page, and with
-    /// [`Error::BlobWriterOpen`] if another writer
-    /// is open.
+    /// Fails with [`Error::KeyTooLarge`] for a key over a quarter of a page, and
+    /// with [`Error::BlobWriterOpen`] if another writer is open.
     pub fn writer(&mut self, key: impl AsValue<K>) -> Result<BlobWriter<'_>> {
+        self.check_writable()?;
         let key = encode_arg(key);
         self.txn.check_key(&key)?;
         self.txn.blob_start(self.index)?;
@@ -344,6 +396,24 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
             key,
             inner: Some(ExtentWriter::new()),
         })
+    }
+
+    /// Stores a value staged with [`Db::stage`](crate::Db::stage) under `key`,
+    /// and returns whether a value was replaced. Its pages become the
+    /// transaction's, without being copied, so they're freed again if it
+    /// doesn't commit.
+    ///
+    /// # Errors
+    /// Fails with [`Error::KeyTooLarge`] for a key over a quarter of a page,
+    /// with [`Error::StagedBlobInvalid`] if `blob` was staged on another
+    /// database or lost to a recovery, and with [`Error::BlobWriterOpen`] if a
+    /// writer is open. On failure, `blob` is freed.
+    pub fn attach(&mut self, key: impl AsValue<K>, blob: StagedBlob) -> Result<bool> {
+        self.check_writable()?;
+        let key = encode_arg(key);
+        self.txn.check_key(&key)?;
+        let stored = self.txn.attach_blob(self.index, blob)?;
+        self.txn.put(self.index, &key, &stored)
     }
 }
 
