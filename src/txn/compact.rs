@@ -10,7 +10,7 @@ use super::write::TxState;
 use crate::{
     Result,
     blob::{self, Below, BlobRef, ExtentWriter, Stored, Written},
-    btree,
+    btree::{self, WriteSet},
     catalog::TableMeta,
     error::Error,
     num::to_u64,
@@ -42,9 +42,10 @@ pub(crate) struct Resume {
 /// Also `None` while the last commit isn't durable: what a commit moves off
 /// stays reserved until then, so moving more only grows the file.
 pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
-    let state = st.state.as_ref()?;
+    let file = st.file.as_ref()?;
+    let state = file.state.as_ref()?;
     let (next, free) = {
-        let alloc = st.ws.alloc();
+        let alloc = file.ws.alloc();
         (alloc.next_page(), alloc.free_pages())
     };
     let due = free >= min_free && free >= next >> FREE_SHARE_SHIFT;
@@ -56,20 +57,21 @@ pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
 /// reached the end of the last table, so the next call starts over.
 pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) -> Result<bool> {
     let mut names = Vec::new();
-    if let Some(root) = st.catalog {
+    let file = st.file_mut()?;
+    if let Some(root) = file.catalog {
         let mut unbounded = usize::MAX;
         let moved = btree::relocate(
             pager,
-            &mut st.ws,
+            &mut file.ws,
             root,
             &[],
             above,
             &mut unbounded,
             &mut |name, _| names.push(name.to_vec()),
         )?;
-        st.catalog = Some(moved.root);
+        file.catalog = Some(moved.root);
     }
-    let resume = std::mem::take(&mut st.state.as_mut().ok_or(Error::Poisoned)?.compact_from);
+    let resume = std::mem::take(&mut file.state.as_mut().ok_or(Error::Poisoned)?.compact_from);
     let mut budget = nodes;
     let mut blob_pages = Budget(to_u64(nodes).saturating_mul(BLOB_PAGES_PER_NODE));
     let mut next = None;
@@ -93,7 +95,11 @@ pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) ->
         }
     }
     let finished = next.is_none();
-    st.state.as_mut().ok_or(Error::Poisoned)?.compact_from = next.unwrap_or_default();
+    st.file_mut()?
+        .state
+        .as_mut()
+        .ok_or(Error::Poisoned)?
+        .compact_from = next.unwrap_or_default();
     Ok(finished)
 }
 
@@ -113,12 +119,14 @@ fn table(
         return Ok(None);
     };
     let open = st.position(name);
-    let meta = match open {
-        Some(i) => st.tables.get(i).map(|t| t.meta.clone()),
-        None => btree::get(&st.ws.view(pager), st.catalog, name.as_bytes())
+    let meta = if let Some(i) = open {
+        st.tables.get(i).map(|t| t.meta.clone())
+    } else {
+        let file = st.file_ref()?;
+        btree::get(&file.ws.view(pager), file.catalog, name.as_bytes())
             .ok()
             .flatten()
-            .and_then(|entry| TableMeta::decode(entry.value()).ok()),
+            .and_then(|entry| TableMeta::decode(entry.value()).ok())
     };
     let Some(mut meta) = meta else {
         return Ok(None);
@@ -129,7 +137,7 @@ fn table(
     let mut blobs = Vec::new();
     let moved = btree::relocate(
         pager,
-        &mut st.ws,
+        &mut st.file_mut()?.ws,
         root,
         from,
         above,
@@ -149,7 +157,14 @@ fn table(
             resume = Some(key.into());
             break;
         }
-        let spent = move_blob(pager, st, &mut meta.root, &key, &old, above)?;
+        let spent = move_blob(
+            pager,
+            &mut st.file_mut()?.ws,
+            &mut meta.root,
+            &key,
+            &old,
+            above,
+        )?;
         blob_pages.0 = blob_pages.0.saturating_sub(spent);
     }
     // Changed tables are what a commit flushes and enters in the catalog.
@@ -178,7 +193,7 @@ fn reaches(blob: &BlobRef) -> u64 {
 /// unless they can't hold it. Returns the pages it took from the budget.
 fn move_blob(
     pager: &Pager,
-    st: &mut TxState,
+    ws: &mut WriteSet,
     root: &mut Option<NodePtr>,
     key: &[u8],
     old: &BlobRef,
@@ -188,7 +203,7 @@ fn move_blob(
         .extents
         .iter()
         .fold(0u64, |sum, e| sum.saturating_add(e.pages));
-    if st.ws.alloc().free_below(above) < size {
+    if ws.alloc().free_below(above) < size {
         return Ok(0);
     }
     let mut writer = ExtentWriter::new();
@@ -196,33 +211,33 @@ fn move_blob(
     let read = blob::for_each_batch(pager, old, |bytes| {
         if failed.is_none() {
             failed = writer
-                .write(pager, &mut Below(&mut st.ws, above), bytes)
+                .write(pager, &mut Below(&mut *ws, above), bytes)
                 .err();
         }
     });
     if let Some(e) = failed {
-        writer.abort(&st.ws)?;
+        writer.abort(ws)?;
         return Err(e);
     }
     // A damaged blob stays where it is, for its reads to report.
     if read.is_err() {
-        writer.abort(&st.ws)?;
+        writer.abort(ws)?;
         return Ok(size);
     }
-    let copy = writer.finish(pager, &mut Below(&mut st.ws, above))?;
+    let copy = writer.finish(pager, &mut Below(&mut *ws, above))?;
     if let Written::Blob(placed) = &copy
         && reaches(placed) > above
     {
-        let mut alloc = st.ws.alloc();
+        let mut alloc = ws.alloc();
         placed
             .extents
             .iter()
             .try_for_each(|e| alloc.free_now(e.start, e.pages))?;
         return Ok(size);
     }
-    let copy = copy.stored(st.ws.txn)?;
-    if let Some(replaced) = btree::insert(pager, &mut st.ws, root, key, &copy)? {
-        blob::release(&st.ws, &replaced)?;
+    let copy = copy.stored(ws.txn)?;
+    if let Some(replaced) = btree::insert(pager, ws, root, key, &copy)? {
+        blob::release(ws, &replaced)?;
     }
     Ok(size)
 }

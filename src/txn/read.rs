@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[cfg(feature = "cluster")]
+use crate::cluster::{self, Cluster, ClusterRead, View};
 use crate::{
     Error, IndexedDef, IndexedTable, Key, Result, Table, TableDef, Value,
     btree::{self, Node, Source},
@@ -50,23 +52,49 @@ pub(crate) struct Snapshot {
     pub(crate) published: Arc<Published>,
 }
 
+/// What keeps a reader's state from being reclaimed until the last clone
+/// drops it, under either engine.
+#[derive(Clone)]
+pub(crate) enum Pin {
+    File(Snapshot),
+    #[cfg(feature = "cluster")]
+    Cluster(Arc<ClusterRead>),
+}
+
+impl Pin {
+    pub(crate) fn pager(&self) -> &Pager {
+        match self {
+            Self::File(snapshot) => &snapshot.db.pager,
+            #[cfg(feature = "cluster")]
+            Self::Cluster(read) => &read.cluster.store.pager,
+        }
+    }
+}
+
 /// A consistent, read-only view of the database as it was when the transaction
 /// started.
 ///
-/// Readers never block the writer or each other. The catch is that a reader
-/// keeps every page it can see from being reused, so the file grows for as
-/// long as a reader stays open behind a busy writer. Keep them short.
+/// Readers never block writers or each other. The catch is that a reader
+/// keeps everything it can see from being reclaimed, so the database grows
+/// for as long as a reader stays open behind busy writers. Keep them short.
 pub struct ReadTxn {
-    snapshot: Snapshot,
+    pin: Pin,
 }
 
 impl ReadTxn {
     pub(crate) fn begin(db: &Arc<Inner>) -> Self {
         Self {
-            snapshot: Snapshot {
+            pin: Pin::File(Snapshot {
                 db: Arc::clone(db),
                 published: db.pin_latest(),
-            },
+            }),
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn begin_cluster(cluster: &Arc<Cluster>) -> Self {
+        Self {
+            pin: Pin::Cluster(Arc::new(ClusterRead::begin(cluster))),
         }
     }
 
@@ -80,6 +108,16 @@ impl ReadTxn {
         Ok(Table::new(self, root, len))
     }
 
+    /// The length of the table at `root`, which the file engine stores as
+    /// `stored`.
+    pub(crate) fn table_len(&self, root: Option<NodePtr>, stored: u64) -> Result<u64> {
+        match (&self.pin, root) {
+            (Pin::File(_), _) => Ok(stored),
+            #[cfg(feature = "cluster")]
+            (Pin::Cluster(read), root) => root.map_or(Ok(0), |root| read.len(root.page)),
+        }
+    }
+
     /// The root and length of table `name`, which must hold `key_type -> value_type`.
     pub(crate) fn open_table(
         &self,
@@ -87,8 +125,7 @@ impl ReadTxn {
         key_type: &str,
         value_type: &str,
     ) -> Result<(Option<NodePtr>, u64)> {
-        let catalog = self.snapshot.published.meta.catalog;
-        btree::find(self, catalog, name.as_bytes(), |leaf, i| {
+        btree::find(self, self.catalog(), name.as_bytes(), |leaf, i| {
             TableMeta::open(leaf.value(i), name, key_type, value_type)
         })?
         .ok_or_else(|| Error::TableNotFound(name.to_owned()))?
@@ -124,26 +161,44 @@ impl ReadTxn {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn list_tables(&self) -> Result<Vec<String>> {
-        super::list_tables(self, self.snapshot.published.meta.catalog)
+        super::list_tables(self, self.catalog())
     }
 
     pub(crate) fn catalog(&self) -> Option<NodePtr> {
-        self.snapshot.published.meta.catalog
+        match &self.pin {
+            Pin::File(snapshot) => snapshot.published.meta.catalog,
+            #[cfg(feature = "cluster")]
+            Pin::Cluster(read) => Some(read.cluster.root(cluster::CATALOG)),
+        }
     }
 
-    pub(crate) const fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+    pub(crate) const fn pin(&self) -> &Pin {
+        &self.pin
+    }
+
+    /// The file engine's snapshot.
+    pub(crate) const fn snapshot(&self) -> Result<&Snapshot> {
+        match &self.pin {
+            Pin::File(snapshot) => Ok(snapshot),
+            #[cfg(feature = "cluster")]
+            Pin::Cluster(_) => Err(Error::Unsupported("a file snapshot of a cluster")),
+        }
+    }
+
+    fn published(&self) -> Option<&Arc<Published>> {
+        Some(&self.snapshot().ok()?.published)
     }
 }
 
 impl Source for ReadTxn {
     fn pager(&self) -> &Pager {
-        &self.snapshot.db.pager
+        self.pin.pager()
     }
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        let node = self.snapshot.db.pager.node(ptr)?;
-        let published = &self.snapshot.published;
+        let snapshot = self.snapshot()?;
+        let node = snapshot.db.pager.node(ptr)?;
+        let published = &snapshot.published;
         if (!node.is_leaf() || published.meta.catalog.is_some_and(|c| c.page == ptr.page))
             && let Some(slot) = published.slot(ptr.page)
         {
@@ -154,23 +209,34 @@ impl Source for ReadTxn {
     }
 
     fn page_limit(&self) -> u64 {
-        self.snapshot.published.meta.next_page
+        self.published().map_or(u64::MAX, |p| p.meta.next_page)
     }
 
-    fn snapshot(&self) -> Option<&Snapshot> {
-        Some(&self.snapshot)
+    fn pin(&self) -> Option<Pin> {
+        Some(self.pin.clone())
     }
 
     fn pinned(&self, ptr: &NodePtr) -> Option<&Arc<Node>> {
-        let (held, node) = self.snapshot.published.slot(ptr.page)?.get()?;
+        let (held, node) = self.published()?.slot(ptr.page)?.get()?;
         (held.page == ptr.page && held.check == ptr.check).then_some(node)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn cluster(&self) -> Option<View<'_>> {
+        match &self.pin {
+            Pin::Cluster(read) => Some(View {
+                cluster: &read.cluster,
+                snap: &read.snap,
+            }),
+            Pin::File(_) => None,
+        }
     }
 }
 
 impl fmt::Debug for ReadTxn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadTxn")
-            .field("txn", &self.snapshot.published.meta.txn)
+            .field("txn", &self.published().map(|p| p.meta.txn))
             .finish_non_exhaustive()
     }
 }

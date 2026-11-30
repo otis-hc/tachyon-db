@@ -14,6 +14,8 @@ include = ["/src", "/LICENSE-*", "/README.md"]
 [features]
 # `AsyncDb`: runs transactions on tokio's blocking pool.
 tokio = ["dep:tokio"]
+# The directory engine for many concurrent writers.
+cluster = []
 # Encryption providers; see `Provider`. Any subset can be enabled.
 glomar = ["dep:glomar"]
 aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
@@ -31,7 +33,7 @@ rustcrypto = [
 
 [package.metadata.docs.rs]
 # Not `all-features`: `fips` hides `Provider::AwsLc` and needs Go to build.
-features = ["tokio", "glomar", "aws-lc-rs", "rustcrypto"]
+features = ["tokio", "cluster", "glomar", "aws-lc-rs", "rustcrypto"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]

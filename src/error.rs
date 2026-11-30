@@ -62,6 +62,12 @@ pub enum Error {
     InvalidName(String),
     /// A table with this name already exists.
     TableExists(String),
+    /// Under the `cluster` engine, another transaction wrote a row this one
+    /// tried to write, and this one can't see that change. Retry the
+    /// transaction; [`Db::write`](crate::Db::write) does so on its own.
+    WriteConflict,
+    /// The engine in use can't do this yet; the text says what.
+    Unsupported(&'static str),
     /// The migrations already run on this database aren't the ones
     /// [`Db::migrate`](crate::Db::migrate) was given, in that order: a step
     /// was renamed, reordered or removed, or the database is newer than the
@@ -112,6 +118,8 @@ impl fmt::Display for Error {
             }
             Self::InvalidName(name) => write!(f, "invalid table or index name {name:?}"),
             Self::TableExists(name) => write!(f, "table {name:?} already exists"),
+            Self::WriteConflict => f.write_str("a concurrent transaction wrote the same row"),
+            Self::Unsupported(what) => write!(f, "not supported by this engine: {what}"),
             Self::MigrationMismatch {
                 step,
                 stored,

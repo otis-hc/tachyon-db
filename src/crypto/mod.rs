@@ -191,7 +191,7 @@ pub(crate) trait Extracted: Send + Sync {
 }
 
 /// A derived key, sealing buffers in place.
-pub(crate) trait PageKey {
+pub(crate) trait PageKey: Send + Sync {
     /// Encrypts `data`; `nonce` tells apart the buffers of this key.
     fn seal(&self, nonce: u64, data: &mut [u8]) -> Result<Tag>;
     /// Decrypts `data`, or zeroes it and fails if `tag` does not match.
@@ -404,6 +404,12 @@ impl Crypt {
     /// The key of every node and free-list page written by `txn`.
     pub(crate) fn commit_key(&self, txn: u64) -> Result<Box<dyn PageKey>> {
         self.key(*b"page", &txn.to_le_bytes())
+    }
+
+    /// The key of the write-ahead log records of one open of a cluster.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn wal_key(&self, generation: u64) -> Result<Box<dyn PageKey>> {
+        self.key(*b"wal\0", &generation.to_le_bytes())
     }
 
     /// The key of one blob's pages.

@@ -13,7 +13,7 @@ const STAGED: &str = "staged";
 
 /// Writes `value` through a stager, in random-sized pieces.
 fn stage(db: &Db, value: &[u8]) -> StagedBlob {
-    let mut stager = db.stage();
+    let mut stager = db.stage().unwrap();
     let mut left = value;
     while !left.is_empty() {
         let (piece, rest) = left.split_at(rand::random_range(1..=left.len().min(300_000)));
@@ -105,7 +105,7 @@ fn unattached_staged_blobs_free_their_pages() {
         assert!(matches!(attached, Err(Error::StagedBlobInvalid)));
 
         // A stager dropped mid-write.
-        let mut stager = db.stage();
+        let mut stager = db.stage().unwrap();
         stager.write_all(&values[0]).unwrap();
         drop(stager);
 
@@ -145,7 +145,7 @@ fn staging_survives_crashes_and_recoveries() {
         db.sync().unwrap();
 
         let lost = stage(&db, &random_staged_value());
-        let mut open = db.stage();
+        let mut open = db.stage().unwrap();
         open.write_all(&random_staged_value()).unwrap();
         let crashed = mem.crash(|_| rand::random());
 

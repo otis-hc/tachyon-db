@@ -15,7 +15,9 @@ pub(crate) use node::Node;
 pub(crate) use relocate::relocate;
 pub(crate) use write::{WriteSet, flush, insert, remove};
 
-use crate::{Error, Result, pager::NodePtr, pager::Pager, txn::Snapshot};
+#[cfg(feature = "cluster")]
+use crate::cluster;
+use crate::{Error, Result, pager::NodePtr, pager::Pager, txn::Pin};
 
 /// Bounds descent on corrupt input, where pointers could form a cycle.
 /// Even at the minimum fan-out of two, real trees stay far shallower.
@@ -62,8 +64,16 @@ pub(crate) trait Source {
         u64::MAX
     }
 
-    /// The committed state this source reads, which a write transaction isn't.
-    fn snapshot(&self) -> Option<&Snapshot> {
+    /// What keeps the committed state this source reads alive, which a write
+    /// transaction doesn't read.
+    fn pin(&self) -> Option<Pin> {
+        None
+    }
+
+    /// The cluster snapshot this source reads, under that engine. Reads then
+    /// go to it in place of [`node`](Self::node).
+    #[cfg(feature = "cluster")]
+    fn cluster(&self) -> Option<cluster::View<'_>> {
         None
     }
 
@@ -104,6 +114,10 @@ pub(crate) fn find<S: Source + ?Sized, T>(
     let Some(mut ptr) = root else {
         return Ok(None);
     };
+    #[cfg(feature = "cluster")]
+    if let Some(view) = src.cluster() {
+        return Ok(view.get(ptr.page, key)?.map(|leaf| found(&leaf, 0)));
+    }
     for _ in 0..MAX_DEPTH {
         let loaded;
         let node = if let Some(node) = src.pinned(&ptr) {

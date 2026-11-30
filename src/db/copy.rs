@@ -7,12 +7,12 @@ use std::{borrow::Cow, io::Read, ops::Bound};
 use super::Db;
 use crate::{
     BlobReader, Error, Result, WriteTxn,
-    blob::{self, ExtentWriter, Stored},
+    blob::{self, Stored},
     btree::{Cursor, Entry},
     catalog::TableMeta,
     crypto::Wiped,
     num::to_u64,
-    txn::Snapshot,
+    txn::Pin,
 };
 
 /// Bytes copied per commit: a commit holds what it changed in memory.
@@ -71,7 +71,7 @@ impl Db {
                     let Some(entry) = cursor.next(&rx)? else {
                         break;
                     };
-                    let size = copy_entry(rx.snapshot(), &tx, table, &entry)?;
+                    let size = copy_entry(rx.pin(), &tx, table, &entry)?;
                     left = left.saturating_sub(size);
                     more = true;
                 }
@@ -83,30 +83,80 @@ impl Db {
         }
         target.sync()
     }
+
+    /// Converts the database at `from`, a file or a `cluster` directory, into
+    /// a new one of the other engine at `to`, with `options` for both. This
+    /// is offline: `from` stays locked, so nothing else writes to it meanwhile.
+    ///
+    /// The copy is built at `to` with a `.converting` suffix, and renamed into
+    /// place once complete and durable. `from` is left as it was, for the
+    /// caller to remove or move aside once the application runs on `to`.
+    ///
+    /// ```no_run
+    /// use tachyon_db::{Db, Options};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// // From one file to many writers, and back.
+    /// Db::convert("app.tachyon", "app.d", Options::default())?;
+    /// Db::convert("app.d", "app.tachyon", Options::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails as [`open`](Self::open) and [`copy_to`](Self::copy_to) do, and
+    /// with [`std::io::ErrorKind::AlreadyExists`] if `to` exists or a crashed
+    /// conversion left its `.converting` copy, which is the caller's to
+    /// remove.
+    #[cfg(all(feature = "cluster", any(unix, windows)))]
+    pub fn convert(
+        from: impl AsRef<std::path::Path>,
+        to: impl AsRef<std::path::Path>,
+        options: crate::Options,
+    ) -> Result<()> {
+        let (from, to) = (from.as_ref(), to.as_ref());
+        let mut building = to.as_os_str().to_owned();
+        building.push(".converting");
+        let building = std::path::PathBuf::from(building);
+        for path in [to, &building] {
+            if path.try_exists()? {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+        }
+        let source = Self::open(from, options.clone())?;
+        let target = if from.is_dir() {
+            Self::open(&building, options)?
+        } else {
+            Self::open_dir(crate::io::Directory::open(&building)?, options)?
+        };
+        source.copy_to(&target)?;
+        // Closed first: it holds the files' locks.
+        drop(target);
+        std::fs::rename(&building, to)?;
+        #[cfg(unix)]
+        crate::io::sync_parent_dir(to)?;
+        Ok(())
+    }
 }
 
 /// Copies one entry and returns the bytes it copied.
-fn copy_entry(snapshot: &Snapshot, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u64> {
+fn copy_entry(pin: &Pin, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u64> {
     let value = entry.value();
     tx.check_key(entry.key())?;
     let (stored, size): (Cow<'_, [u8]>, _) = match blob::decode(value)? {
         // Stored again, as `target` may have smaller pages.
         Stored::Inline(_) => (tx.store_value(table, value)?, to_u64(value.len())),
-        Stored::Blob(source) => (
-            copy_blob(snapshot.clone(), tx, table, value)?.into(),
-            source.len,
-        ),
+        Stored::Blob(source) => (copy_blob(pin.clone(), tx, table, value)?.into(), source.len),
     };
     tx.put(table, entry.key(), &stored)?;
     Ok(size.saturating_add(to_u64(entry.key().len())))
 }
 
 /// Streams a blob across, so its size does not matter here.
-fn copy_blob(snapshot: Snapshot, tx: &WriteTxn, table: usize, stored: &[u8]) -> Result<Vec<u8>> {
-    let mut reader = BlobReader::new(snapshot, stored)?;
-    let mut writer = ExtentWriter::new();
+fn copy_blob(pin: Pin, tx: &WriteTxn, table: usize, stored: &[u8]) -> Result<Vec<u8>> {
+    let mut reader = BlobReader::new(pin, stored)?;
+    let mut writer = tx.blob_start(table)?;
     let mut buf = Wiped(vec![0; BUF]);
-    tx.blob_start(table)?;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {

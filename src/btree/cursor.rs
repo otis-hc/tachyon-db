@@ -4,6 +4,8 @@
 use std::{ops::Bound, sync::Arc};
 
 use super::{MAX_DEPTH, Node, Source, spend, too_deep};
+#[cfg(feature = "cluster")]
+use crate::{Error, cluster};
 use crate::{Result, pager::NodePtr};
 
 /// One entry of a leaf, kept alive by its node.
@@ -37,6 +39,17 @@ pub(crate) struct Cursor {
     /// Pages this cursor may still load (see [`spend`]): a scan meets each
     /// once, but a corrupt tree sharing subtrees would repeat them endlessly.
     budget: u64,
+    /// Under the cluster engine, the stack holds one batch of a scan.
+    #[cfg(feature = "cluster")]
+    scan: Option<Scan>,
+}
+
+/// Where a cluster scan goes on from, once its batch runs out.
+#[cfg(feature = "cluster")]
+struct Scan {
+    root: u64,
+    forward: bool,
+    next: Option<Bound<Vec<u8>>>,
 }
 
 impl Cursor {
@@ -44,6 +57,63 @@ impl Cursor {
         Self {
             stack: Vec::new(),
             budget: src.page_limit(),
+            #[cfg(feature = "cluster")]
+            scan: None,
+        }
+    }
+
+    /// A cluster cursor at the batch a scan from `from` meets first.
+    #[cfg(feature = "cluster")]
+    fn batched(
+        &mut self,
+        view: cluster::View<'_>,
+        root: u64,
+        from: Bound<&[u8]>,
+        forward: bool,
+    ) -> Result<()> {
+        let batch = view.scan(root, from, forward)?;
+        let index = if forward {
+            0
+        } else {
+            last_position(&batch.leaf)
+        };
+        self.stack = vec![(batch.leaf, index)];
+        self.scan = Some(Scan {
+            root,
+            forward,
+            next: batch.next,
+        });
+        Ok(())
+    }
+
+    /// `next` or `prev` of a cluster cursor, which reads batch after batch
+    /// in the direction it was opened in.
+    #[cfg(feature = "cluster")]
+    fn step_batch(&mut self, view: cluster::View<'_>, forward: bool) -> Result<Option<Entry>> {
+        loop {
+            let Some((node, index)) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            if forward && *index < last_position(node) {
+                let entry = Entry::new(node, *index);
+                *index = index.saturating_add(1);
+                return Ok(Some(entry));
+            }
+            if !forward && let Some(before) = index.checked_sub(1) {
+                *index = before;
+                return Ok(Some(Entry::new(node, before)));
+            }
+            let Some(scan) = &mut self.scan else {
+                return Ok(None);
+            };
+            if scan.forward != forward {
+                return Err(Error::Corruption("a cluster scan turned around"));
+            }
+            let Some(from) = scan.next.take() else {
+                return Ok(None);
+            };
+            let root = scan.root;
+            self.batched(view, root, from.as_ref().map(Vec::as_slice), forward)?;
         }
     }
 
@@ -54,6 +124,13 @@ impl Cursor {
         start: Bound<&[u8]>,
     ) -> Result<Self> {
         let mut cursor = Self::new(src);
+        #[cfg(feature = "cluster")]
+        if let Some(view) = src.cluster() {
+            if let Some(root) = root {
+                cursor.batched(view, root.page, start, true)?;
+            }
+            return Ok(cursor);
+        }
         if let Some(root) = root {
             cursor.descend(src, root, |node| match (node, start) {
                 (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
@@ -74,6 +151,13 @@ impl Cursor {
         end: Bound<&[u8]>,
     ) -> Result<Self> {
         let mut cursor = Self::new(src);
+        #[cfg(feature = "cluster")]
+        if let Some(view) = src.cluster() {
+            if let Some(root) = root {
+                cursor.batched(view, root.page, end, false)?;
+            }
+            return Ok(cursor);
+        }
         if let Some(root) = root {
             cursor.descend(src, root, |node| match (node, end) {
                 (Node::Branch(b), Bound::Included(k) | Bound::Excluded(k)) => b.child_index(k),
@@ -100,6 +184,10 @@ impl Cursor {
     }
 
     pub(crate) fn next<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
+        #[cfg(feature = "cluster")]
+        if let Some(view) = src.cluster() {
+            return self.step_batch(view, true);
+        }
         loop {
             let Some((node, index)) = self.stack.last_mut() else {
                 return Ok(None);
@@ -124,6 +212,10 @@ impl Cursor {
     }
 
     pub(crate) fn prev<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
+        #[cfg(feature = "cluster")]
+        if let Some(view) = src.cluster() {
+            return self.step_batch(view, false);
+        }
         loop {
             let Some((node, index)) = self.stack.last_mut() else {
                 return Ok(None);
@@ -182,7 +274,7 @@ const fn last_position(node: &Node) -> usize {
 mod tests {
     use super::*;
     use crate::{
-        Protection,
+        Error, Protection,
         btree::node::{Branch, Entries},
         io::{Memory, PageWrite, Protected},
         pager::{Pager, meta::Header},
@@ -235,7 +327,7 @@ mod tests {
 
         let src = Forged(pager);
         let mut cursor = Cursor::front(&src, Some(ptr), Bound::Unbounded).unwrap_or_else(|e| {
-            assert!(matches!(e, crate::Error::Corruption(_)));
+            assert!(matches!(e, Error::Corruption(_)));
             Cursor::new(&src)
         });
         let mut scanned = 0;

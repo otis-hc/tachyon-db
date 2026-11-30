@@ -29,12 +29,15 @@ use crate::{
     },
     txn::Published,
 };
+#[cfg(feature = "cluster")]
+use crate::{cluster::Cluster, io::Dir};
 
 /// An open database.
 ///
 /// Cloning is cheap and clones share everything, so hand one to each thread.
 /// Any number of [`ReadTxn`]s run alongside one [`WriteTxn`], and a second
-/// writer waits for the first to finish.
+/// writer waits for the first to finish. With the `cluster` feature, a
+/// database opened with `open_dir` runs many writers at once instead.
 ///
 /// ```
 /// use tachyon_db::{Db, Options};
@@ -51,8 +54,18 @@ use crate::{
 /// ```
 #[derive(Clone)]
 pub struct Db {
-    inner: Arc<Inner>,
+    engine: Engine,
 }
+
+#[derive(Clone)]
+enum Engine {
+    File(Arc<Inner>),
+    #[cfg(feature = "cluster")]
+    Cluster(Arc<Cluster>),
+}
+
+/// Write attempts [`Db::write`] makes before giving up on conflicts.
+const WRITE_ATTEMPTS: u32 = 8;
 
 pub(crate) struct Inner {
     pub(crate) pager: Pager,
@@ -192,10 +205,17 @@ impl Db {
     /// [`Error::Corruption`] for a file that isn't a tachyon-db database or has
     /// lost its meta pages, which is left as it was, and with
     /// [`Error::WrongKey`] for an encrypted file the key doesn't open.
+    ///
+    /// With the `cluster` feature, a directory at `path` opens as `open_dir`
+    /// would.
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
         // Before the file is created, so bad options leave nothing behind.
         options.check()?;
+        #[cfg(feature = "cluster")]
+        if path.as_ref().is_dir() {
+            return Self::open_dir(crate::io::Directory::open(path.as_ref())?, options);
+        }
         let io = Box::new(crate::io::Posix::open(path.as_ref())?);
         let (db, created) = Self::with_backend(io, options)?;
         // Without this a power loss can drop the new file's directory entry.
@@ -226,8 +246,65 @@ impl Db {
         Self::open_with(Memory::new(), options)
     }
 
+    /// Opens or creates a database under the `cluster` engine in `dir`, which
+    /// must hold nothing else.
+    ///
+    /// Pages live in segment files and change in place, logged first, and
+    /// rows are versioned: readers never wait, and writers run side by side,
+    /// waiting only on the page they change. Two writers changing the same row
+    /// fail the later one with [`Error::WriteConflict`], which
+    /// [`write`](Self::write) retries. A crash loses nothing committed under
+    /// [`Durability::Immediate`]; opening replays the log.
+    ///
+    /// [`copy_to`](Self::copy_to) converts between this and a single file,
+    /// and [`backup`](Self::backup) writes one.
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options, io::MemoryDir};
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::open_dir(MemoryDir::new(), Options::default())?;
+    /// db.write(|tx| tx.table::<str, u64>("counters")?.insert("visits", 1))?;
+    /// assert_eq!(db.read(|rx| rx.table::<str, u64>("counters")?.get("visits"))?, Some(1));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails with [`Error::InvalidOptions`] for options it can't use or a
+    /// directory holding other files, with [`Error::WrongKey`] for the wrong
+    /// key, with [`Error::Corruption`] for damage the log can't account for,
+    /// and if the storage does.
+    #[cfg(feature = "cluster")]
+    pub fn open_dir(dir: impl Dir + 'static, options: Options) -> Result<Self> {
+        let cluster = Cluster::open(Arc::new(dir), options)?;
+        Ok(Self {
+            engine: Engine::Cluster(Arc::new(cluster)),
+        })
+    }
+
+    /// The file engine's state, for what only it supports.
+    pub(super) const fn file(&self) -> Result<&Arc<Inner>> {
+        match &self.engine {
+            Engine::File(inner) => Ok(inner),
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(_) => Err(Error::Unsupported("a single-file operation on a cluster")),
+        }
+    }
+
+    pub(super) fn pager(&self) -> &Pager {
+        match &self.engine {
+            Engine::File(inner) => &inner.pager,
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(cluster) => &cluster.store.pager,
+        }
+    }
+
     /// Also returns whether the file was (re)created.
-    fn with_backend(io: Box<dyn IoBackend>, mut options: Options) -> Result<(Self, bool)> {
+    pub(crate) fn with_backend(
+        io: Box<dyn IoBackend>,
+        mut options: Options,
+    ) -> Result<(Self, bool)> {
         options.check()?;
         // Not kept: from here on only derived keys stay in memory.
         let encryption = options.encryption.take();
@@ -244,7 +321,7 @@ impl Db {
         drop(pager.protected().heal_head());
         let repaired = recovery.is_some();
         let db = Self {
-            inner: Arc::new(Inner::new(pager, options, state, alloc, recovery)),
+            engine: Engine::File(Arc::new(Inner::new(pager, options, state, alloc, recovery))),
         };
         Ok((db, created || repaired))
     }
@@ -254,7 +331,11 @@ impl Db {
     /// This never waits, and later commits don't affect the transaction.
     #[must_use]
     pub fn begin_read(&self) -> ReadTxn {
-        ReadTxn::begin(&self.inner)
+        match &self.engine {
+            Engine::File(inner) => ReadTxn::begin(inner),
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(cluster) => ReadTxn::begin_cluster(cluster),
+        }
     }
 
     /// Starts streaming a value to disk without the write transaction, so
@@ -272,7 +353,7 @@ impl Db {
     ///
     /// # fn main() -> tachyon_db::Result<()> {
     /// let db = Db::in_memory(Options::default())?;
-    /// let mut stager = db.stage();
+    /// let mut stager = db.stage()?;
     /// let staged = thread::spawn(move || -> tachyon_db::Result<_> {
     ///     stager.write_all(&[7; 1 << 20])?;
     ///     stager.finish()
@@ -289,12 +370,16 @@ impl Db {
     /// # Ok(())
     /// # }
     /// ```
-    #[must_use]
-    pub fn stage(&self) -> BlobStager {
-        BlobStager::new(&self.inner)
+    ///
+    /// # Errors
+    /// Fails with [`Error::Unsupported`] under the `cluster` engine, whose
+    /// writers don't wait for each other in the first place.
+    pub fn stage(&self) -> Result<BlobStager> {
+        Ok(BlobStager::new(self.file()?))
     }
 
     /// Starts the write transaction, waiting while another one is active.
+    /// Under the `cluster` engine, starts one of many and never waits.
     ///
     /// A thread holding a write transaction deadlocks if it calls this, or
     /// anything else that waits for the writer, such as
@@ -311,11 +396,15 @@ impl Db {
     /// failed sync lost. Also fails with [`Error::Corruption`] if the free list
     /// is inconsistent.
     pub fn begin_write(&self) -> Result<WriteTxn> {
-        let state = self
-            .inner
+        #[cfg(feature = "cluster")]
+        if let Engine::Cluster(cluster) = &self.engine {
+            return Ok(WriteTxn::begin_cluster(cluster));
+        }
+        let inner = self.file()?;
+        let state = inner
             .acquire_writer(true)?
             .ok_or(Error::Corruption("no writer state"))?;
-        WriteTxn::begin(&self.inner, state)
+        WriteTxn::begin(inner, state)
     }
 
     /// Starts the write transaction without waiting, returning `None` if
@@ -324,9 +413,14 @@ impl Db {
     /// # Errors
     /// Fails as [`begin_write`](Self::begin_write) does.
     pub fn try_begin_write(&self) -> Result<Option<WriteTxn>> {
-        self.inner
+        #[cfg(feature = "cluster")]
+        if let Engine::Cluster(cluster) = &self.engine {
+            return Ok(Some(WriteTxn::begin_cluster(cluster)));
+        }
+        let inner = self.file()?;
+        inner
             .acquire_writer(false)?
-            .map(|state| WriteTxn::begin(&self.inner, state))
+            .map(|state| WriteTxn::begin(inner, state))
             .transpose()
     }
 
@@ -339,7 +433,9 @@ impl Db {
     }
 
     /// Runs `f` in a write transaction, committing if it returns `Ok` and
-    /// rolling back if it returns an error.
+    /// rolling back if it returns an error. On [`Error::WriteConflict`],
+    /// which only the `cluster` engine reports, it runs `f` again in a new
+    /// transaction, a few times, after a short wait.
     ///
     /// ```
     /// use tachyon_db::{Db, Error, Options};
@@ -361,8 +457,23 @@ impl Db {
     ///
     /// # Errors
     /// Passes on any error from `f`, [`begin_write`](Self::begin_write) or
-    /// [`commit`](WriteTxn::commit).
-    pub fn write<T>(&self, f: impl FnOnce(&WriteTxn) -> Result<T>) -> Result<T> {
+    /// [`commit`](WriteTxn::commit), [`Error::WriteConflict`] once the
+    /// attempts run out.
+    pub fn write<T>(&self, mut f: impl FnMut(&WriteTxn) -> Result<T>) -> Result<T> {
+        let mut wait = std::time::Duration::from_micros(100);
+        for _ in 1..WRITE_ATTEMPTS {
+            match self.write_once(&mut f) {
+                Err(Error::WriteConflict) => {
+                    std::thread::sleep(wait);
+                    wait = wait.saturating_mul(2);
+                }
+                result => return result,
+            }
+        }
+        self.write_once(&mut f)
+    }
+
+    fn write_once<T>(&self, f: &mut impl FnMut(&WriteTxn) -> Result<T>) -> Result<T> {
         let tx = self.begin_write()?;
         let out = f(&tx)?;
         tx.commit()?;
@@ -380,7 +491,11 @@ impl Db {
     /// last sync that succeeded. Also fails as
     /// [`begin_write`](Self::begin_write) does.
     pub fn sync(&self) -> Result<()> {
-        if self.inner.options.durability == Durability::Immediate {
+        #[cfg(feature = "cluster")]
+        if let Engine::Cluster(cluster) = &self.engine {
+            return cluster.sync();
+        }
+        if self.file()?.options.durability == Durability::Immediate {
             return Ok(());
         }
         self.begin_write()?.sync()
@@ -414,6 +529,10 @@ impl Db {
     /// # }
     /// ```
     ///
+    /// Under the `cluster` engine this vacuums instead: it drops the row
+    /// versions no reader can see, the trees of deleted tables, and the pages
+    /// they held, which later writes reuse. Segments don't shrink.
+    ///
     /// # Errors
     /// Fails as [`begin_write`](Self::begin_write), [`commit`](WriteTxn::commit)
     /// and [`sync`](Self::sync) do.
@@ -421,6 +540,10 @@ impl Db {
         /// Passes over every table in a row that leave the file no shorter
         /// before this gives up, as when a reader holds the pages it would free.
         const IDLE_PASSES: usize = 3;
+        #[cfg(feature = "cluster")]
+        if let Engine::Cluster(cluster) = &self.engine {
+            return cluster.vacuum();
+        }
         let (mut shortest, mut idle) = (u64::MAX, 0_usize);
         loop {
             let round = self.begin_write()?.compact()?;
@@ -465,11 +588,15 @@ impl Db {
     /// Fails if the backend does, or as [`begin_write`](Self::begin_write)
     /// does.
     pub fn stats(&self) -> Result<Stats> {
-        let (file_bytes, free_bytes) = self.begin_write()?.space()?;
+        let (file_bytes, free_bytes) = match &self.engine {
+            Engine::File(_) => self.begin_write()?.space()?,
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(cluster) => cluster.space()?,
+        };
         Ok(Stats {
             file_bytes,
             free_bytes,
-            repaired_pages: self.inner.pager.protected().repaired(),
+            repaired_pages: self.pager().protected().repaired(),
         })
     }
 
@@ -483,8 +610,10 @@ impl Db {
     /// is reported.
     ///
     /// # Errors
-    /// Fails with [`Error::Corruption`] describing the first problem found.
+    /// Fails with [`Error::Corruption`] describing the first problem found,
+    /// and with [`Error::Unsupported`] under the `cluster` engine.
     pub fn check_integrity(&self) -> Result<()> {
+        self.file()?;
         self.begin_write()?.check_integrity()
     }
 
@@ -516,13 +645,13 @@ impl Db {
     /// ```
     #[must_use]
     pub fn recovery(&self) -> Option<&Recovery> {
-        self.inner.recovery.as_ref()
+        self.file().ok()?.recovery.as_ref()
     }
 
     /// The name of the I/O backend in use, such as `"posix"`.
     #[must_use]
     pub fn backend_name(&self) -> &'static str {
-        self.inner.pager.io().name()
+        self.pager().io().name()
     }
 }
 
@@ -530,7 +659,7 @@ impl fmt::Debug for Db {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Db")
             .field("backend", &self.backend_name())
-            .field("page_size", &self.inner.pager.page_size())
+            .field("page_size", &self.pager().page_size())
             .finish_non_exhaustive()
     }
 }
@@ -538,7 +667,7 @@ impl fmt::Debug for Db {
 /// Writes both meta slots, then the header's first sector, then the rest of
 /// the head, syncing between them. A file with a header therefore has its
 /// metas, and one without is [`unfinished`] and starts over.
-fn create(
+pub(crate) fn create(
     io: Box<dyn IoBackend>,
     options: &Options,
     encryption: Option<&Encryption>,
@@ -577,7 +706,7 @@ fn create(
 
 /// Reads whichever copy of the header survives, returning it with the head as
 /// it should be.
-fn read_header(
+pub(crate) fn read_header(
     io: &dyn IoBackend,
     encryption: Option<&Encryption>,
 ) -> Result<(Header, Option<Crypt>, Vec<u8>)> {
@@ -684,7 +813,7 @@ fn empty_metas(crypt: Option<&Crypt>, payload: usize) -> Result<Vec<PageWrite>> 
 /// Comparing bytes, not only looking for zeros, is what keeps a damaged file
 /// of smaller pages from passing: its data would sit where these metas go.
 /// Encrypted metas are random, so there only their pages are taken on trust.
-fn unfinished(io: &dyn IoBackend, options: &Options, encrypted: bool) -> bool {
+pub(crate) fn unfinished(io: &dyn IoBackend, options: &Options, encrypted: bool) -> bool {
     let header = Header {
         page_size: options.page_size,
         protection: options.protection,

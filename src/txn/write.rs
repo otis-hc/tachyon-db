@@ -8,6 +8,8 @@ use std::{
 };
 
 use super::commit::Unfinished;
+#[cfg(feature = "cluster")]
+use crate::cluster::{self, Cluster, ClusterWrite, View};
 use crate::{
     AsValue, Error, IndexedDef, IndexedMut, Key, Result, TableDef, TableMut, Value,
     blob::{self, ExtentWriter, StagedBlob},
@@ -46,16 +48,50 @@ use crate::{
 /// # }
 /// ```
 pub struct WriteTxn {
-    pub(super) db: Arc<Inner>,
+    pub(super) engine: Engine,
     /// Shared by every [`TableMut`]; borrowed only within a call.
     pub(super) cell: RefCell<TxState>,
 }
 
-pub(super) struct TxState {
+pub(super) enum Engine {
+    File(Arc<Inner>),
+    #[cfg(feature = "cluster")]
+    Cluster(ClusterWrite),
+}
+
+impl Engine {
+    const fn file(&self) -> Option<&Arc<Inner>> {
+        match self {
+            Self::File(db) => Some(db),
+            #[cfg(feature = "cluster")]
+            Self::Cluster(_) => None,
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    const fn cluster(&self) -> Option<&ClusterWrite> {
+        match self {
+            Self::Cluster(tx) => Some(tx),
+            Self::File(_) => None,
+        }
+    }
+}
+
+const fn file_only() -> Error {
+    Error::Unsupported("file engine operation on a cluster")
+}
+
+/// The file engine's part of a write transaction.
+pub(super) struct FileTx {
     /// Returned to the database when the transaction ends.
     pub(super) state: Option<WriterState>,
     pub(super) ws: WriteSet,
     pub(super) catalog: Option<NodePtr>,
+}
+
+pub(super) struct TxState {
+    /// `None` under the cluster engine.
+    pub(super) file: Option<FileTx>,
     /// Indexed by table handles, so entries are never removed.
     pub(super) tables: Vec<OpenTable>,
     /// A mutation failed part-way, so the transaction cannot commit.
@@ -77,6 +113,14 @@ pub(super) struct OpenTable {
 }
 
 impl TxState {
+    pub(super) fn file_ref(&self) -> Result<&FileTx> {
+        self.file.as_ref().ok_or_else(file_only)
+    }
+
+    pub(super) fn file_mut(&mut self) -> Result<&mut FileTx> {
+        self.file.as_mut().ok_or_else(file_only)
+    }
+
     pub(super) const fn check_failed(&self) -> Result<()> {
         if self.failed {
             return Err(Error::TransactionFailed);
@@ -90,7 +134,7 @@ impl TxState {
             .position(|t| !t.deleted && t.name == name)
     }
 
-    fn table(&self, index: usize) -> Result<&OpenTable> {
+    pub(super) fn table(&self, index: usize) -> Result<&OpenTable> {
         match self.tables.get(index) {
             Some(table) if table.deleted => Err(Error::TableNotFound(table.name.clone())),
             Some(table) => Ok(table),
@@ -153,19 +197,35 @@ impl WriteTxn {
             state.meta.txn.saturating_add(1),
             Arc::clone(&db.alloc),
         );
-        let mut tx = Self {
-            db: Arc::clone(db),
+        let file = FileTx {
+            ws,
+            catalog: state.meta.catalog,
+            state: Some(state),
+        };
+        let tx = Self::new(Engine::File(Arc::clone(db)), Some(file));
+        tx.st()?.file_ref()?.ws.alloc().reclaim(reusable)?;
+        Ok(tx)
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn begin_cluster(cluster: &Arc<Cluster>) -> Self {
+        Self::new(Engine::Cluster(ClusterWrite::begin(cluster)), None)
+    }
+
+    const fn new(engine: Engine, file: Option<FileTx>) -> Self {
+        Self {
+            engine,
             cell: RefCell::new(TxState {
-                ws,
-                catalog: state.meta.catalog,
-                state: Some(state),
+                file,
                 tables: Vec::new(),
                 failed: false,
                 blob_open: false,
             }),
-        };
-        tx.cell.get_mut().ws.alloc().reclaim(reusable)?;
-        Ok(tx)
+        }
+    }
+
+    pub(super) fn db(&self) -> Result<&Arc<Inner>> {
+        self.engine.file().ok_or_else(file_only)
     }
 
     /// Opens table `name` with key type `K` and value type `V`, creating it if
@@ -230,31 +290,33 @@ impl WriteTxn {
     }
 
     pub(crate) fn delete_one(&self, name: &str) -> Result<bool> {
-        let pager = &self.db.pager;
         let mut st = self.st_mut()?;
         st.check_failed()?;
         let (slot, root) = if let Some(i) = st.position(name) {
             (Some(i), st.table(i)?.meta.root)
         } else {
-            let Some(entry) = btree::get(&st.ws.view(pager), st.catalog, name.as_bytes())? else {
+            let Some(meta) = self.catalog_get(&st, name)? else {
                 return Ok(false);
             };
-            (None, TableMeta::decode(entry.value())?.root)
+            (None, meta.root)
         };
         // A failure part-way fails the transaction, which undoes it all.
         st.mutate(|st| {
             if let Some(i) = slot {
                 st.change(i)?.deleted = true;
             }
-            btree::remove(pager, &mut st.ws, &mut st.catalog, name.as_bytes())?;
-            if let Some(root) = root {
-                let (txn, mut budget) = (st.ws.txn, st.ws.alloc().next_page());
-                st.ws
-                    .free_tree(pager, root, &mut budget, &mut |alloc, value| {
-                        blob::extents(value)?
-                            .iter()
-                            .try_for_each(|e| alloc.free_later(txn, e.start, e.pages))
-                    })?;
+            self.catalog_remove(st, name)?;
+            // A cluster's vacuum frees trees no catalog version refers to.
+            if let Some(root) = root
+                && let Some(db) = self.engine.file()
+            {
+                let ws = &mut st.file_mut()?.ws;
+                let (txn, mut budget) = (ws.txn, ws.alloc().next_page());
+                ws.free_tree(&db.pager, root, &mut budget, &mut |alloc, value| {
+                    blob::extents(value)?
+                        .iter()
+                        .try_for_each(|e| alloc.free_later(txn, e.start, e.pages))
+                })?;
             }
             Ok(true)
         })
@@ -371,8 +433,8 @@ impl WriteTxn {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn list_tables(&self) -> Result<Vec<String>> {
-        let catalog = self.st()?.catalog;
-        super::list_tables(self, catalog)
+        let st = self.st()?;
+        self.with_catalog(&st, super::list_tables)
     }
 
     /// Discards every change. Dropping the transaction does the same; this
@@ -399,7 +461,50 @@ impl WriteTxn {
     /// The whole names of `table`'s index tables.
     pub(crate) fn index_tables(&self, table: &str) -> Result<Vec<String>> {
         let st = self.st()?;
-        super::index_tables(&st.ws.view(&self.db.pager), st.catalog, table)
+        self.with_catalog(&st, |src, catalog| super::index_tables(src, catalog, table))
+    }
+
+    /// Runs `f` on the catalog as this transaction sees it.
+    fn with_catalog<T>(
+        &self,
+        st: &TxState,
+        f: impl FnOnce(&dyn Source, Option<NodePtr>) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return f(self, Some(tx.cluster.root(cluster::CATALOG)));
+        }
+        let file = st.file_ref()?;
+        f(&file.ws.view(self.pager()), file.catalog)
+    }
+
+    /// Table `name`'s metadata as the catalog holds it.
+    fn catalog_get(&self, st: &TxState, name: &str) -> Result<Option<TableMeta>> {
+        self.with_catalog(st, |src, catalog| {
+            btree::get(src, catalog, name.as_bytes())?
+                .map(|entry| TableMeta::decode(entry.value()))
+                .transpose()
+        })
+    }
+
+    fn catalog_put(&self, st: &mut TxState, name: &str, meta: &[u8]) -> Result<()> {
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return tx.put(cluster::CATALOG, name.as_bytes(), meta).map(drop);
+        }
+        let pager = self.pager();
+        let FileTx { ws, catalog, .. } = st.file_mut()?;
+        btree::insert(pager, ws, catalog, name.as_bytes(), meta).map(drop)
+    }
+
+    fn catalog_remove(&self, st: &mut TxState, name: &str) -> Result<()> {
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return tx.delete(cluster::CATALOG, name.as_bytes()).map(drop);
+        }
+        let pager = self.pager();
+        let FileTx { ws, catalog, .. } = st.file_mut()?;
+        btree::remove(pager, ws, catalog, name.as_bytes()).map(drop)
     }
 
     /// Sets whether the table may change only through an
@@ -445,9 +550,11 @@ impl WriteTxn {
                     crate::table::version_rows(self, index)?;
                 }
                 let mut st = self.st_mut()?;
-                let meta = &mut st.change(index)?.meta;
-                meta.set_value_type(value_type);
-                self.check_key(&meta.encode()?)
+                let table = st.change(index)?;
+                table.meta.set_value_type(value_type);
+                let (name, encoded) = (table.name.clone(), table.meta.encode()?);
+                self.check_key(&encoded)?;
+                self.catalog_put(&mut st, &name, &encoded)
             })?;
         }
         Ok(index)
@@ -468,24 +575,33 @@ impl WriteTxn {
                 upgrade => Ok((i, upgrade)),
             };
         }
-        let view = st.ws.view(&self.db.pager);
         let mut indexed = false;
         let mut upgrade = Upgrade::None;
-        let meta = if let Some(entry) = btree::get(&view, st.catalog, name.as_bytes())? {
-            let meta = TableMeta::decode(entry.value())?;
+        let meta = if let Some(meta) = self.catalog_get(&st, name)? {
             upgrade = meta.upgrade(name, key_type, value_type)?;
-            indexed = !super::index_tables(&view, st.catalog, name)?.is_empty();
+            indexed = !self
+                .with_catalog(&st, |src, catalog| super::index_tables(src, catalog, name))?
+                .is_empty();
             meta
         } else {
             self.check_key(name.as_bytes())?;
             let meta = TableMeta::new(key_type, value_type);
-            let encoded = meta.encode()?;
-            self.check_key(&encoded)?;
+            self.check_key(&meta.encode()?)?;
             st.mutate(|st| {
-                let TxState { ws, catalog, .. } = st;
-                btree::insert(&self.db.pager, ws, catalog, name.as_bytes(), &encoded).map(drop)
-            })?;
-            meta
+                // A file's tree starts with its first entry, a cluster's here.
+                #[cfg(feature = "cluster")]
+                let meta = {
+                    let mut meta = meta;
+                    if let Some(tx) = self.engine.cluster() {
+                        meta.root = Some(tx.cluster.root(tx.create_tree()?));
+                    }
+                    meta
+                };
+                let encoded = meta.encode()?;
+                self.check_key(&encoded)?;
+                self.catalog_put(st, name, &encoded)?;
+                Ok(meta)
+            })?
         };
         st.tables.push(OpenTable {
             name: name.to_owned(),
@@ -503,19 +619,18 @@ impl WriteTxn {
         if st.position(name).is_some() {
             return Ok(true);
         }
-        Ok(btree::get(&st.ws.view(&self.db.pager), st.catalog, name.as_bytes())?.is_some())
+        Ok(self.catalog_get(&st, name)?.is_some())
     }
 
     /// Moves the catalog entry of one table, which may be open, to `to`.
     fn rename_one(&self, from: &str, to: &str) -> Result<bool> {
-        let pager = &self.db.pager;
         let mut st = self.st_mut()?;
         st.check_failed()?;
         let open = st.position(from);
         let encoded = match open {
             Some(i) => st.table(i)?.meta.encode()?,
-            None => match btree::get(&st.ws.view(pager), st.catalog, from.as_bytes())? {
-                Some(entry) => entry.value().to_vec(),
+            None => match self.catalog_get(&st, from)? {
+                Some(meta) => meta.encode()?,
                 None => return Ok(false),
             },
         };
@@ -534,9 +649,8 @@ impl WriteTxn {
                     generation: 0,
                 });
             }
-            let TxState { ws, catalog, .. } = st;
-            btree::remove(pager, ws, catalog, from.as_bytes())?;
-            btree::insert(pager, ws, catalog, to.as_bytes(), &encoded).map(drop)
+            self.catalog_remove(st, from)?;
+            self.catalog_put(st, to, &encoded)
         })?;
         Ok(true)
     }
@@ -559,12 +673,11 @@ impl WriteTxn {
 
     /// Bytes in the file, and those that hold nothing live.
     pub(crate) fn space(&self) -> Result<(u64, u64)> {
-        let pager = &self.db.pager;
-        let io = pager.protected();
+        let io = self.db()?.pager.protected();
         let st = self.st()?;
         let file = io.raw().size()?;
         let (next, unused) = {
-            let alloc = st.ws.alloc();
+            let alloc = st.file_ref()?.ws.alloc();
             let unused: u64 = alloc.unused().map(|(_, pages)| pages).sum();
             (alloc.next_page(), unused)
         };
@@ -583,11 +696,17 @@ impl WriteTxn {
     }
 
     pub(crate) fn table_len(&self, index: usize) -> Result<u64> {
-        Ok(self.st()?.table(index)?.meta.len)
+        let st = self.st()?;
+        let meta = &st.table(index)?.meta;
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return meta.root.map_or(Ok(0), |root| tx.len(root.page));
+        }
+        Ok(meta.len)
     }
 
     pub(crate) fn check_key(&self, key: &[u8]) -> Result<()> {
-        let max = max_entry(self.db.pager.page_size());
+        let max = max_entry(self.pager().page_size());
         if key.len() > max {
             return Err(Error::KeyTooLarge {
                 len: key.len(),
@@ -604,11 +723,16 @@ impl WriteTxn {
         st.table(index)?;
         st.mutate(|st| {
             st.change(index)?;
-            let TxState { ws, tables, .. } = &mut *st;
+            #[cfg(feature = "cluster")]
+            if let Some(tx) = self.engine.cluster() {
+                return tx.put(cluster_root(st, index)?, key, stored);
+            }
+            let TxState { file, tables, .. } = &mut *st;
+            let ws = &mut file.as_mut().ok_or_else(file_only)?.ws;
             let table = tables
                 .get_mut(index)
                 .ok_or(Error::Corruption("unknown table handle"))?;
-            let old = btree::insert(&self.db.pager, ws, &mut table.meta.root, key, stored)?;
+            let old = btree::insert(self.pager(), ws, &mut table.meta.root, key, stored)?;
             if let Some(old) = &old {
                 blob::release(ws, old)?;
             } else {
@@ -622,11 +746,20 @@ impl WriteTxn {
         let mut st = self.st_mut()?;
         st.table(index)?;
         st.mutate(|st| {
-            let TxState { ws, tables, .. } = &mut *st;
+            #[cfg(feature = "cluster")]
+            if let Some(tx) = self.engine.cluster() {
+                let deleted = tx.delete(cluster_root(st, index)?, key)?;
+                if deleted {
+                    st.change(index)?;
+                }
+                return Ok(deleted);
+            }
+            let TxState { file, tables, .. } = &mut *st;
+            let ws = &mut file.as_mut().ok_or_else(file_only)?.ws;
             let table = tables
                 .get_mut(index)
                 .ok_or(Error::Corruption("unknown table handle"))?;
-            let Some(old) = btree::remove(&self.db.pager, ws, &mut table.meta.root, key)? else {
+            let Some(old) = btree::remove(self.pager(), ws, &mut table.meta.root, key)? else {
                 return Ok(false);
             };
             blob::release(ws, &old)?;
@@ -648,18 +781,27 @@ impl WriteTxn {
     }
 
     pub(crate) fn fits_leaf(&self, value: &[u8]) -> bool {
-        value.len() < max_inline(self.db.pager.page_size())
+        value.len() < self.inline_limit()
+    }
+
+    /// Values shorter than this stay in the tree; the rest become blobs.
+    fn inline_limit(&self) -> usize {
+        let page_size = self.pager().page_size();
+        #[cfg(feature = "cluster")]
+        if self.engine.cluster().is_some() {
+            return cluster::max_payload(page_size);
+        }
+        max_inline(page_size)
     }
 
     /// Writes encoded `value` out as a blob and returns its stored form.
     pub(crate) fn store_blob(&self, index: usize, value: &[u8]) -> Result<Vec<u8>> {
-        let pager = &self.db.pager;
         // Checked first: `put` failing later would strand the blob's pages.
         self.st()?.table(index)?;
         self.st_mut()?.mutate(|st| {
-            let mut writer = ExtentWriter::new();
-            writer.write(pager, &mut st.ws, value)?;
-            writer.finish(pager, &mut st.ws)?.stored(st.ws.txn)
+            let mut writer = self.extent_writer();
+            self.write_blob(st, &mut writer, value)?;
+            self.finish_blob(st, writer)
         })
     }
 
@@ -667,15 +809,17 @@ impl WriteTxn {
     pub(crate) fn attach_blob(&self, index: usize, mut blob: StagedBlob) -> Result<Vec<u8>> {
         let mut st = self.st_mut()?;
         st.table(index)?;
-        blob.check(&self.db)?;
+        blob.check(self.db()?)?;
         st.mutate(|st| {
-            st.ws.modified = true;
-            let txn = st.ws.txn;
-            blob.attach(&mut st.ws.alloc(), txn)
+            let ws = &mut st.file_mut()?.ws;
+            ws.modified = true;
+            let txn = ws.txn;
+            blob.attach(&mut ws.alloc(), txn)
         })
     }
 
-    pub(crate) fn blob_start(&self, index: usize) -> Result<()> {
+    /// Opens a blob for `index`, returning the writer for it.
+    pub(crate) fn blob_start(&self, index: usize) -> Result<ExtentWriter> {
         let mut st = self.st_mut()?;
         st.check_failed()?;
         st.table(index)?;
@@ -683,73 +827,137 @@ impl WriteTxn {
             return Err(Error::BlobWriterOpen);
         }
         st.blob_open = true;
-        Ok(())
+        Ok(self.extent_writer())
     }
 
     pub(crate) fn blob_write(&self, writer: &mut ExtentWriter, data: &[u8]) -> Result<()> {
-        self.st_mut()?
-            .guard(|st| writer.write(&self.db.pager, &mut st.ws, data))
+        self.st_mut()?.guard(|st| self.write_blob(st, writer, data))
     }
 
-    pub(crate) fn blob_finish(&self, mut writer: ExtentWriter) -> Result<Vec<u8>> {
+    pub(crate) fn blob_finish(&self, writer: ExtentWriter) -> Result<Vec<u8>> {
         let mut st = self.st_mut()?;
         st.blob_open = false;
-        st.guard(|st| writer.finish(&self.db.pager, &mut st.ws)?.stored(st.ws.txn))
+        st.guard(|st| self.finish_blob(st, writer))
     }
 
     pub(crate) fn blob_abort(&self, writer: ExtentWriter) {
         if let Ok(mut st) = self.cell.try_borrow_mut() {
             st.blob_open = false;
-            if writer.abort(&st.ws).is_err() {
-                st.failed = true;
-            }
+            #[cfg(feature = "cluster")]
+            let aborted = match self.engine.cluster() {
+                Some(tx) => tx.cluster.store.free(&writer.extents()),
+                None => st.file_ref().and_then(|file| writer.abort(&file.ws)),
+            };
+            #[cfg(not(feature = "cluster"))]
+            let aborted = st.file_ref().and_then(|file| writer.abort(&file.ws));
+            st.failed |= aborted.is_err();
         }
     }
 
+    /// A writer whose values below the engine's limit stay inline.
+    fn extent_writer(&self) -> ExtentWriter {
+        ExtentWriter::new().inline_below(self.inline_limit())
+    }
+
+    fn write_blob(&self, st: &mut TxState, writer: &mut ExtentWriter, data: &[u8]) -> Result<()> {
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return writer.write(self.pager(), &mut tx.place(), data);
+        }
+        writer.write(self.pager(), &mut st.file_mut()?.ws, data)
+    }
+
+    fn finish_blob(&self, st: &mut TxState, mut writer: ExtentWriter) -> Result<Vec<u8>> {
+        #[cfg(feature = "cluster")]
+        if let Some(tx) = self.engine.cluster() {
+            return writer
+                .finish(self.pager(), &mut tx.place())?
+                .stored(tx.xid());
+        }
+        let ws = &mut st.file_mut()?.ws;
+        writer.finish(self.pager(), ws)?.stored(ws.txn)
+    }
+
     pub(crate) fn sync(mut self) -> Result<()> {
+        let db = Arc::clone(self.db()?);
         // After a failed fsync the kernel may have dropped dirty pages.
-        Unfinished::new(&self.db).finish(self.db.pager.sync())?;
-        if let Some(state) = &mut self.cell.get_mut().state {
+        Unfinished::new(&db).finish(db.pager.sync())?;
+        if let Some(state) = &mut self.cell.get_mut().file_mut()?.state {
             let keep = state.mark_durable();
-            self.db.trim(keep, super::commit::TRIM_SLACK);
+            db.trim(keep, super::commit::TRIM_SLACK);
         }
         Ok(())
     }
 }
 
+/// The cluster tree of an open table.
+#[cfg(feature = "cluster")]
+fn cluster_root(st: &TxState, index: usize) -> Result<u64> {
+    let root = st.table(index)?.meta.root;
+    root.map(|r| r.page)
+        .ok_or(Error::Corruption("a cluster table without a tree"))
+}
+
 impl Source for WriteTxn {
     fn pager(&self) -> &Pager {
-        &self.db.pager
+        match &self.engine {
+            Engine::File(db) => &db.pager,
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(tx) => &tx.cluster.store.pager,
+        }
     }
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        self.st()?.ws.load(&self.db.pager, ptr)
+        self.st()?.file_ref()?.ws.load(self.pager(), ptr)
     }
 
     fn page_limit(&self) -> u64 {
-        self.st().map_or(u64::MAX, |st| st.ws.alloc().next_page())
+        self.st()
+            .ok()
+            .and_then(|st| Some(st.file.as_ref()?.ws.alloc().next_page()))
+            .unwrap_or(u64::MAX)
     }
 
     fn table_generation(&self, index: usize) -> Option<u64> {
         let st = self.st().ok()?;
         st.table(index).ok().map(|t| t.generation)
     }
+
+    #[cfg(feature = "cluster")]
+    fn cluster(&self) -> Option<View<'_>> {
+        let tx = self.engine.cluster()?;
+        Some(View {
+            cluster: &tx.cluster,
+            snap: &tx.snap,
+        })
+    }
 }
 
 impl Drop for WriteTxn {
     fn drop(&mut self) {
-        let st = self.cell.get_mut();
-        if let Some(state) = st.state.take() {
+        // A cluster transaction aborts as its `ClusterWrite` drops.
+        if let Some(file) = &mut self.cell.get_mut().file
+            && let Some(state) = file.state.take()
+            && let Some(db) = self.engine.file()
+        {
             // A no-op after a commit, which persisted the log.
-            st.ws.alloc().rollback();
-            self.db.release_writer(state);
+            file.ws.alloc().rollback();
+            db.release_writer(state);
         }
     }
 }
 
 impl fmt::Debug for WriteTxn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let txn = self.cell.try_borrow().map(|st| st.ws.txn).ok();
+        let txn = match &self.engine {
+            Engine::File(_) => self
+                .cell
+                .try_borrow()
+                .ok()
+                .and_then(|st| Some(st.file.as_ref()?.ws.txn)),
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(tx) => Some(tx.xid()),
+        };
         f.debug_struct("WriteTxn")
             .field("txn", &txn)
             .finish_non_exhaustive()

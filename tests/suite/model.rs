@@ -22,12 +22,12 @@ fn open(mem: &Memory) -> Db {
     Db::open_with(mem.clone(), options).unwrap()
 }
 
-fn check_queries(rx: &ReadTxn, model: &Model) {
+pub(crate) fn check_queries(rx: &ReadTxn, model: &Model) {
     let Ok(table) = rx.table::<str, [u8]>(TABLE) else {
         assert!(model.is_empty());
         return;
     };
-    assert_eq!(table.len(), u64::try_from(model.len()).unwrap());
+    assert_eq!(table.len().unwrap(), u64::try_from(model.len()).unwrap());
     let key = random_key();
     assert_eq!(table.get(&key).unwrap().as_ref(), model.get(&key));
     let found = table.get_ref(&key).unwrap();

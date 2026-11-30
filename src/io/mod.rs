@@ -4,6 +4,8 @@
 //! the same on a file ([`Posix`]), in memory ([`Memory`]), or on a backend of
 //! your own passed to [`Db::open_with`](crate::Db::open_with).
 
+#[cfg(feature = "cluster")]
+mod dir;
 mod memory;
 #[cfg(any(unix, windows))]
 mod posix;
@@ -11,6 +13,10 @@ mod protected;
 
 use std::{fmt, io, thread, time::Duration};
 
+#[cfg(all(feature = "cluster", any(unix, windows)))]
+pub use dir::Directory;
+#[cfg(feature = "cluster")]
+pub use dir::{Dir, MemoryDir};
 pub use memory::Memory;
 #[cfg(any(unix, windows))]
 pub use posix::Posix;

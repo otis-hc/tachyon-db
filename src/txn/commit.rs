@@ -7,7 +7,10 @@
 //! file is free, a commit also moves some pages off its end; see
 //! `compact.rs`.
 
-use super::{WriteTxn, compact, write::TxState};
+use super::{
+    WriteTxn, compact,
+    write::{Engine, TxState},
+};
 use crate::{
     Durability, Error, Result,
     alloc::store,
@@ -35,13 +38,17 @@ impl WriteTxn {
     /// once its pages are written, a failure can't tell whether they reached
     /// the disk, and until a writer has looked, readers see the one before.
     pub fn commit(mut self) -> Result<()> {
-        let db = std::sync::Arc::clone(&self.db);
         let st = self.cell.get_mut();
         st.check_failed()?;
         if st.blob_open {
             return Err(Error::BlobWriterOpen);
         }
-        if !st.ws.modified {
+        let db = match &self.engine {
+            Engine::File(db) => std::sync::Arc::clone(db),
+            #[cfg(feature = "cluster")]
+            Engine::Cluster(tx) => return tx.commit(),
+        };
+        if !st.file_ref()?.ws.modified {
             return Ok(());
         }
         Unfinished::new(&db)
@@ -53,13 +60,13 @@ impl WriteTxn {
     /// even with nothing left to move, as reclaiming pages freed earlier may
     /// have shortened the file.
     pub(crate) fn compact(mut self) -> Result<Round> {
-        let db = std::sync::Arc::clone(&self.db);
+        let db = std::sync::Arc::clone(self.db()?);
         let st = self.cell.get_mut();
         st.check_failed()?;
-        st.ws.modified = true;
+        st.file_mut()?.ws.modified = true;
         let nodes = compact::NODES_PER_COMMIT.saturating_mul(compact::ROUND_COMMITS);
         let passed = Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
-        let state = st.state.as_ref().ok_or(Error::Poisoned)?;
+        let state = st.file_ref()?.state.as_ref().ok_or(Error::Poisoned)?;
         Ok(Round {
             pages: state.meta.next_page,
             passed,
@@ -113,14 +120,16 @@ impl Drop for Unfinished<'_> {
 /// Returns whether compaction finished a pass, or `None` if it wasn't due.
 fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<bool>> {
     let pager = &db.pager;
-    let txn = st.ws.txn;
+    let txn = st.file_ref()?.ws.txn;
     let (mut writes, mut written) = (Vec::new(), Vec::new());
     let tail = compact::tail(st, slack_pages(pager));
     let passed = tail
         .map(|above| compact::step(pager, st, above, nodes))
         .transpose()?;
 
-    for table in st.tables.iter_mut().filter(|t| t.changed && !t.deleted) {
+    let TxState { file, tables, .. } = st;
+    let st = file.as_mut().ok_or(Error::Poisoned)?;
+    for table in tables.iter_mut().filter(|t| t.changed && !t.deleted) {
         if let Some(root) = table.meta.root {
             table.meta.root = Some(btree::flush(
                 pager,

@@ -78,8 +78,8 @@ impl AsyncDb {
         run(move || f(&db.begin_read())).await
     }
 
-    /// Runs `f` in a write transaction on the blocking pool, committing if it
-    /// returns `Ok` and rolling back if it returns an error.
+    /// Runs `f` in a write transaction on the blocking pool, as
+    /// [`Db::write`] does, retries on conflicts included.
     ///
     /// # Errors
     /// Passes on any error from `f` or the commit.
@@ -88,7 +88,7 @@ impl AsyncDb {
     /// Panics outside a tokio runtime, or if `f` panics.
     pub async fn write<T, F>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&WriteTxn) -> Result<T> + Send + 'static,
+        F: FnMut(&WriteTxn) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
         let db = self.db.clone();

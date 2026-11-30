@@ -8,6 +8,8 @@
 //! [`Db`] keeps only derived keys, and an encrypted database is never decrypted
 //! on the way out. The image shares the file's salt, so the same key opens it.
 //! Free pages are zeroed, or the image would carry deleted data along.
+//!
+//! A cluster has no such image, so its backup is a copy into a single file.
 
 #[cfg(any(unix, windows))]
 use std::{
@@ -65,6 +67,10 @@ impl Db {
     /// decrypted copy in memory, as large as the live data, and doesn't wipe
     /// it. [`backup_to`](Self::backup_to) works from a file instead.
     ///
+    /// A `cluster` database is backed up the same way, as a single file that
+    /// [`restore`](Self::restore) opens as one and `restore_dir` turns back
+    /// into a cluster.
+    ///
     /// ```
     /// use tachyon_db::{BackupMode, Db, Options, io::Memory};
     ///
@@ -85,9 +91,11 @@ impl Db {
     /// # Errors
     /// Fails if `out` or the backend does, or with [`Error::Corruption`] for
     /// damage [`Protection`](crate::Protection) can't repair. `out` may have
-    /// received part of a backup.
+    /// received part of a backup. Fails with [`Error::Unsupported`] for an
+    /// encrypted cluster under [`BackupMode::AsStored`], as it keeps no key
+    /// to encrypt a file with: [`copy_to`](Self::copy_to) an encrypted one.
     pub fn backup(&self, out: impl Write, mode: BackupMode) -> Result<()> {
-        if self.leaves_as_plaintext(mode) {
+        if self.backs_up_by_copy(mode)? {
             let plain = Self::in_memory(self.plain_options())?;
             self.copy_to(&plain)?;
             plain.write_image(out)
@@ -113,7 +121,7 @@ impl Db {
     #[cfg(any(unix, windows))]
     pub fn backup_to(&self, path: impl AsRef<Path>, mode: BackupMode) -> Result<()> {
         write_new_file(path.as_ref(), |mut file| {
-            if self.leaves_as_plaintext(mode) {
+            if self.backs_up_by_copy(mode)? {
                 self.copy_to(&Self::open_with(Posix::locked(file), self.plain_options())?)
             } else {
                 self.write_image(&mut file)?;
@@ -206,12 +214,46 @@ impl Db {
         Ok(db)
     }
 
-    fn leaves_as_plaintext(&self, mode: BackupMode) -> bool {
-        mode == BackupMode::Plaintext && self.inner.pager.crypt().is_some()
+    /// Restores a backup into `dir`, which must be empty, as a `cluster`
+    /// database, and opens it. The backup is first restored in memory and
+    /// checked as [`restore_with`](Self::restore_with) does, so it takes as
+    /// much memory as the backup's size.
+    ///
+    /// # Errors
+    /// Fails as [`restore_with`](Self::restore_with) and
+    /// [`open_dir`](Self::open_dir) do, and with [`Error::InvalidOptions`]
+    /// if `dir` holds files.
+    #[cfg(feature = "cluster")]
+    pub fn restore_dir(
+        backup: impl Read,
+        dir: impl crate::io::Dir + 'static,
+        options: Options,
+    ) -> Result<Self> {
+        if !dir.list()?.is_empty() {
+            return Err(Error::InvalidOptions("restore target is not empty"));
+        }
+        let restored = Self::restore_with(backup, crate::io::Memory::new(), options.clone())?;
+        let db = Self::open_dir(dir, options)?;
+        restored.copy_to(&db)?;
+        Ok(db)
+    }
+
+    /// Whether a backup goes through a copy instead of the stored pages.
+    fn backs_up_by_copy(&self, mode: BackupMode) -> Result<bool> {
+        let encrypted = self.pager().crypt().is_some();
+        if self.file().is_ok() {
+            return Ok(mode == BackupMode::Plaintext && encrypted);
+        }
+        if encrypted && mode == BackupMode::AsStored {
+            return Err(Error::Unsupported(
+                "an encrypted cluster's backup as stored",
+            ));
+        }
+        Ok(true)
     }
 
     fn plain_options(&self) -> Options {
-        let header = self.inner.pager.protected().header();
+        let header = self.pager().protected().header();
         Options {
             page_size: header.page_size,
             protection: header.protection,
@@ -222,8 +264,8 @@ impl Db {
 
     fn write_image(&self, mut out: impl Write) -> Result<()> {
         let rx = self.begin_read();
-        let pager = &self.inner.pager;
-        let meta = rx.snapshot().published.meta;
+        let pager = &self.file()?.pager;
+        let meta = rx.snapshot()?.published.meta;
         // The copy below takes stored pages as they are, unchecked, and in a
         // mirror the first copy of each, which this makes the right one.
         let alloc = super::recovery::read_all(pager, &meta)?;

@@ -52,6 +52,7 @@
 //! | Look rows up by something other than their key | [`IndexedDef`], [`Query`] |
 //! | Encrypt the file | [`Encryption`], [`Options::encryption`] |
 //! | Use it from tokio | [`AsyncDb`], with the `tokio` feature |
+//! | Write from many threads at once | [`Db::open_dir`], with the `cluster` feature |
 //! | Store it somewhere other than a file | [`io::IoBackend`] |
 //! | Check a file or reclaim space | [`Db::check_integrity`], [`Db::compact`], [`Db::copy_to`] |
 //! | See what a crash cost | [`Db::recovery`] |
@@ -108,14 +109,17 @@
 //! | Feature | What it adds |
 //! |---|---|
 //! | `tokio` | [`AsyncDb`], which runs transactions on tokio's blocking pool |
+//! | `cluster` | Databases in a directory, for many concurrent writers: [`Db::open_dir`], [`Db::convert`] |
 //! | `glomar` | Encryption with `glomar` |
 //! | `aws-lc-rs` | Encryption with `aws-lc-rs` |
 //! | `fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |
 //! | `rustcrypto` | Encryption with the `RustCrypto` crates |
 //!
 
-// `AsyncDb` doesn't exist without `tokio`, so its links point at the feature table.
+// Items behind features that are off link to the feature table.
 #![cfg_attr(not(feature = "tokio"), doc = "[`AsyncDb`]: #cargo-features")]
+#![cfg_attr(not(feature = "cluster"), doc = "[`Db::open_dir`]: #cargo-features")]
+#![cfg_attr(not(feature = "cluster"), doc = "[`Db::convert`]: #cargo-features")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(
@@ -142,6 +146,8 @@ mod btree;
 mod bytes;
 mod catalog;
 mod checksum;
+#[cfg(feature = "cluster")]
+mod cluster;
 mod crypto;
 mod db;
 mod ecc;

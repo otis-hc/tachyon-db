@@ -79,7 +79,7 @@ pub(crate) fn version_rows(txn: &WriteTxn, index: usize) -> Result<()> {
 ///
 /// assert_eq!(jobs.pop_first()?, Some((1, "index".to_owned())));
 /// assert_eq!(jobs.remove_range(3u64..)?, 1);
-/// assert_eq!(jobs.len(), 1);
+/// assert_eq!(jobs.len()?, 1);
 /// # Ok(())
 /// # }
 /// ```
@@ -394,17 +394,21 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         self.iter().next_back().transpose()
     }
 
-    /// The number of entries.
-    #[must_use]
-    pub fn len(&self) -> u64 {
-        // Zero once the table is deleted.
-        self.txn.table_len(self.index).unwrap_or(0)
+    /// The number of entries, this transaction's changes included.
+    ///
+    /// # Errors
+    /// Fails with [`Error::TableNotFound`] once the table is deleted, if the
+    /// backend does, or if stored data fails its checks.
+    pub fn len(&self) -> Result<u64> {
+        self.txn.table_len(self.index)
     }
 
     /// Returns whether the table has no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    ///
+    /// # Errors
+    /// Fails as [`len`](Self::len) does.
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
     }
 }
 
@@ -422,12 +426,12 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
         self.check_writable()?;
         let key = encode_arg(key);
         self.txn.check_key(&key)?;
-        self.txn.blob_start(self.index)?;
+        let writer = self.txn.blob_start(self.index)?;
         Ok(BlobWriter {
             txn: self.txn,
             index: self.index,
             key,
-            inner: Some(ExtentWriter::new()),
+            inner: Some(writer),
         })
     }
 

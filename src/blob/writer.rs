@@ -104,6 +104,8 @@ pub(crate) struct ExtentWriter {
     blob: BlobRef,
     /// Pages written so far.
     pages: u64,
+    /// Values shorter stay inline; by default, those that fit a leaf.
+    inline: Option<usize>,
 }
 
 impl ExtentWriter {
@@ -112,7 +114,14 @@ impl ExtentWriter {
             buf: Wiped(Vec::with_capacity(CHUNK)),
             blob: unwritten(),
             pages: 0,
+            inline: None,
         }
+    }
+
+    /// Keeps only values shorter than `limit` inline.
+    pub(crate) const fn inline_below(mut self, limit: usize) -> Self {
+        self.inline = Some(limit);
+        self
     }
 
     pub(crate) fn write(
@@ -142,7 +151,8 @@ impl ExtentWriter {
 
     /// Inline if it fits in a leaf, else a blob. Leaves the writer empty.
     pub(crate) fn finish(&mut self, pager: &Pager, to: &mut dyn Place) -> Result<Written> {
-        if self.blob.extents.is_empty() && self.buf.len() < max_inline(pager.page_size()) {
+        let limit = self.inline.unwrap_or_else(|| max_inline(pager.page_size()));
+        if self.blob.extents.is_empty() && self.buf.len() < limit {
             return Ok(Written::Inline(mem::take(&mut self.buf)));
         }
         self.flush(pager, to)?;
@@ -157,6 +167,16 @@ impl ExtentWriter {
             .extents
             .iter()
             .try_for_each(|e| alloc.free_now(e.start, e.pages))
+    }
+
+    /// The pages of an unfinished value, as `(start, pages)`.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn extents(&self) -> Vec<(u64, u64)> {
+        self.blob
+            .extents
+            .iter()
+            .map(|e| (e.start, e.pages))
+            .collect()
     }
 
     fn flush(&mut self, pager: &Pager, to: &mut dyn Place) -> Result<()> {

@@ -19,6 +19,8 @@ mod api;
 mod async_db;
 mod backup;
 mod blob;
+#[cfg(feature = "cluster")]
+mod cluster;
 mod crash;
 mod damage;
 mod encryption;

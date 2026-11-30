@@ -8,7 +8,7 @@ mod write;
 
 pub(crate) use compact::Resume;
 pub use read::ReadTxn;
-pub(crate) use read::{Published, Snapshot};
+pub(crate) use read::{Pin, Published};
 pub use write::WriteTxn;
 
 use std::ops::Bound;

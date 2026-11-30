@@ -15,9 +15,11 @@ use crate::{
 impl WriteTxn {
     /// Runs on a fresh transaction, so the state is exactly the last commit.
     pub(crate) fn check_integrity(&self) -> Result<()> {
+        let db = self.db()?;
         let st = self.st()?;
+        let st = st.file_ref()?;
         let state = st.state.as_ref().ok_or(Error::Poisoned)?;
-        let disk = Disk(&self.db.pager);
+        let disk = Disk(&db.pager);
         store::load(disk.0, state.stored_freelist(), state.meta.next_page)?;
         let mut used = vec![(0, FIRST_DATA_PAGE)];
         used.extend(state.freelist_pages.iter().map(|&p| (p, 1)));
@@ -53,7 +55,7 @@ impl WriteTxn {
                     Ok(())
                 })?;
                 for b in &blobs {
-                    blob::verify(&self.db.pager, b, &mut budget)?;
+                    blob::verify(&db.pager, b, &mut budget)?;
                 }
             }
             if entries != table.len {
@@ -62,7 +64,7 @@ impl WriteTxn {
         }
 
         // Best effort: the check itself has passed by this point.
-        let protected = self.db.pager.protected();
+        let protected = db.pager.protected();
         drop(protected.scrub(&used));
         drop(protected.heal_head());
 

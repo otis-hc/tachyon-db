@@ -222,8 +222,8 @@ fn no_lost_page_makes_a_file_unopenable() {
     let insert = |db: &Db, rows: Vec<(u64, usize)>| {
         db.write(|tx| {
             let mut table = tx.table::<u64, [u8]>("holes")?;
-            rows.into_iter()
-                .try_for_each(|(key, len)| table.insert(key, crate::common::bytes(len)).map(drop))
+            rows.iter()
+                .try_for_each(|&(key, len)| table.insert(key, crate::common::bytes(len)).map(drop))
         })
         .unwrap();
     };

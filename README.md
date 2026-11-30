@@ -113,7 +113,7 @@ use tachyon_db::{Db, Options};
 fn main() -> tachyon_db::Result<()> {
     let db = Db::open("app.db", Options::default())?;
 
-    let mut stager = db.stage();
+    let mut stager = db.stage()?;
     io::copy(&mut File::open("track.flac")?, &mut stager)?;
     let staged = stager.finish()?;
 
@@ -396,6 +396,35 @@ that key. Free pages are zeroed, so deleted rows don't travel with the backup.
 Changing the key of a database doesn't touch earlier backups: they still open under
 the old key.
 
+## Many writers
+
+With the `cluster` feature, a database can also live in a directory: pages
+change in place under a write-ahead log, and rows are versioned, so readers never
+wait and writers don't wait for each other. Two writers that change the same row
+conflict instead. `Db::write` reruns its closure on a conflict and gives up with
+`Error::WriteConflict` after a few tries. The API is the same either way, and
+`Db::open` opens whichever it finds.
+
+```rust,ignore
+use std::path::Path;
+use tachyon_db::{Db, Options, io::Directory};
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::open_dir(Directory::open(Path::new("app.d"))?, Options::default())?;
+    db.write(|tx| tx.table::<str, u64>("hits")?.insert("home", 1).map(drop))?;
+    drop(db);
+
+    // Offline, either way round. The source is left as it was.
+    Db::convert("app.d", "app.db", Options::default())?;
+    Ok(())
+}
+```
+
+A backup of a directory is a single file, which `Db::open` and `Db::restore` take as
+any other; `Db::restore_dir` restores one into a directory. `Db::compact` runs
+vacuum, which drops the row versions no reader can see and frees deleted tables. See
+[docs/cluster.md](docs/cluster.md) for the design and its current limits.
+
 ## Configuration
 
 `Options` sets the page size for new files (4 KiB by default, up to 64 KiB), the
@@ -408,6 +437,7 @@ No feature is on by default:
 | Feature | What it adds |
 |---|---|
 | `tokio` | `AsyncDb`, which runs transactions on tokio's blocking pool |
+| `cluster` | Databases in a directory, for many concurrent writers |
 | `glomar` | Encryption with [`glomar`](https://crates.io/crates/glomar) |
 | `aws-lc-rs` | Encryption with [`aws-lc-rs`](https://crates.io/crates/aws-lc-rs) |
 | `fips` | Encryption with the AWS-LC FIPS module; the build needs CMake and Go |

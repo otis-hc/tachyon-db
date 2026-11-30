@@ -10,7 +10,7 @@ use crate::{
     Result,
     crypto::Wiped,
     num::{mul, to_u64, to_usize},
-    txn::Snapshot,
+    txn::Pin,
 };
 
 /// Reads one value as a stream through [`Read`] and [`Seek`], using the same
@@ -49,7 +49,7 @@ use crate::{
 /// # }
 /// ```
 pub struct BlobReader {
-    snapshot: Snapshot,
+    pin: Pin,
     data: Data,
     len: u64,
     pos: u64,
@@ -69,11 +69,11 @@ struct Paged {
 }
 
 impl BlobReader {
-    pub(crate) fn new(snapshot: Snapshot, stored: &[u8]) -> Result<Self> {
+    pub(crate) fn new(pin: Pin, stored: &[u8]) -> Result<Self> {
         let (data, len) = match decode(stored)? {
             Stored::Inline(value) => (Data::Inline(Wiped(value.to_vec())), to_u64(value.len())),
             Stored::Blob(blob) => {
-                blob.check_len(&snapshot.db.pager)?;
+                blob.check_len(pin.pager())?;
                 let len = blob.len;
                 let paged = Paged {
                     blob,
@@ -84,7 +84,7 @@ impl BlobReader {
             }
         };
         Ok(Self {
-            snapshot,
+            pin,
             data,
             len,
             pos: 0,
@@ -104,17 +104,11 @@ impl BlobReader {
     }
 }
 
-fn read_paged(
-    snapshot: &Snapshot,
-    paged: &mut Paged,
-    pos: u64,
-    len: u64,
-    buf: &mut [u8],
-) -> Result<usize> {
+fn read_paged(pin: &Pin, paged: &mut Paged, pos: u64, len: u64, buf: &mut [u8]) -> Result<usize> {
     if pos >= len {
         return Ok(0);
     }
-    let db_pager = &snapshot.db.pager;
+    let db_pager = pin.pager();
     let held = pos
         .checked_sub(paged.start)
         .filter(|&within| within < to_u64(paged.held.len()));
@@ -145,7 +139,7 @@ fn read_paged(
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = match &mut self.data {
-            Data::Paged(paged) => read_paged(&self.snapshot, paged, self.pos, self.len, buf)?,
+            Data::Paged(paged) => read_paged(&self.pin, paged, self.pos, self.len, buf)?,
             Data::Inline(value) => {
                 let rest = usize::try_from(self.pos)
                     .ok()

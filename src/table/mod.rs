@@ -94,7 +94,7 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for TableDef<K, V> {
 ///
 /// let rx = db.begin_read();
 /// let scores = rx.table::<u64, u32>("scores")?;
-/// assert_eq!(scores.len(), 10);
+/// assert_eq!(scores.len()?, 10);
 /// assert_eq!(scores.get(3)?, Some(100));
 ///
 /// let newest: Vec<u64> = scores
@@ -203,16 +203,21 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
         self.iter().next_back().transpose()
     }
 
-    /// The number of entries.
-    #[must_use]
-    pub const fn len(&self) -> u64 {
-        self.len
+    /// The number of entries. Under the `cluster` engine this reads the
+    /// table's row counts.
+    ///
+    /// # Errors
+    /// Fails if the backend does, or if stored data fails its checks.
+    pub fn len(&self) -> Result<u64> {
+        self.txn.table_len(self.root, self.len)
     }
 
     /// Returns whether the table has no entries.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    ///
+    /// # Errors
+    /// Fails as [`len`](Self::len) does.
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
     }
 }
 
@@ -251,7 +256,7 @@ impl<K: Key + ?Sized> Table<'_, K, [u8]> {
         let Some(entry) = with_key(key, |key| btree::get(self.txn, self.root, key))? else {
             return Ok(None);
         };
-        BlobReader::new(self.txn.snapshot().clone(), entry.value()).map(Some)
+        BlobReader::new(self.txn.pin().clone(), entry.value()).map(Some)
     }
 }
 
@@ -268,7 +273,6 @@ impl<K: Key + ?Sized, V: Value + ?Sized> fmt::Debug for Table<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
             .field("types", &(K::type_name(), V::type_name()))
-            .field("len", &self.len)
             .finish_non_exhaustive()
     }
 }

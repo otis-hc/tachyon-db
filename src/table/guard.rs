@@ -12,7 +12,7 @@ use crate::{
     btree::{Entry, Source},
     crypto::Wiped,
     num::to_u64,
-    txn::Snapshot,
+    txn::Pin,
 };
 
 /// One entry, read in place.
@@ -38,7 +38,7 @@ pub struct Ref<K: Key + ?Sized, V: Value + ?Sized> {
 enum OffPage {
     Read(Wiped<u8>),
     Unread {
-        snapshot: Snapshot,
+        pin: Pin,
         blob: BlobRef,
         bytes: OnceLock<Wiped<u8>>,
     },
@@ -46,9 +46,9 @@ enum OffPage {
 
 impl OffPage {
     fn new(src: &dyn Source, blob: BlobRef) -> Result<Self> {
-        Ok(match src.snapshot() {
-            Some(snapshot) => Self::Unread {
-                snapshot: snapshot.clone(),
+        Ok(match src.pin() {
+            Some(pin) => Self::Unread {
+                pin,
                 blob,
                 bytes: OnceLock::new(),
             },
@@ -64,18 +64,14 @@ impl OffPage {
     }
 
     fn bytes(&self) -> Result<&[u8]> {
-        let (snapshot, blob, bytes) = match self {
+        let (pin, blob, bytes) = match self {
             Self::Read(bytes) => return Ok(bytes),
-            Self::Unread {
-                snapshot,
-                blob,
-                bytes,
-            } => (snapshot, blob, bytes),
+            Self::Unread { pin, blob, bytes } => (pin, blob, bytes),
         };
         if let Some(read) = bytes.get() {
             return Ok(read);
         }
-        let read = blob::read_all(&snapshot.db.pager, blob)?;
+        let read = blob::read_all(pin.pager(), blob)?;
         // A thread that lost the race read the same bytes.
         Ok(bytes.get_or_init(|| read))
     }
