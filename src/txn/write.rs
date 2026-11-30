@@ -60,6 +60,13 @@ pub(super) enum Engine {
 }
 
 impl Engine {
+    #[cfg_attr(
+        not(feature = "cluster"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "always succeeds without `cluster`"
+        )
+    )]
     const fn file(&self) -> Option<&Arc<Inner>> {
         match self {
             Self::File(db) => Some(db),

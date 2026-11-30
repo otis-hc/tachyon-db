@@ -110,6 +110,14 @@ impl ReadTxn {
 
     /// The length of the table at `root`, which the file engine stores as
     /// `stored`.
+    #[cfg_attr(
+        not(feature = "cluster"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "always succeeds without `cluster`"
+        )
+    )]
     pub(crate) fn table_len(&self, root: Option<NodePtr>, stored: u64) -> Result<u64> {
         match (&self.pin, root) {
             (Pin::File(_), _) => Ok(stored),
@@ -177,6 +185,13 @@ impl ReadTxn {
     }
 
     /// The file engine's snapshot.
+    #[cfg_attr(
+        not(feature = "cluster"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "always succeeds without `cluster`"
+        )
+    )]
     pub(crate) const fn snapshot(&self) -> Result<&Snapshot> {
         match &self.pin {
             Pin::File(snapshot) => Ok(snapshot),

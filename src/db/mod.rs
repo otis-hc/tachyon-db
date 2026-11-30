@@ -284,6 +284,13 @@ impl Db {
     }
 
     /// The file engine's state, for what only it supports.
+    #[cfg_attr(
+        not(feature = "cluster"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "always succeeds without `cluster`"
+        )
+    )]
     pub(super) const fn file(&self) -> Result<&Arc<Inner>> {
         match &self.engine {
             Engine::File(inner) => Ok(inner),
