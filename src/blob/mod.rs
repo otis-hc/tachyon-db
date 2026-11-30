@@ -40,7 +40,7 @@ use crate::{
     Error, Result,
     btree::{WriteSet, spend},
     bytes::{Put, Reader},
-    checksum,
+    checksum::CRC32C,
     crypto::{self, TAG_LEN, Tag, Wiped},
     num::{add, mul, overflow, to_u64, to_usize},
     pager::{BLOB_CRC_LEN, Pager, meta::FIRST_DATA_PAGE},
@@ -232,8 +232,11 @@ impl BlobRef {
 }
 
 fn page_crc(id: u64, index: u64, body: &[u8]) -> u32 {
-    let place = checksum::update(checksum::crc32c(&id.to_le_bytes()), &index.to_le_bytes());
-    checksum::update(place, body)
+    let mut crc = CRC32C.digest();
+    crc.update(&id.to_le_bytes());
+    crc.update(&index.to_le_bytes());
+    crc.update(body);
+    crc.finalize()
 }
 
 /// Appends `plain`, cut into `payload`-sized pieces, as whole plain pages that

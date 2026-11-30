@@ -4,7 +4,7 @@ use super::NodePtr;
 use crate::{
     Error, Protection, Result,
     bytes::{Put, Reader},
-    checksum::crc32c,
+    checksum::CRC32C,
     crypto::{Crypt, META_OVERHEAD, Wiped},
     ecc::{self, CODEWORD, MESSAGE},
 };
@@ -75,7 +75,7 @@ pub(crate) fn encode_header(header: Header) -> Vec<u8> {
     out.put_u32(FORMAT_VERSION);
     out.put_u32(header.page_size);
     out.put_u32(header.protection.id());
-    out.put_u32(crc32c(&out));
+    out.put_u32(CRC32C.checksum(&out));
     out
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn decode_header(buf: &[u8]) -> Result<Header> {
     let page_size = r.u32()?;
     let protection = r.u32()?;
     let body = buf.get(..HEADER_LEN.saturating_sub(4)).unwrap_or_default();
-    if r.u32()? != crc32c(body) {
+    if r.u32()? != CRC32C.checksum(body) {
         return Err(Error::Corruption("header checksum mismatch"));
     }
     if version != FORMAT_VERSION {
@@ -135,7 +135,7 @@ impl Meta {
         out.put_u64(self.next_page);
         NodePtr::encode_opt(self.catalog, &mut out);
         NodePtr::encode_opt(self.freelist, &mut out);
-        out.put_u32(crc32c(&out));
+        out.put_u32(CRC32C.checksum(&out));
         out.resize(page_size, 0);
         out
     }
@@ -178,7 +178,7 @@ impl Meta {
         };
         let end = buf.len().saturating_sub(r.remaining());
         let body = buf.get(..end).unwrap_or_default();
-        if r.u32()? != crc32c(body) {
+        if r.u32()? != CRC32C.checksum(body) {
             return Err(Error::Corruption("meta checksum mismatch"));
         }
         if meta.next_page < FIRST_DATA_PAGE || meta.durable_txn > meta.txn {

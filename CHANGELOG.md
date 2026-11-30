@@ -10,6 +10,8 @@ compatible.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 
 - Record versions. A `version` block in `record!` adds `Option` fields, read as
@@ -27,12 +29,12 @@ compatible.
   order, each in a write transaction of its own, and record them in the
   database.
 - `Error::TableExists` and `Error::MigrationMismatch`.
-- The `cluster` feature: a second engine that keeps a database in a directory
-  for many concurrent writers. Pages change in place under a write-ahead log,
-  rows are versioned under snapshot isolation, and write conflicts fail with
-  `Error::WriteConflict`. `Db::open` opens a directory too, and `Db::open_dir`
-  opens any `io::Dir`. `Db::compact` runs vacuum on a cluster. See
-  `docs/cluster.md`.
+- The `cluster` feature, experimental: a second engine that keeps a database
+  in a directory for many concurrent writers. Pages change in place under a
+  write-ahead log, rows are versioned under snapshot isolation, and write
+  conflicts fail with `Error::WriteConflict`. `Db::open` opens a directory
+  too, and `Db::open_dir` opens any `io::Dir`. `Db::compact` runs vacuum on a
+  cluster.
 - `io::Dir`, with `io::Directory` and `io::MemoryDir`, the latter with crash
   simulation.
 - `Db::convert` converts a database between a file and a directory, offline.
@@ -45,10 +47,14 @@ compatible.
 - The `aws-lc-rs-fips` feature is now `fips`. `Provider::AwsLcFips` keeps its
   name.
 - `Db::write` and `AsyncDb::write` take `FnMut` and rerun it on a write
-  conflict, a few times, before returning `Error::WriteConflict`.
+  conflict, with growing waits, for up to a second before returning
+  `Error::WriteConflict`.
 - `Table::len`, `TableMut::len` and their `is_empty` return `Result`, as a
   cluster counts rows on demand.
 - `Db::stage` returns `Result`; it's unsupported on a cluster.
+- Checksums come from `crc-turbo-rs`, which folds them with carry-less
+  multiplication where the CPU has it. The values, and so the file format,
+  are unchanged. It's the one dependency without features.
 
 ## [0.2.0] - 2026-11-18
 

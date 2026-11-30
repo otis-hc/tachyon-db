@@ -9,11 +9,14 @@ pub use backup::BackupMode;
 pub use recovery::Recovery;
 
 use std::{
-    fmt, iter,
+    fmt,
+    hash::{BuildHasher, RandomState},
+    iter,
     sync::{
         Arc, Condvar, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -64,8 +67,18 @@ enum Engine {
     Cluster(Arc<Cluster>),
 }
 
-/// Write attempts [`Db::write`] makes before giving up on conflicts.
-const WRITE_ATTEMPTS: u32 = 8;
+/// How long [`Db::write`] retries on conflicts before giving up.
+const RETRY_FOR: Duration = Duration::from_secs(1);
+/// The longest wait between two attempts.
+const MAX_WAIT: Duration = Duration::from_millis(10);
+
+/// A random wait shorter than `limit`, so writers that conflicted don't retry
+/// in step ("full jitter").
+fn jitter(limit: Duration) -> Duration {
+    let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+    let random = RandomState::new().hash_one(());
+    Duration::from_nanos(random.checked_rem(limit).unwrap_or(0))
+}
 
 pub(crate) struct Inner {
     pub(crate) pager: Pager,
@@ -442,7 +455,7 @@ impl Db {
     /// Runs `f` in a write transaction, committing if it returns `Ok` and
     /// rolling back if it returns an error. On [`Error::WriteConflict`],
     /// which only the `cluster` engine reports, it runs `f` again in a new
-    /// transaction, a few times, after a short wait.
+    /// transaction after a short, growing wait, for up to a second.
     ///
     /// ```
     /// use tachyon_db::{Db, Error, Options};
@@ -464,20 +477,20 @@ impl Db {
     ///
     /// # Errors
     /// Passes on any error from `f`, [`begin_write`](Self::begin_write) or
-    /// [`commit`](WriteTxn::commit), [`Error::WriteConflict`] once the
-    /// attempts run out.
+    /// [`commit`](WriteTxn::commit), and [`Error::WriteConflict`] if
+    /// conflicts go on for a second.
     pub fn write<T>(&self, mut f: impl FnMut(&WriteTxn) -> Result<T>) -> Result<T> {
-        let mut wait = std::time::Duration::from_micros(100);
-        for _ in 1..WRITE_ATTEMPTS {
+        let start = Instant::now();
+        let mut wait = Duration::from_micros(100);
+        loop {
             match self.write_once(&mut f) {
-                Err(Error::WriteConflict) => {
-                    std::thread::sleep(wait);
-                    wait = wait.saturating_mul(2);
+                Err(Error::WriteConflict) if start.elapsed() < RETRY_FOR => {
+                    std::thread::sleep(jitter(wait));
+                    wait = wait.saturating_mul(2).min(MAX_WAIT);
                 }
                 result => return result,
             }
         }
-        self.write_once(&mut f)
     }
 
     fn write_once<T>(&self, f: &mut impl FnMut(&WriteTxn) -> Result<T>) -> Result<T> {

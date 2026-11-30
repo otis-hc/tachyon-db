@@ -32,7 +32,7 @@ use std::{
 use super::{IoBackend, PageWrite, read_retrying};
 use crate::{
     Protection,
-    checksum::update_iso_hdlc,
+    checksum::ISO_HDLC,
     ecc::{self, CODEWORD, MESSAGE},
     num::{to_u64, usize_from},
     pager::meta::{FIRST_DATA_PAGE, Header},
@@ -80,7 +80,10 @@ pub(crate) fn stored_pages(protection: Protection, pages: &[u64]) -> Vec<u64> {
 /// Under another polynomial than the pager's CRC32C over the same bytes, so
 /// damage must defeat both.
 fn block_crc(page: u64, payload: &[u8]) -> u32 {
-    update_iso_hdlc(update_iso_hdlc(0, payload), &page.to_le_bytes())
+    let mut crc = ISO_HDLC.digest();
+    crc.update(payload);
+    crc.update(&page.to_le_bytes());
+    crc.finalize()
 }
 
 /// A backend, with [`Protection`] applied to everything but page 0, which the

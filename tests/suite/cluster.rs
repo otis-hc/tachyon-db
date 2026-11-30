@@ -90,6 +90,57 @@ fn concurrent_writers_never_lose_updates() {
     assert!(counters.len().unwrap() <= u64::from(keys));
 }
 
+/// Transfers between accounts never change the total any snapshot sees, and a
+/// snapshot reads the same balances twice while writers commit.
+#[test]
+fn snapshots_see_whole_transfers() {
+    let db = Db::open_dir(MemoryDir::new(), options()).unwrap();
+    let (accounts, balance) = (8_u8, 1_000_u64);
+    db.write(|tx| {
+        let mut table = tx.table::<u8, u64>("accounts")?;
+        (0..accounts).try_for_each(|a| table.insert(a, balance).map(drop))
+    })
+    .unwrap();
+    let total = u64::from(accounts) * balance;
+    let balances = |rx: &tachyon_db::ReadTxn| -> Vec<u64> {
+        let table = rx.table::<u8, u64>("accounts").unwrap();
+        table.iter().map(|kv| kv.unwrap().1).collect()
+    };
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    let (from, to) = (
+                        rand::random_range(0..accounts),
+                        rand::random_range(0..accounts),
+                    );
+                    db.write(|tx| {
+                        let mut table = tx.table::<u8, u64>("accounts")?;
+                        let amount = rand::random_range(0..=table.get(from)?.unwrap_or(0));
+                        let left = table.get(from)?.unwrap_or(0) - amount;
+                        table.insert(from, left)?;
+                        let got = table.get(to)?.unwrap_or(0) + amount;
+                        table.insert(to, got).map(drop)
+                    })
+                    .unwrap();
+                }
+            });
+        }
+        for _ in 0..2 {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    let rx = db.begin_read();
+                    let first = balances(&rx);
+                    assert_eq!(first.iter().sum::<u64>(), total);
+                    thread::yield_now();
+                    assert_eq!(balances(&rx), first);
+                }
+            });
+        }
+    });
+    assert_eq!(balances(&db.begin_read()).iter().sum::<u64>(), total);
+}
+
 /// Deleting a table and vacuuming frees every page it held, blobs included.
 #[test]
 fn vacuum_frees_a_deleted_table() {

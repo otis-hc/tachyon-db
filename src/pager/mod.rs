@@ -17,7 +17,7 @@ pub(crate) use ptr::{Check, NodePtr};
 use crate::{
     Error, Result,
     btree::Node,
-    checksum::crc32c,
+    checksum::CRC32C,
     crypto::{Crypt, TAG_LEN, Wiped},
     io::{IoBackend, PageWrite, Protected, read_retrying},
     num::{mul, to_u64},
@@ -127,7 +127,7 @@ impl Pager {
 
     fn check(&self, ptr: &NodePtr, buf: &mut [u8]) -> Result<()> {
         match (&self.crypt, ptr.check) {
-            (None, Check::Crc(crc)) if crc32c(buf) == crc => {}
+            (None, Check::Crc(crc)) if CRC32C.checksum(buf) == crc => {}
             (None, Check::Crc(_)) => return Err(Error::Corruption("page checksum mismatch")),
             (Some(crypt), Check::Tag(tag)) => {
                 crypt.commit_key(ptr.txn)?.open(ptr.page, &tag, buf)?;
@@ -140,7 +140,7 @@ impl Pager {
     /// Checksums or encrypts a page, in place, returning its pointer.
     pub(crate) fn seal(&self, page: u64, txn: u64, data: &mut [u8]) -> Result<NodePtr> {
         let check = match &self.crypt {
-            None => Check::Crc(crc32c(data)),
+            None => Check::Crc(CRC32C.checksum(data)),
             Some(crypt) => Check::Tag(crypt.commit_key(txn)?.seal(page, data)?),
         };
         Ok(NodePtr { page, check, txn })

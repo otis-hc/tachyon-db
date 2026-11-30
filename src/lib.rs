@@ -103,13 +103,13 @@
 //!
 //! # Cargo features
 //!
-//! Nothing is enabled by default, and without these features the crate has no
-//! runtime dependencies.
+//! Nothing is enabled by default. Without these features, the crate's one
+//! runtime dependency is `crc-turbo-rs`, for checksums.
 //!
 //! | Feature | What it adds |
 //! |---|---|
 //! | `tokio` | [`AsyncDb`], which runs transactions on tokio's blocking pool |
-//! | `cluster` | Databases in a directory, for many concurrent writers: [`Db::open_dir`], [`Db::convert`] |
+//! | `cluster` | Experimental. Databases in a directory, for many concurrent writers: [`Db::open_dir`], [`Db::convert`] |
 //! | `glomar` | Encryption with `glomar` |
 //! | `aws-lc-rs` | Encryption with `aws-lc-rs` |
 //! | `fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |

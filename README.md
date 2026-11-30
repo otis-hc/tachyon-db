@@ -59,8 +59,10 @@ Files stay small for a copy-on-write store. A leaf keeps its keys' common prefix
 once and stores lengths as varints, and an overfull leaf shares with a sibling
 before it splits. Ascending keys fill pages completely.
 
-The crate itself has no `unsafe`, which `lib.rs` forbids, and no dependencies
-unless you turn on a feature. Crash recovery is tested by cutting the power on
+The crate itself has no `unsafe`, which `lib.rs` forbids. Unless you turn on a
+feature, its one dependency is [`crc-turbo-rs`](https://crates.io/crates/crc-turbo-rs)
+for SIMD checksums, which keeps its `unsafe` to CPU feature detection and vector
+loads in `cpu-dispatch`. Crash recovery is tested by cutting the power on
 a simulated disk, where each unsynced write survives whole, torn or not at all,
 then flipping bits in every page, and by killing a real process mid-commit. The
 same tests run against encrypted files. On ext4 and XFS, root-only tests record
@@ -398,6 +400,10 @@ the old key.
 
 ## Many writers
 
+> [!WARNING]
+> The `cluster` engine is new and experimental: it has less testing behind it
+> than the single-file engine, and its on-disk format may still change.
+
 With the `cluster` feature, a database can also live in a directory: pages
 change in place under a write-ahead log, and rows are versioned, so readers never
 wait and writers don't wait for each other. Two writers that change the same row
@@ -422,8 +428,17 @@ fn main() -> tachyon_db::Result<()> {
 
 A backup of a directory is a single file, which `Db::open` and `Db::restore` take as
 any other; `Db::restore_dir` restores one into a directory. `Db::compact` runs
-vacuum, which drops the row versions no reader can see and frees deleted tables. See
-[docs/cluster.md](docs/cluster.md) for the design and its current limits.
+vacuum, which drops the row versions no reader can see and frees deleted tables.
+
+Not there yet:
+
+- `Protection` covers the data pages, not the write-ahead log.
+- `Db::check_integrity` and `Db::stage` are unsupported.
+- Vacuum runs only from `Db::compact`, and the files never shrink.
+- A row rewritten while a long reader still sees its old versions can fail with
+  `Error::WriteConflict` until that reader ends.
+- An encrypted directory backs up only as `BackupMode::Plaintext`; `Db::restore_dir`
+  encrypts it again.
 
 ## Configuration
 

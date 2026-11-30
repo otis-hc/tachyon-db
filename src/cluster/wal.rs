@@ -19,7 +19,7 @@ use super::seg::SegIo;
 use crate::{
     Error, Result,
     bytes::{Put, Reader},
-    checksum,
+    checksum::CRC32C,
     crypto::{PageKey, TAG_LEN, Wiped},
     io::{IoBackend, PageWrite},
     num::{add, lock, to_u64, to_usize},
@@ -202,10 +202,12 @@ impl Seal {
     }
 
     fn crc(&self, lsn: u64, len: u32, body: &[u8]) -> u32 {
-        let mut crc = checksum::update(0, &self.generation.to_le_bytes());
-        crc = checksum::update(crc, &lsn.to_le_bytes());
-        crc = checksum::update(crc, &len.to_le_bytes());
-        checksum::update(crc, body)
+        let mut crc = CRC32C.digest();
+        crc.update(&self.generation.to_le_bytes());
+        crc.update(&lsn.to_le_bytes());
+        crc.update(&len.to_le_bytes());
+        crc.update(body);
+        crc.finalize()
     }
 
     fn frame(&self, lsn: u64, record: &Record, out: &mut Vec<u8>) -> Result<()> {

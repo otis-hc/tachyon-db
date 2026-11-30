@@ -217,7 +217,9 @@ impl Db {
     /// Restores a backup into `dir`, which must be empty, as a `cluster`
     /// database, and opens it. The backup is first restored in memory and
     /// checked as [`restore_with`](Self::restore_with) does, so it takes as
-    /// much memory as the backup's size.
+    /// much memory as the backup's size. A plaintext backup, which is what an
+    /// encrypted cluster makes, needs no key, and the cluster is still created
+    /// under the one in `options`.
     ///
     /// # Errors
     /// Fails as [`restore_with`](Self::restore_with) and
@@ -225,14 +227,28 @@ impl Db {
     /// if `dir` holds files.
     #[cfg(feature = "cluster")]
     pub fn restore_dir(
-        backup: impl Read,
+        mut backup: impl Read,
         dir: impl crate::io::Dir + 'static,
         options: Options,
     ) -> Result<Self> {
         if !dir.list()?.is_empty() {
             return Err(Error::InvalidOptions("restore target is not empty"));
         }
-        let restored = Self::restore_with(backup, crate::io::Memory::new(), options.clone())?;
+        let mut first = Vec::new();
+        backup
+            .by_ref()
+            .take(u64::from(MIN_PAGE_SIZE))
+            .read_to_end(&mut first)?;
+        let plain = super::parse_header(&first, None).is_ok();
+        let staging = Options {
+            encryption: options.encryption.clone().filter(|_| !plain),
+            ..options
+        };
+        let restored = Self::restore_with(
+            first.as_slice().chain(backup),
+            crate::io::Memory::new(),
+            staging,
+        )?;
         let db = Self::open_dir(dir, options)?;
         restored.copy_to(&db)?;
         Ok(db)
