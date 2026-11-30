@@ -34,11 +34,11 @@
 //! has its cipher. The header is always sealed with
 //! [`Cipher::Aes256CtrHmacSha512`], which all of them have.
 
-#[cfg(any(feature = "aws-lc-rs", feature = "aws-lc-rs-fips"))]
+#[cfg(any(feature = "aws-lc-rs", feature = "fips"))]
 mod aws_lc;
 #[cfg(feature = "glomar")]
 mod glomar;
-#[cfg(any(feature = "glomar", feature = "aws-lc-rs", feature = "aws-lc-rs-fips"))]
+#[cfg(any(feature = "glomar", feature = "aws-lc-rs", feature = "fips"))]
 mod ring_like;
 #[cfg(feature = "rustcrypto")]
 mod rustcrypto;
@@ -113,13 +113,13 @@ pub enum Provider {
     #[cfg(feature = "glomar")]
     Glomar,
     /// The `aws-lc-rs` crate. Needs the `aws-lc-rs` feature, and is absent if
-    /// `aws-lc-rs-fips` is also on, as a build links only one AWS-LC.
-    #[cfg(all(feature = "aws-lc-rs", not(feature = "aws-lc-rs-fips")))]
+    /// `fips` is also on, as a build links only one AWS-LC.
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "fips")))]
     AwsLc,
     /// `aws-lc-rs` on the AWS-LC FIPS module, whose FIPS mode is checked on
-    /// every open. Needs the `aws-lc-rs-fips` feature, and `CMake` and Go to
+    /// every open. Needs the `fips` feature, and `CMake` and Go to
     /// build.
-    #[cfg(feature = "aws-lc-rs-fips")]
+    #[cfg(feature = "fips")]
     AwsLcFips,
     /// The `RustCrypto` crates, in pure Rust. Needs the `rustcrypto` feature.
     #[cfg(feature = "rustcrypto")]
@@ -131,9 +131,9 @@ impl Provider {
     pub const ALL: &'static [Self] = &[
         #[cfg(feature = "glomar")]
         Self::Glomar,
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "aws-lc-rs-fips")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "fips")))]
         Self::AwsLc,
-        #[cfg(feature = "aws-lc-rs-fips")]
+        #[cfg(feature = "fips")]
         Self::AwsLcFips,
         #[cfg(feature = "rustcrypto")]
         Self::RustCrypto,
@@ -145,10 +145,10 @@ impl Provider {
         match self {
             #[cfg(feature = "glomar")]
             Self::Glomar => &[Cipher::Aes256GcmSiv, Cipher::Aes256CtrHmacSha512],
-            #[cfg(all(feature = "aws-lc-rs", not(feature = "aws-lc-rs-fips")))]
+            #[cfg(all(feature = "aws-lc-rs", not(feature = "fips")))]
             Self::AwsLc => &[Cipher::Aes256GcmSiv, Cipher::Aes256CtrHmacSha512],
             // GCM-SIV is not an approved service of the module.
-            #[cfg(feature = "aws-lc-rs-fips")]
+            #[cfg(feature = "fips")]
             Self::AwsLcFips => &[Cipher::Aes256CtrHmacSha512],
             #[cfg(feature = "rustcrypto")]
             Self::RustCrypto => &[Cipher::Aes256GcmSiv, Cipher::Aes256CtrHmacSha512],
@@ -163,9 +163,9 @@ impl Provider {
         match self {
             #[cfg(feature = "glomar")]
             Self::Glomar => Ok(&glomar::Glomar),
-            #[cfg(all(feature = "aws-lc-rs", not(feature = "aws-lc-rs-fips")))]
+            #[cfg(all(feature = "aws-lc-rs", not(feature = "fips")))]
             Self::AwsLc => Ok(&aws_lc::AwsLc),
-            #[cfg(feature = "aws-lc-rs-fips")]
+            #[cfg(feature = "fips")]
             Self::AwsLcFips => {
                 aws_lc_rs::try_fips_mode().map_err(Error::Crypto)?;
                 Ok(&aws_lc::AwsLc)
@@ -319,7 +319,7 @@ impl<T: Copy + Default> DerefMut for Wiped<T> {
 #[cfg(any(
     feature = "glomar",
     feature = "aws-lc-rs",
-    feature = "aws-lc-rs-fips",
+    feature = "fips",
     feature = "rustcrypto"
 ))]
 pub(crate) const fn refused() -> Error {
@@ -329,7 +329,7 @@ pub(crate) const fn refused() -> Error {
 #[cfg(any(
     feature = "glomar",
     feature = "aws-lc-rs",
-    feature = "aws-lc-rs-fips",
+    feature = "fips",
     feature = "rustcrypto"
 ))]
 pub(crate) const fn forged() -> Error {
@@ -496,7 +496,7 @@ pub(crate) fn open_blob_pages(
 #[cfg(any(
     feature = "glomar",
     feature = "aws-lc-rs",
-    feature = "aws-lc-rs-fips",
+    feature = "fips",
     feature = "rustcrypto"
 ))]
 fn nonce_bytes(nonce: u64) -> [u8; 12] {

@@ -60,7 +60,7 @@ fn an_encrypted_file_shows_nothing_and_opens_with_its_key() {
         };
         let wrong_key = Encryption {
             key: EncryptionKey::new(rand::random()),
-            ..encryption.clone()
+            ..encryption
         };
         assert!(matches!(open(Some(wrong_key)), Err(Error::WrongKey)));
         assert!(matches!(open(None), Err(Error::Corruption(_))));

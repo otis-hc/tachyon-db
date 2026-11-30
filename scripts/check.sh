@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo fmt --all --check
-# aws-lc-rs and aws-lc-rs-fips exclude each other, so --all-features misses
+# aws-lc-rs and fips exclude each other, so --all-features misses
 # the former.
 for features in "" --all-features "--features glomar,aws-lc-rs,rustcrypto,tokio"; do
     cargo clippy --all-targets $features

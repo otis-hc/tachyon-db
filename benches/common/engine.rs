@@ -6,7 +6,7 @@ use std::hint::black_box;
 use std::io::{self, Write};
 
 use criterion::{BatchSize, BenchmarkId};
-use redb::{ReadableDatabase, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use rusqlite::OptionalExtension;
 use tachyon_db::io::Memory;
 use tachyon_db::{Db, Options, Protection};

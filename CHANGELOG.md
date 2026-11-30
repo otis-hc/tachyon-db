@@ -10,6 +10,29 @@ compatible.
 
 ## [Unreleased]
 
+### Added
+
+- Record versions. A `version` block in `record!` adds `Option` fields, read as
+  `None` from rows written before it, so adding fields rewrites nothing. A table
+  written by an unversioned record is given a one-byte version per row the first
+  time it's opened for writing under a versioned one; older declarations no
+  longer open it.
+- `record!` takes `as "Name"` to store a record under another name, so two
+  declarations of the same record can live side by side during a change.
+- `WriteTxn::convert` moves every row of a table through a function into a
+  table of new types, deleting the old table's indexes; `WriteTxn::indexed`
+  builds the new table's. `WriteTxn::rename_table` renames a table and its
+  indexes.
+- `Migration` and `Db::migrate`, also on `AsyncDb`, run steps once each, in
+  order, each in a write transaction of its own, and record them in the
+  database.
+- `Error::TableExists` and `Error::MigrationMismatch`.
+
+### Changed
+
+- The `aws-lc-rs-fips` feature is now `fips`. `Provider::AwsLcFips` keeps its
+  name.
+
 ## [0.2.0] - 2026-11-18
 
 ### Added

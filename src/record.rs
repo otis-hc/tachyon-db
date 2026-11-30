@@ -309,15 +309,131 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// The name a record's tables are stored under: its name and a hash of its
-/// fields (FNV-1a), which stays short however large the record is.
+/// The name a record's tables are stored under: its name and a hash (FNV-1a)
+/// of the fields of each version, which stays short however large the record
+/// is. A record with versions added has the name it had before, extended.
 #[doc(hidden)]
 #[must_use]
-pub fn stored_name(name: &str, schema: &str) -> String {
-    let hash = schema.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
-        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{name}#{hash:016x}")
+pub fn stored_name(name: &str, versions: &[String]) -> String {
+    let hashes: Vec<String> = versions
+        .iter()
+        .map(|schema| {
+            let hash = schema.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+                (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            format!("{hash:016x}")
+        })
+        .collect();
+    format!("{name}#{}", hashes.join("+"))
+}
+
+/// How a struct record's rows lie, given the versions that added fields.
+///
+/// A record without versions is stored as it always was. A versioned one
+/// starts with the version that wrote it, then has the fields that version
+/// knew, so rows written before a version read the fields it added as absent.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    base: Shape,
+    base_fields: usize,
+    /// Fields each version from 2 on adds, all variable-width `Option`s.
+    added: &'static [usize],
+    latest: Option<u8>,
+}
+
+impl Layout {
+    /// The layout of a record with `base` fields first, then the fields of
+    /// `versions`, which add `added` fields each.
+    ///
+    /// # Panics
+    /// Panics, at compile time in `record!`, unless `versions` counts up from 2.
+    #[must_use]
+    pub const fn new(base: &[Option<usize>], added: &'static [usize], versions: &[u8]) -> Self {
+        let (mut expected, mut rest) = (2u8, versions);
+        while let [version, tail @ ..] = rest {
+            assert!(
+                *version == expected,
+                "record versions are numbered 2, 3, 4, ... in order"
+            );
+            (expected, rest) = (expected.wrapping_add(1), tail);
+        }
+        Self {
+            base: Shape::of(base),
+            base_fields: base.len(),
+            added,
+            latest: match versions {
+                [.., last] => Some(*last),
+                [] => None,
+            },
+        }
+    }
+
+    /// The version byte every row starts with, unless there are no versions.
+    #[must_use]
+    pub const fn latest(self) -> Option<u8> {
+        self.latest
+    }
+
+    /// The fixed width of a record of `shape`, which only an unversioned one
+    /// can have.
+    #[must_use]
+    pub const fn width(self, shape: Shape) -> Option<usize> {
+        match self.latest() {
+            Some(_) => None,
+            None => shape.width(),
+        }
+    }
+
+    /// Checks a stored record and finds what it holds.
+    ///
+    /// # Errors
+    /// [`Error::Corruption`](crate::Error::Corruption) on a missing or unknown
+    /// version, or a record too short for its fixed fields.
+    pub fn open(self, bytes: &[u8]) -> Result<Stored<'_>> {
+        let (added, body) = if self.latest().is_none() {
+            (&[][..], bytes)
+        } else {
+            let (&version, body) = bytes.split_first().ok_or_else(mismatch)?;
+            let known = usize::from(version).checked_sub(1).ok_or_else(mismatch)?;
+            (self.added.get(..known).ok_or_else(mismatch)?, body)
+        };
+        let more: usize = added.iter().sum();
+        let shape = Shape {
+            fixed: self.base.fixed,
+            vars: self.base.vars.saturating_add(more),
+        };
+        shape.check(body)?;
+        Ok(Stored {
+            body,
+            shape,
+            fields: self.base_fields.saturating_add(more),
+        })
+    }
+}
+
+/// A stored record, checked against the version that wrote it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Stored<'a> {
+    body: &'a [u8],
+    shape: Shape,
+    fields: usize,
+}
+
+impl<'a> Stored<'a> {
+    /// The bytes of field `index`, at `slot`. A field added after the version
+    /// that wrote the record has none, which every `Option` reads as `None`.
+    ///
+    /// # Errors
+    /// [`Error::Corruption`](crate::Error::Corruption) on bad offsets.
+    pub fn field(self, index: usize, slot: Slot) -> Result<&'a [u8]> {
+        if index < self.fields {
+            slot.bytes(self.body, self.shape)
+        } else {
+            Ok(&[])
+        }
+    }
 }
 
 /// A record's schema string from its name and fields.
@@ -645,8 +761,49 @@ pub const fn checked_bytes<T: Field>(bytes: &[u8]) -> Result<&[u8]> {
 /// A record's name and fields are stored with its tables, so opening a table
 /// after changing them fails with
 /// [`TypeMismatch`](crate::Error::TypeMismatch) instead of misreading the data.
-/// There's no schema migration: to change a record, copy the data to a new
-/// table.
+///
+/// # Changing a record
+///
+/// Fields can be added without rewriting anything, in numbered `version`
+/// blocks after the struct, as `Option`s. Rows written before a version read
+/// its fields as `None`:
+///
+/// ```
+/// use tachyon_db::{Db, Options, TableDef, record};
+///
+/// record! {
+///     pub struct User => UserRef {
+///         pub name: String,
+///     }
+///     version 2 {
+///         pub email: Option<String>,
+///     }
+/// }
+///
+/// const USERS: TableDef<u64, User> = TableDef::new("users");
+///
+/// # fn main() -> tachyon_db::Result<()> {
+/// let db = Db::in_memory(Options::default())?;
+/// let ada = User { name: "Ada".to_owned(), email: None };
+/// db.write(|tx| tx.open(USERS)?.insert(1, &ada))?;
+/// let rx = db.begin_read();
+/// assert!(rx.open(USERS)?.get_ref(1)?.expect("inserted").value()?.email()?.is_none());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Each row of a versioned record starts with the version that wrote it, so
+/// the first `version` block changes how rows are stored: the first write
+/// transaction to open the table adds the byte to each row, and until then
+/// reads fail with `TypeMismatch`. Later versions change nothing stored.
+///
+/// A table can be opened by the version it was last written with or a newer
+/// one, never an older one, as that would miss fields. Any other change,
+/// such as removing, renaming or retyping a field, takes a
+/// [`WriteTxn::convert`](crate::WriteTxn::convert), which can read the old
+/// record under another Rust name: `struct UserV1 as "User"` stores as `User`
+/// does. The same goes for a record that's a field of another, as its
+/// changes change the outer record too.
 ///
 /// A list of elements with no bytes at all, such as `Vec<[u8; 0]>` or a list of
 /// a record without fields, doesn't compile, as it would store no length.
@@ -697,9 +854,31 @@ pub const fn checked_bytes<T: Field>(bytes: &[u8]) -> Result<&[u8]> {
 macro_rules! record {
     (
         $(#[$meta:meta])*
-        $vis:vis struct $name:ident => $view:ident {
+        $vis:vis struct $name:ident $(as $stored:literal)? => $view:ident {
             $($(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty),* $(,)?
         }
+        $(version $version:literal {
+            $($(#[$added_meta:meta])* $added_vis:vis $added:ident : Option<$added_ty:ty>),* $(,)?
+        })*
+    ) => {
+        $crate::record! {
+            @struct [$(#[$meta])*] $vis $name ($crate::record!(@stored $name $($stored)?)) => $view
+            fields {
+                $([$(#[$field_meta])*] $field_vis $field: $ty;)*
+                $($([$(#[$added_meta])*] $added_vis $added: Option<$added_ty>;)*)*
+            }
+            base { $($ty;)* }
+            parts { [$($field: $ty;)*] $([$($added: Option<$added_ty>;)*])* }
+            versions { $($version [$($added)*])* }
+        }
+    };
+
+    (
+        @struct [$(#[$meta:meta])*] $vis:vis $name:ident ($stored:expr) => $view:ident
+        fields { $([$(#[$field_meta:meta])*] $field_vis:vis $field:ident : $ty:ty;)* }
+        base { $($base_ty:ty;)* }
+        parts { $([$($part_field:ident : $part_ty:ty;)*])* }
+        versions { $($version:literal [$($added:ident)*])* }
     ) => {
         $(#[$meta])*
         $vis struct $name {
@@ -709,7 +888,7 @@ macro_rules! record {
         #[doc = concat!("Reads a stored [`", stringify!($name), "`] in place.")]
         #[derive(Clone, Copy, Debug)]
         $vis struct $view<'a> {
-            bytes: &'a [u8],
+            stored: $crate::record::Stored<'a>,
         }
 
         impl $name {
@@ -717,17 +896,37 @@ macro_rules! record {
                 &[$(<$ty as $crate::record::Field>::WIDTH),*];
             const NAMES: &'static [&'static str] = &[$(stringify!($field)),*];
             const SHAPE: $crate::record::Shape = $crate::record::Shape::of(Self::WIDTHS);
+            const LAYOUT: $crate::record::Layout = $crate::record::Layout::new(
+                &[$(<$base_ty as $crate::record::Field>::WIDTH),*],
+                &[$(<[&str]>::len(&[$(stringify!($added)),*])),*],
+                &[$($version),*],
+            );
+
+            /// The schema of each version's fields, the first one's included.
+            fn versions() -> Vec<String> {
+                vec![$($crate::record::describe($stored, &[
+                    $((stringify!($part_field), <$part_ty as $crate::record::Field>::schema())),*
+                ])),*]
+            }
+
+            fn from_stored(stored: $crate::record::Stored<'_>) -> $crate::Result<Self> {
+                Ok(Self {
+                    $($field: {
+                        const INDEX: usize = $crate::record::index_of($name::NAMES, stringify!($field));
+                        const SLOT: $crate::record::Slot = $crate::record::Slot::of($name::WIDTHS, INDEX);
+                        <$ty as $crate::record::Field>::read(stored.field(INDEX, SLOT)?)?
+                    },)*
+                })
+            }
         }
 
         impl<'a> $view<'a> {
             $(
                 #[doc = concat!("Reads `", stringify!($field), "`.")]
                 $field_vis fn $field(&self) -> <$ty as $crate::record::Field>::View<'a> {
-                    const SLOT: $crate::record::Slot = $crate::record::Slot::of(
-                        $name::WIDTHS,
-                        $crate::record::index_of($name::NAMES, stringify!($field)),
-                    );
-                    <$ty as $crate::record::Field>::view(SLOT.bytes(self.bytes, $name::SHAPE))
+                    const INDEX: usize = $crate::record::index_of($name::NAMES, stringify!($field));
+                    const SLOT: $crate::record::Slot = $crate::record::Slot::of($name::WIDTHS, INDEX);
+                    <$ty as $crate::record::Field>::view(self.stored.field(INDEX, SLOT))
                 }
             )*
 
@@ -737,21 +936,22 @@ macro_rules! record {
             /// Fails with [`Error::Corruption`]($crate::Error::Corruption) on an
             /// invalid encoding.
             pub fn to_owned(self) -> $crate::Result<$name> {
-                <$name as $crate::record::Field>::read(self.bytes)
+                $name::from_stored(self.stored)
             }
         }
 
         impl $crate::record::Field for $name {
-            const WIDTH: Option<usize> = Self::SHAPE.width();
+            const WIDTH: Option<usize> = Self::LAYOUT.width(Self::SHAPE);
             type View<'a> = $crate::Result<$view<'a>>;
 
             fn schema() -> String {
-                $crate::record::describe(stringify!($name), &[
-                    $((stringify!($field), <$ty as $crate::record::Field>::schema())),*
-                ])
+                Self::versions().join("+")
             }
 
             fn write(&self, out: &mut Vec<u8>) {
+                if let Some(version) = Self::LAYOUT.latest() {
+                    out.push(version);
+                }
                 let start = out.len();
                 $(
                     if <$ty as $crate::record::Field>::WIDTH.is_some() {
@@ -772,31 +972,23 @@ macro_rules! record {
             }
 
             fn view(bytes: $crate::Result<&[u8]>) -> $crate::Result<$view<'_>> {
-                let bytes = bytes?;
-                Self::SHAPE.check(bytes)?;
-                Ok($view { bytes })
+                Ok($view { stored: Self::LAYOUT.open(bytes?)? })
             }
 
             fn read(bytes: &[u8]) -> $crate::Result<Self> {
-                Self::SHAPE.check(bytes)?;
-                Ok(Self {
-                    $($field: {
-                        const SLOT: $crate::record::Slot = $crate::record::Slot::of(
-                            $name::WIDTHS,
-                            $crate::record::index_of($name::NAMES, stringify!($field)),
-                        );
-                        <$ty as $crate::record::Field>::read(SLOT.bytes(bytes, Self::SHAPE)?)?
-                    },)*
-                })
+                Self::from_stored(Self::LAYOUT.open(bytes)?)
             }
         }
 
-        $crate::record!(@value $name, $view<'a>);
+        $crate::record!(@value $name, $view<'a>, $stored, Self::versions());
     };
+
+    (@stored $name:ident) => { stringify!($name) };
+    (@stored $name:ident $stored:literal) => { $stored };
 
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident => $view:ident {
+        $vis:vis enum $name:ident $(as $stored:literal)? => $view:ident {
             $($(#[$variant_meta:meta])* $variant:ident $(($ty:ty))?),* $(,)?
         }
     ) => {
@@ -825,7 +1017,7 @@ macro_rules! record {
             type View<'a> = $crate::Result<$view<'a>>;
 
             fn schema() -> String {
-                $crate::record::describe(stringify!($name), &[
+                $crate::record::describe($crate::record!(@stored $name $($stored)?), &[
                     $((
                         stringify!($variant),
                         ::std::iter::empty::<String>()
@@ -873,13 +1065,17 @@ macro_rules! record {
             }
         }
 
-        $crate::record!(@value $name, $view<'a>);
+        $crate::record!(
+            @value $name, $view<'a>,
+            $crate::record!(@stored $name $($stored)?),
+            vec![<Self as $crate::record::Field>::schema()]
+        );
     };
 
     (@bind $ty:ty, $value:ident) => { $value };
     (@use $ty:ty, $value:ident) => { $value };
 
-    (@value $name:ident, $view:ident<'a>) => {
+    (@value $name:ident, $view:ident<'a>, $stored:expr, $versions:expr) => {
         impl $crate::Value for $name {
             type Owned = Self;
             type View<'a> = $view<'a>;
@@ -887,10 +1083,7 @@ macro_rules! record {
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 static NAME: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
                 let name = NAME.get_or_init(|| {
-                    $crate::record::stored_name(
-                        stringify!($name),
-                        &<Self as $crate::record::Field>::schema(),
-                    )
+                    $crate::record::stored_name($stored, &$versions)
                 });
                 name.as_str().into()
             }

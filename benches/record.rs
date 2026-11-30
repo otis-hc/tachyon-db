@@ -19,7 +19,7 @@ use common::{
     should_run, shuffled,
 };
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use redb::{ReadableDatabase, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::hint::black_box;
 use tachyon_db::{Db, TableDef, Value};
 

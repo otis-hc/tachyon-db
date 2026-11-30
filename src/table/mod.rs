@@ -20,6 +20,7 @@ pub use index::{AnyIndex, Index, IndexedDef, IndexedMut, IndexedTable};
 pub(crate) use index::{INDEX_SEP, check_name};
 pub use query::{Query, QueryKeys};
 pub use range::{Keys, Range, Refs};
+pub(crate) use write::version_rows;
 pub use write::{BlobWriter, TableMut};
 
 use crate::{

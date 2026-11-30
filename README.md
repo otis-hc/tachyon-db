@@ -180,7 +180,8 @@ wide as the record's length needs, and a `{ id: u64, name: String }` costs its
 8 bytes plus the name. [`src/record.rs`](src/record.rs) has the full encoding.
 
 A record's name and fields are stored with its tables, so opening one after
-changing them fails with `TypeMismatch` instead of misreading the data.
+changing them fails with `TypeMismatch` instead of misreading the data, unless
+the change is one [Changing tables](#changing-tables) describes.
 
 ## Indexes
 
@@ -237,6 +238,68 @@ there, and one taken out is deleted, so give an index a new name when its
 function changes. Once a table has indexes, plain handles can still read it but
 not change it.
 
+## Changing tables
+
+A record gains fields in a `version` block. Rows written before it stay as they
+are and read the new fields as `None`, so adding one rewrites nothing. A table
+written by an unversioned record gets a one-byte version on each row, the first
+time it's opened for writing under a versioned one.
+
+Anything else, such as a field removed or retyped, or a new key type, is a
+`WriteTxn::convert`, which moves every row through a function into a table of
+the new types. `Db::migrate` runs such steps once each, in order, and records
+them in the database, so a program can bring any of its databases up to date as
+it starts:
+
+```rust
+use tachyon_db::{Db, Migration, Options, TableDef, record};
+
+record! {
+    pub struct OldUser as "User" => OldUserRef { pub name: String, pub age: u32 }
+}
+
+record! {
+    #[derive(Debug)]
+    pub struct User => UserRef { pub name: String }
+    version 2 { pub email: Option<String> }
+}
+
+const OLD_USERS: TableDef<u64, OldUser> = TableDef::new("users");
+const USERS: TableDef<u64, User> = TableDef::new("users");
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("drop ages", |tx| {
+        tx.convert(OLD_USERS, USERS, |id, user| {
+            Ok(Some((id, User { name: user.name, email: None })))
+        })
+        .map(drop)
+    }),
+    Migration::new("rename users to people", |tx| {
+        tx.rename_table("users", "people").map(drop)
+    }),
+];
+
+fn main() -> tachyon_db::Result<()> {
+    let db = Db::in_memory(Options::default())?;
+    db.write(|tx| {
+        let user = OldUser { name: "Ada".to_owned(), age: 36 };
+        tx.open(OLD_USERS)?.insert(1, &user).map(drop)
+    })?;
+
+    assert_eq!(db.migrate(MIGRATIONS)?, 2);
+    assert_eq!(db.migrate(MIGRATIONS)?, 0);
+    let ada = db.read(|rx| rx.table::<u64, User>("people")?.get(1))?;
+    assert_eq!(ada.map(|user| user.email), Some(None));
+    Ok(())
+}
+```
+
+Each step commits on its own, so a failing step is rolled back and those before
+it stay done. Steps are only ever added to the end; once one has run, a list
+that changes or drops it fails with `MigrationMismatch`. Readers see the tables
+as they were until a step commits, but writers wait, so a step that converts a
+large table holds up writes while it runs.
+
 ## Encryption
 
 Enable a provider and pass a key. Every page is then encrypted before it leaves
@@ -263,14 +326,14 @@ They must be fully random, such as from a key store or a CSPRNG, and that's your
 responsibility: run a password through a memory-hard KDF first. `Db::copy_to` into
 a new database encrypts, decrypts or changes the key.
 
-| Cipher | `glomar` | `aws-lc-rs` | `aws-lc-rs-fips` | `rustcrypto` |
+| Cipher | `glomar` | `aws-lc-rs` | `fips` | `rustcrypto` |
 |---|:---:|:---:|:---:|:---:|
 | `Aes256GcmSiv` (RFC 8452) | ✓ | ✓ | | ✓ |
 | `Aes256CtrHmacSha512` | ✓ | ✓ | ✓ | ✓ |
 
 GCM-SIV is the default and the fastest. `Aes256CtrHmacSha512` uses the page's
 truncated HMAC-SHA-512 as the IV of AES-256-CTR. It's the only one
-`aws-lc-rs-fips` offers, as GCM-SIV isn't an approved service of that module.
+`fips` offers, as GCM-SIV isn't an approved service of that module.
 Its primitives are approved, but the composition itself isn't a validated mode.
 
 All providers write the same bytes, so a file opens under any provider that has
@@ -347,7 +410,7 @@ No feature is on by default:
 | `tokio` | `AsyncDb`, which runs transactions on tokio's blocking pool |
 | `glomar` | Encryption with [`glomar`](https://crates.io/crates/glomar) |
 | `aws-lc-rs` | Encryption with [`aws-lc-rs`](https://crates.io/crates/aws-lc-rs) |
-| `aws-lc-rs-fips` | Encryption with the AWS-LC FIPS module; the build needs CMake and Go |
+| `fips` | Encryption with the AWS-LC FIPS module; the build needs CMake and Go |
 | `rustcrypto` | Encryption with the RustCrypto crates |
 
 The encryption providers are dependencies with their own `unsafe`, and AWS-LC is

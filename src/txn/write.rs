@@ -9,13 +9,13 @@ use std::{
 
 use super::commit::Unfinished;
 use crate::{
-    Error, IndexedDef, IndexedMut, Key, Result, TableDef, TableMut, Value,
+    AsValue, Error, IndexedDef, IndexedMut, Key, Result, TableDef, TableMut, Value,
     blob::{self, ExtentWriter, StagedBlob},
     btree::{self, Node, Source, WriteSet, max_entry, max_inline},
-    catalog::TableMeta,
+    catalog::{TableMeta, Upgrade},
     db::{Inner, WriterState},
     pager::{NodePtr, Pager},
-    table::check_name,
+    table::{INDEX_SEP, check_name},
 };
 
 /// The one write transaction of a database.
@@ -260,6 +260,112 @@ impl WriteTxn {
         })
     }
 
+    /// Renames table `from` to `to`, its indexes with it, and returns whether
+    /// it existed. Open handles to it fail with [`Error::TableNotFound`] from
+    /// then on.
+    ///
+    /// # Errors
+    /// Fails with [`Error::InvalidName`] for a name holding `\0`, with
+    /// [`Error::TableExists`] if `to` exists, with [`Error::KeyTooLarge`] for
+    /// an overlong name, if the backend does, or if stored data fails its
+    /// checks.
+    pub fn rename_table(&self, from: &str, to: &str) -> Result<bool> {
+        check_name(from)?;
+        check_name(to)?;
+        self.rename(from, to)
+    }
+
+    /// Rewrites table `from` as table `to` through `f`, which returns each
+    /// row as it should be, or `None` to drop it. Returns how many rows `f`
+    /// kept.
+    ///
+    /// `to` may have the same name, for a change of types, or a new one; a
+    /// missing `from` converts nothing. Either way `from` is deleted, indexes
+    /// included, and `to`'s are built when it's next opened with
+    /// [`indexed`](Self::indexed). To change a record, keep its old fields
+    /// under another Rust name that stores as the original:
+    ///
+    /// ```
+    /// use tachyon_db::{Db, Options, TableDef, record};
+    ///
+    /// record! {
+    ///     pub struct UserV1 as "User" => UserV1Ref { pub name: String }
+    /// }
+    /// record! {
+    ///     pub struct User => UserRef { pub first: String, pub last: String }
+    /// }
+    ///
+    /// const USERS_V1: TableDef<u64, UserV1> = TableDef::new("users");
+    /// const USERS: TableDef<u64, User> = TableDef::new("users");
+    ///
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// let ada = UserV1 { name: "Ada Lovelace".to_owned() };
+    /// db.write(|tx| tx.open(USERS_V1)?.insert(1, &ada))?;
+    ///
+    /// db.write(|tx| {
+    ///     tx.convert(USERS_V1, USERS, |id, old| {
+    ///         let (first, last) = old.name.split_once(' ').unwrap_or((&old.name, ""));
+    ///         let user = User { first: first.to_owned(), last: last.to_owned() };
+    ///         Ok(Some((id, user)))
+    ///     })
+    /// })?;
+    /// let user = db.read(|rx| rx.open(USERS)?.get(1))?.expect("converted");
+    /// assert_eq!((user.first.as_str(), user.last.as_str()), ("Ada", "Lovelace"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The whole rewrite is one change: if `f` or a write fails, so does the
+    /// transaction.
+    ///
+    /// # Errors
+    /// Fails with [`Error::TableExists`] if `to` is another table that
+    /// exists, with [`Error::TypeMismatch`] if `from` holds other types, as
+    /// [`TableMut::insert`] does, and with any error from `f`.
+    pub fn convert<K0, V0, K1, V1, KO, VO>(
+        &self,
+        from: TableDef<K0, V0>,
+        to: TableDef<K1, V1>,
+        mut f: impl FnMut(K0::Owned, V0::Owned) -> Result<Option<(KO, VO)>>,
+    ) -> Result<u64>
+    where
+        K0: Key + ?Sized,
+        V0: Value + ?Sized,
+        K1: Key + ?Sized,
+        V1: Value + ?Sized,
+        KO: AsValue<K1>,
+        VO: AsValue<V1>,
+    {
+        check_name(from.name())?;
+        check_name(to.name())?;
+        if to.name() != from.name() && self.exists(to.name())? {
+            return Err(Error::TableExists(to.name().to_owned()));
+        }
+        let old_name = format!("{}{INDEX_SEP}{INDEX_SEP}convert", from.name());
+        self.all_or_nothing(|| {
+            if !self.rename(from.name(), &old_name)? {
+                return Ok(0);
+            }
+            let index = self.open_table(&old_name, &K0::type_name(), &V0::type_name())?;
+            let old = TableMut::<K0, V0>::new(self, index);
+            let mut new = self.open(to)?;
+            let mut kept = 0u64;
+            for entry in &old {
+                let (key, row) = entry?;
+                if let Some((key, row)) = f(key, row)? {
+                    new.insert(key, row)?;
+                    kept = kept.saturating_add(1);
+                }
+            }
+            for index in self.index_tables(&old_name)? {
+                self.delete_one(&index)?;
+            }
+            self.delete_one(&old_name)?;
+            Ok(kept)
+        })
+    }
+
     /// The names of all tables, in sorted order. Index tables aren't listed.
     ///
     /// # Errors
@@ -329,18 +435,45 @@ impl WriteTxn {
             .map_err(|_| Error::Corruption("transaction state borrowed re-entrantly"))
     }
 
+    /// Opens table `name` as `key_type -> value_type`, creating it, or
+    /// upgrading it to a newer version of its record.
     pub(crate) fn open_table(&self, name: &str, key_type: &str, value_type: &str) -> Result<usize> {
+        let (index, upgrade) = self.find_table(name, key_type, value_type)?;
+        if upgrade != Upgrade::None {
+            self.all_or_nothing(|| {
+                if upgrade == Upgrade::Rows {
+                    crate::table::version_rows(self, index)?;
+                }
+                let mut st = self.st_mut()?;
+                let meta = &mut st.change(index)?.meta;
+                meta.set_value_type(value_type);
+                self.check_key(&meta.encode()?)
+            })?;
+        }
+        Ok(index)
+    }
+
+    fn find_table(&self, name: &str, key_type: &str, value_type: &str) -> Result<(usize, Upgrade)> {
         let mut st = self.st_mut()?;
         st.check_failed()?;
         if let Some(i) = st.position(name) {
-            st.table(i)?.meta.check_types(name, key_type, value_type)?;
-            return Ok(i);
+            let meta = &st.table(i)?.meta;
+            // Handles already open would go on writing rows without versions.
+            return match meta.upgrade(name, key_type, value_type)? {
+                Upgrade::Rows => Err(Error::TypeMismatch {
+                    table: name.to_owned(),
+                    stored: format!("{} -> {}", meta.key_type(), meta.value_type()),
+                    requested: format!("{key_type} -> {value_type}"),
+                }),
+                upgrade => Ok((i, upgrade)),
+            };
         }
         let view = st.ws.view(&self.db.pager);
         let mut indexed = false;
+        let mut upgrade = Upgrade::None;
         let meta = if let Some(entry) = btree::get(&view, st.catalog, name.as_bytes())? {
             let meta = TableMeta::decode(entry.value())?;
-            meta.check_types(name, key_type, value_type)?;
+            upgrade = meta.upgrade(name, key_type, value_type)?;
             indexed = !super::index_tables(&view, st.catalog, name)?.is_empty();
             meta
         } else {
@@ -362,7 +495,66 @@ impl WriteTxn {
             indexed,
             generation: 0,
         });
-        Ok(st.tables.len().saturating_sub(1))
+        Ok((st.tables.len().saturating_sub(1), upgrade))
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        let st = self.st()?;
+        if st.position(name).is_some() {
+            return Ok(true);
+        }
+        Ok(btree::get(&st.ws.view(&self.db.pager), st.catalog, name.as_bytes())?.is_some())
+    }
+
+    /// Moves the catalog entry of one table, which may be open, to `to`.
+    fn rename_one(&self, from: &str, to: &str) -> Result<bool> {
+        let pager = &self.db.pager;
+        let mut st = self.st_mut()?;
+        st.check_failed()?;
+        let open = st.position(from);
+        let encoded = match open {
+            Some(i) => st.table(i)?.meta.encode()?,
+            None => match btree::get(&st.ws.view(pager), st.catalog, from.as_bytes())? {
+                Some(entry) => entry.value().to_vec(),
+                None => return Ok(false),
+            },
+        };
+        self.check_key(to.as_bytes())?;
+        st.mutate(|st| {
+            if let Some(i) = open {
+                let table = st.change(i)?;
+                table.deleted = true;
+                let (meta, indexed) = (table.meta.clone(), table.indexed);
+                st.tables.push(OpenTable {
+                    name: to.to_owned(),
+                    meta,
+                    changed: true,
+                    deleted: false,
+                    indexed,
+                    generation: 0,
+                });
+            }
+            let TxState { ws, catalog, .. } = st;
+            btree::remove(pager, ws, catalog, from.as_bytes())?;
+            btree::insert(pager, ws, catalog, to.as_bytes(), &encoded).map(drop)
+        })?;
+        Ok(true)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<bool> {
+        if from == to {
+            return self.exists(from);
+        }
+        if self.exists(to)? {
+            return Err(Error::TableExists(to.to_owned()));
+        }
+        for index in self.index_tables(from)? {
+            let suffix = index
+                .strip_prefix(from)
+                .ok_or(Error::Corruption("index table outside its table's prefix"))?;
+            self.rename_one(&index, &format!("{to}{suffix}"))?;
+        }
+        self.rename_one(from, to)
     }
 
     /// Bytes in the file, and those that hold nothing live.

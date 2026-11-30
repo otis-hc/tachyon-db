@@ -34,10 +34,14 @@ fn index_tables(src: &dyn Source, catalog: Option<NodePtr>, table: &str) -> Resu
     let mut cursor = btree::Cursor::front(src, catalog, Bound::Included(prefix.as_bytes()))?;
     let mut names = Vec::new();
     while let Some(entry) = cursor.next(src)? {
-        if !entry.key().starts_with(prefix.as_bytes()) {
+        let Some(index) = entry.key().strip_prefix(prefix.as_bytes()) else {
             break;
+        };
+        // Index names hold no separator, unlike the tables tachyon-db keeps
+        // to itself, such as `\0\0migrations`.
+        if !index.contains(&0) {
+            names.push(utf8_name(entry.key())?);
         }
-        names.push(utf8_name(entry.key())?);
     }
     Ok(names)
 }

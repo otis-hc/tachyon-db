@@ -45,6 +45,7 @@
 //! | Write | [`Db::begin_write`], [`WriteTxn`], [`TableMut`] |
 //! | Avoid copying what you read | [`Table::get_ref`], [`Range::refs`], [`Ref`] |
 //! | Store structures | [`record!`] |
+//! | Change tables in production | [`Db::migrate`], [`WriteTxn::convert`], [`record!`] versions |
 //! | Stream large values | [`TableMut::writer`], [`Table::reader`] |
 //! | Write large values while others commit | [`Db::stage`], [`TableMut::attach`] |
 //! | List keys without reading values | [`Range::keys`] |
@@ -109,7 +110,7 @@
 //! | `tokio` | [`AsyncDb`], which runs transactions on tokio's blocking pool |
 //! | `glomar` | Encryption with `glomar` |
 //! | `aws-lc-rs` | Encryption with `aws-lc-rs` |
-//! | `aws-lc-rs-fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |
+//! | `fips` | Encryption with the AWS-LC FIPS module; the build needs `CMake` and Go |
 //! | `rustcrypto` | Encryption with the `RustCrypto` crates |
 //!
 
@@ -146,6 +147,7 @@ mod db;
 mod ecc;
 mod error;
 pub mod io;
+mod migrate;
 mod num;
 mod options;
 mod pager;
@@ -160,6 +162,7 @@ pub use blob::{BlobReader, BlobStager, StagedBlob};
 pub use crypto::{Cipher, Encryption, EncryptionKey, Provider};
 pub use db::{BackupMode, Db, Recovery, Stats};
 pub use error::{Error, Result};
+pub use migrate::Migration;
 pub use options::{Durability, Options, Protection};
 pub use record::{Field, List};
 pub use table::{

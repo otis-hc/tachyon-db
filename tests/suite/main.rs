@@ -25,6 +25,7 @@ mod encryption;
 mod index;
 #[cfg(unix)]
 mod kill;
+mod migrate;
 mod model;
 #[cfg(target_os = "linux")]
 mod real_disk;

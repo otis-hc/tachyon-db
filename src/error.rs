@@ -60,6 +60,20 @@ pub enum Error {
     /// A table or index name holds a `\0`, which separates them in the
     /// catalog, or an index name is empty or declared twice.
     InvalidName(String),
+    /// A table with this name already exists.
+    TableExists(String),
+    /// The migrations already run on this database aren't the ones
+    /// [`Db::migrate`](crate::Db::migrate) was given, in that order: a step
+    /// was renamed, reordered or removed, or the database is newer than the
+    /// code.
+    MigrationMismatch {
+        /// The step, counting from 1.
+        step: u32,
+        /// The name the database ran it under.
+        stored: String,
+        /// The name it has in the list given, if the list has that many.
+        declared: Option<String>,
+    },
     /// The key doesn't open this file, or it isn't an encrypted database. An
     /// encrypted file has no marker, so the two can't be told apart.
     WrongKey,
@@ -97,6 +111,23 @@ impl fmt::Display for Error {
                 )
             }
             Self::InvalidName(name) => write!(f, "invalid table or index name {name:?}"),
+            Self::TableExists(name) => write!(f, "table {name:?} already exists"),
+            Self::MigrationMismatch {
+                step,
+                stored,
+                declared: Some(declared),
+            } => write!(
+                f,
+                "migration {step} ran as {stored:?}, but is now {declared:?}"
+            ),
+            Self::MigrationMismatch {
+                step,
+                stored,
+                declared: None,
+            } => write!(
+                f,
+                "migration {step} ran as {stored:?}, but the code has no such step"
+            ),
             Self::WrongKey => f.write_str("wrong key, or not an encrypted database"),
             Self::Crypto(what) => write!(f, "encryption failure: {what}"),
         }

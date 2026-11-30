@@ -15,11 +15,44 @@ use crate::{
     AsValue, Error, Key, Result, StagedBlob, Value, WriteTxn,
     blob::{self, ExtentWriter},
     btree::{self, Source},
+    crypto::Wiped,
     pager::NodePtr,
 };
 
 /// Entries `remove_range` and `retain` collect per seek.
 const BATCH: usize = 256;
+
+/// Puts version 1 before every row of a table whose record was just given
+/// versions, as a versioned record's rows start with theirs.
+pub(crate) fn version_rows(txn: &WriteTxn, index: usize) -> Result<()> {
+    let table = TableMut::<[u8], [u8]>::new(txn, index);
+    let mut after = Bound::Unbounded;
+    loop {
+        let mut range = table.scan(after, Bound::Unbounded);
+        let mut rows = Vec::new();
+        for _ in 0..BATCH {
+            let Some(entry) = range.next_entry()? else {
+                break;
+            };
+            let row = blob::with_value(table.src().pager(), entry.value(), |value| {
+                let mut row = Wiped(Vec::with_capacity(value.len().saturating_add(1)));
+                row.push(1);
+                row.extend_from_slice(value);
+                Ok(row)
+            })?;
+            rows.push((entry.key().to_vec(), row));
+        }
+        // Unshared, the nodes can be changed in place.
+        drop(range);
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        after = Bound::Excluded(last.clone());
+        for (key, row) in &rows {
+            table.put_encoded(key, row)?;
+        }
+    }
+}
 
 /// A table in a [`WriteTxn`]. Reads through it see the transaction's own
 /// changes.

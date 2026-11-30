@@ -62,7 +62,7 @@ fn an_encrypted_backup_stays_encrypted_unless_asked() {
         assert!(!contains(&backup, &small) && !contains(&backup, &blob[..64]));
         let other = Encryption {
             key: EncryptionKey::new(rand::random()),
-            ..encryption.clone()
+            ..encryption
         };
         let restore = |options| Db::restore_with(backup.as_slice(), Memory::new(), options);
         assert!(matches!(restore(keyed(Some(other))), Err(Error::WrongKey)));

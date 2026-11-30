@@ -52,7 +52,8 @@ impl TableMeta {
     }
 
     /// Root and length of the table encoded in `bytes`, which must hold
-    /// `key_type -> value_type`; reads it without allocating.
+    /// `key_type -> value_type`, or an older version of that record; reads it
+    /// without allocating.
     pub(crate) fn open(
         bytes: &[u8],
         table: &str,
@@ -60,17 +61,38 @@ impl TableMeta {
         value_type: &str,
     ) -> Result<(Option<NodePtr>, u64)> {
         let (root, len, stored_key, stored_value) = parse(bytes)?;
-        check_types(table, (stored_key, stored_value), (key_type, value_type))?;
-        Ok((root, len))
+        let stored = (stored_key, stored_value);
+        match upgrade(table, stored, (key_type, value_type))? {
+            Upgrade::None | Upgrade::Versions => Ok((root, len)),
+            Upgrade::Rows => Err(mismatch(table, stored, (key_type, value_type))),
+        }
     }
 
-    pub(crate) fn check_types(&self, table: &str, key_type: &str, value_type: &str) -> Result<()> {
-        check_types(
+    /// What opening the table as `key_type -> value_type` takes.
+    pub(crate) fn upgrade(&self, table: &str, key_type: &str, value_type: &str) -> Result<Upgrade> {
+        upgrade(
             table,
             (&self.key_type, &self.value_type),
             (key_type, value_type),
         )
     }
+
+    pub(crate) fn set_value_type(&mut self, value_type: &str) {
+        value_type.clone_into(&mut self.value_type);
+    }
+}
+
+/// What a table needs to be opened as the type it's asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Upgrade {
+    /// Nothing: the types are the ones stored.
+    None,
+    /// The value is a record with versions added, so only the stored type
+    /// changes.
+    Versions,
+    /// The value is a record given its first versions, so each row also
+    /// needs a version byte, which a read can't add.
+    Rows,
 }
 
 /// Root, length, and key and value type names of an encoded entry.
@@ -85,13 +107,38 @@ fn parse(bytes: &[u8]) -> Result<(Option<NodePtr>, u64, &str, &str)> {
     Ok((root, len, name()?, name()?))
 }
 
-fn check_types(table: &str, stored: (&str, &str), requested: (&str, &str)) -> Result<()> {
+fn upgrade(table: &str, stored: (&str, &str), requested: (&str, &str)) -> Result<Upgrade> {
     if stored == requested {
-        return Ok(());
+        return Ok(Upgrade::None);
     }
-    Err(Error::TypeMismatch {
+    if stored.0 == requested.0
+        && let Some(first) = added_versions(stored.1, requested.1)
+    {
+        return Ok(if first {
+            Upgrade::Rows
+        } else {
+            Upgrade::Versions
+        });
+    }
+    Err(mismatch(table, stored, requested))
+}
+
+/// Whether `requested` names the record `stored` does with versions added,
+/// as `name#hash+hash`, and if so whether they're its first.
+fn added_versions(stored: &str, requested: &str) -> Option<bool> {
+    let hashes = |s: &str| {
+        s.split('+')
+            .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let added = requested.strip_prefix(stored)?.strip_prefix('+')?;
+    let (_, had) = stored.rsplit_once('#')?;
+    (hashes(had) && hashes(added)).then(|| !had.contains('+'))
+}
+
+fn mismatch(table: &str, stored: (&str, &str), requested: (&str, &str)) -> Error {
+    Error::TypeMismatch {
         table: table.to_owned(),
         stored: format!("{} -> {}", stored.0, stored.1),
         requested: format!("{} -> {}", requested.0, requested.1),
-    })
+    }
 }

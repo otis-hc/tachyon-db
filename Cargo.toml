@@ -18,7 +18,7 @@ tokio = ["dep:tokio"]
 glomar = ["dep:glomar"]
 aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
 # One AWS-LC is linked per build, so this replaces `aws-lc-rs` if both are on.
-aws-lc-rs-fips = ["dep:aws-lc-rs", "aws-lc-rs/fips"]
+fips = ["dep:aws-lc-rs", "aws-lc-rs/fips"]
 rustcrypto = [
     "dep:aes",
     "dep:aes-gcm-siv",
@@ -30,7 +30,7 @@ rustcrypto = [
 ]
 
 [package.metadata.docs.rs]
-# Not `all-features`: `aws-lc-rs-fips` hides `Provider::AwsLc` and needs Go to build.
+# Not `all-features`: `fips` hides `Provider::AwsLc` and needs Go to build.
 features = ["tokio", "glomar", "aws-lc-rs", "rustcrypto"]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -50,7 +50,7 @@ tokio = { version = "1", default-features = false, features = ["rt"], optional =
 rand = "0.10"
 # Benchmarks only: the engines tachyon-db is compared against.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-redb = "4"
+redb = "5"
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 [[bench]]

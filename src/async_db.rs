@@ -5,7 +5,7 @@
 
 use std::{io, path::PathBuf};
 
-use crate::{Db, Error, Options, ReadTxn, Result, WriteTxn};
+use crate::{Db, Error, Migration, Options, ReadTxn, Result, WriteTxn};
 
 /// A [`Db`] for async code. Cloning is cheap, and clones share everything.
 ///
@@ -93,6 +93,18 @@ impl AsyncDb {
     {
         let db = self.db.clone();
         run(move || db.write(f)).await
+    }
+
+    /// Runs [`Db::migrate`] on the blocking pool.
+    ///
+    /// # Errors
+    /// Fails as [`Db::migrate`] does.
+    ///
+    /// # Panics
+    /// Panics outside a tokio runtime, or if a step panics.
+    pub async fn migrate(&self, migrations: &'static [Migration]) -> Result<usize> {
+        let db = self.db.clone();
+        run(move || db.migrate(migrations)).await
     }
 
     /// Runs [`Db::sync`] on the blocking pool.
