@@ -124,15 +124,22 @@ impl Db {
             }
         }
         let source = Self::open(from, options.clone())?;
-        let target = if from.is_dir() {
+        let to_file = from.is_dir();
+        let target = if to_file {
             Self::open(&building, options)?
         } else {
             Self::open_dir(crate::io::Directory::open(&building)?, options)?
         };
         source.copy_to(&target)?;
+        // Durable before it's published: closing only tries.
+        target.sync()?;
         // Closed first: it holds the files' locks.
         drop(target);
-        std::fs::rename(&building, to)?;
+        if to_file {
+            super::backup::publish(&building, to)?;
+        } else {
+            std::fs::rename(&building, to)?;
+        }
         #[cfg(unix)]
         crate::io::sync_parent_dir(to)?;
         Ok(())

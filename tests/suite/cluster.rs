@@ -1,17 +1,66 @@
 //! The `cluster` engine through the public API: the model test with crashes,
 //! concurrent writers, vacuum, and conversion to and from a single file.
 
-use std::thread;
+use std::{collections::BTreeMap, io, thread};
 
 use tachyon_db::{
-    BackupMode, Db, Durability, Options,
-    io::{Memory, MemoryDir},
+    BackupMode, Db, Durability, Error, Options,
+    io::{Dir, IoBackend, Memory, MemoryDir},
 };
 
 use crate::{
-    common::{Model, TABLE, commit_random, contents, random_protection, random_txn},
+    common::{Model, TABLE, bytes, commit_random, contents, random_protection, random_txn},
+    faulty::Faulty,
     model::check_queries,
 };
+
+const META: &str = "meta.tachyon";
+
+/// A directory whose `meta.tachyon` misbehaves on demand.
+#[derive(Debug)]
+struct FaultyMeta {
+    dir: MemoryDir,
+    meta: Faulty,
+}
+
+impl FaultyMeta {
+    fn new(dir: MemoryDir) -> Self {
+        dir.open(META).unwrap();
+        let meta = Faulty::new(dir.file(META).unwrap());
+        Self { dir, meta }
+    }
+}
+
+impl Dir for FaultyMeta {
+    fn open(&self, name: &str) -> io::Result<Box<dyn IoBackend>> {
+        if name == META {
+            return Ok(Box::new(self.meta.clone()));
+        }
+        self.dir.open(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.dir.remove(name)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.dir.list()
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.dir.sync()
+    }
+}
+
+/// A cluster in `dir` with a few rounds of commits, and what it holds.
+fn filled(dir: &MemoryDir, options: &Options) -> Model {
+    let db = Db::open_dir(dir.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    for _ in 0..8 {
+        commit_random(&db, &mut model, 40);
+    }
+    model
+}
 
 fn options() -> Options {
     Options {
@@ -181,4 +230,60 @@ fn converts_between_engines() {
 
     let back = Db::restore_dir(backup.as_slice(), MemoryDir::new(), options).unwrap();
     assert_eq!(contents(&back), model);
+}
+
+/// Checkpoints that fail to record their checks, then one that succeeds,
+/// leave every page readable after reopening.
+#[test]
+fn checkpoints_failing_to_save_lose_nothing() {
+    let (options, dir) = (options(), MemoryDir::new());
+    let faulty = FaultyMeta::new(dir.clone());
+    let meta = faulty.meta.clone();
+    let db = Db::open_dir(faulty, options.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for full in [false, true, false] {
+        meta.full(full);
+        // Spread over enough leaves that commits start checkpoints.
+        for _ in 0..16 {
+            db.write(|tx| {
+                let mut table = tx.table::<u64, [u8]>("bulk")?;
+                for _ in 0..100 {
+                    let (key, value) = (rand::random(), bytes(rand::random_range(0..300)));
+                    table.insert(key, &value[..])?;
+                    model.insert(key, value);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    drop(db);
+    let db = Db::open_dir(dir, options).unwrap();
+    let rx = db.begin_read();
+    let table = rx.table::<u64, [u8]>("bulk").unwrap();
+    let stored: BTreeMap<u64, Vec<u8>> = table.iter().collect::<Result<_, _>>().unwrap();
+    assert_eq!(stored, model);
+}
+
+/// An open that can't read `meta.tachyon` fails without touching the data,
+/// and one without it, or with it emptied, refuses to start over.
+#[test]
+fn unreadable_meta_never_wipes_the_data() {
+    let (options, dir) = (options(), MemoryDir::new());
+    let model = filled(&dir, &options);
+    for _ in 0..8 {
+        let faulty = FaultyMeta::new(dir.clone());
+        faulty.meta.fail_reads(rand::random_range(0..64), u64::MAX);
+        drop(Db::open_dir(faulty, options.clone()));
+        let db = Db::open_dir(dir.clone(), options.clone()).unwrap();
+        assert_eq!(contents(&db), model);
+    }
+    if rand::random_bool(0.5) {
+        dir.remove(META).unwrap();
+    } else {
+        dir.file(META).unwrap().truncate(0).unwrap();
+    }
+    let opened = Db::open_dir(dir.clone(), options);
+    assert!(matches!(opened, Err(Error::Corruption(_))), "{opened:?}");
+    assert!(dir.list().unwrap().len() > 1);
 }

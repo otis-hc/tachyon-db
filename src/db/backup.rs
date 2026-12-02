@@ -438,7 +438,7 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
 /// a hard link can do that atomically, and only where one is allowed, so some
 /// file systems and Android fall back on the check [`write_new_file`] made.
 #[cfg(any(unix, windows))]
-fn publish(tmp: &Path, path: &Path) -> Result<()> {
+pub(super) fn publish(tmp: &Path, path: &Path) -> Result<()> {
     match fs::hard_link(tmp, path) {
         Ok(()) => Ok(fs::remove_file(tmp)?),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e.into()),

@@ -4,8 +4,9 @@
 //! fails its read.
 
 use crate::{
-    Db, Durability, Options, Result,
+    Db, Durability, Error, Options, Result,
     bytes::{Put, Reader},
+    db::unfinished,
     io::Dir,
     pager::NodePtr,
 };
@@ -90,7 +91,7 @@ impl Control {
             .collect::<Result<_>>()?;
         control.trees = pairs(&mut r)?;
         if !r.is_empty() {
-            return Err(crate::Error::Corruption("malformed control record"));
+            return Err(Error::Corruption("malformed control record"));
         }
         Ok(control)
     }
@@ -103,24 +104,29 @@ pub(crate) struct Meta {
 }
 
 impl Meta {
-    pub(crate) fn open(dir: &dyn Dir, options: &Options) -> Result<Self> {
+    /// Fails if `segments` exist but `meta.tachyon` is missing or never
+    /// finished creation, which only happens before the first segment.
+    pub(crate) fn open(dir: &dyn Dir, options: &Options, segments: bool) -> Result<Self> {
         let options = Options {
             durability: Durability::Immediate,
             cache_bytes: options.cache_bytes >> 3,
             ..options.clone()
         };
         let sealed = options.encryption.is_some();
-        let (db, _) = Db::with_backend(dir.open(FILE)?, options)?;
+        let io = dir.open(FILE)?;
+        if segments && unfinished(&*io, &options, sealed) {
+            return Err(Error::Corruption("meta.tachyon is missing or damaged"));
+        }
+        let (db, _) = Db::with_backend(io, options)?;
         Ok(Self { db, sealed })
     }
 
     /// The last checkpoint's control record; `None` until creation finishes.
     pub(crate) fn control(&self) -> Result<Option<Control>> {
-        self.db.read(|rx| {
-            let Ok(table) = rx.table::<str, [u8]>(CONTROL) else {
-                return Ok(None);
-            };
-            table.get(CONTROL)?.map(|b| Control::decode(&b)).transpose()
+        self.db.read(|rx| match rx.table::<str, [u8]>(CONTROL) {
+            Ok(table) => table.get(CONTROL)?.map(|b| Control::decode(&b)).transpose(),
+            Err(Error::TableNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         })
     }
 

@@ -18,12 +18,16 @@ pub(crate) struct SegIo {
     prefix: &'static str,
     seg: u64,
     state: Mutex<State>,
+    /// Held across a whole sync, so none returns before one in flight ends.
+    syncing: Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
     open: BTreeMap<u64, Arc<dyn IoBackend>>,
     unsynced: BTreeSet<u64>,
+    /// A failed sync may have dropped writes no later one can vouch for.
+    failed: bool,
 }
 
 impl fmt::Debug for SegIo {
@@ -45,6 +49,7 @@ impl SegIo {
             prefix,
             seg,
             state: Mutex::new(State::default()),
+            syncing: Mutex::new(()),
         }
     }
 
@@ -189,15 +194,28 @@ impl IoBackend for SegIo {
     }
 
     fn sync(&self) -> io::Result<()> {
-        let unsynced = std::mem::take(&mut lock(&self.state).unsynced);
-        let created = !unsynced.is_empty();
-        for n in unsynced {
-            self.file(n)?.sync()?;
+        let _one = lock(&self.syncing);
+        let unsynced = {
+            let mut state = lock(&self.state);
+            if state.failed {
+                return Err(io::Error::other("an earlier sync failed"));
+            }
+            std::mem::take(&mut state.unsynced)
+        };
+        let synced = unsynced
+            .iter()
+            .try_for_each(|&n| self.file(n)?.sync())
+            .and_then(|()| {
+                if unsynced.is_empty() {
+                    Ok(())
+                } else {
+                    self.dir.sync()
+                }
+            });
+        if synced.is_err() {
+            lock(&self.state).failed = true;
         }
-        if created {
-            self.dir.sync()?;
-        }
-        Ok(())
+        synced
     }
 
     fn truncate(&self, len: u64) -> io::Result<()> {

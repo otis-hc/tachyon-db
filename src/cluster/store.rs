@@ -486,7 +486,6 @@ impl Store {
         // Unique per checkpoint, so no page is sealed twice under one txn.
         let epoch = u32::try_from(epoch).map_err(|_| crate::num::overflow())?;
         let txn = mul(self.generation, 0x1_0000_0000)? | u64::from(epoch);
-        let mut checks = Vec::with_capacity(dirty.len());
         for chunk in dirty.chunks(64) {
             let mut writes = Vec::with_capacity(chunk.len());
             let mut sealed = Vec::with_capacity(chunk.len());
@@ -499,7 +498,6 @@ impl Store {
                 });
             }
             lock(&self.pending).extend(sealed.iter().map(|ptr| (ptr.page, *ptr)));
-            checks.extend(sealed);
             self.pager.write(writes)?;
         }
         self.pager.sync()?;
@@ -508,6 +506,9 @@ impl Store {
                 self.dirty.fetch_sub(1, Ordering::Relaxed);
             }
         }
+        // All of `pending`, as an earlier checkpoint whose save failed has
+        // pages on disk that no frame will write again.
+        let checks: Vec<NodePtr> = lock(&self.pending).values().copied().collect();
         self.meta.save(&control, &checks, &[])?;
         {
             let mut pending = lock(&self.pending);
@@ -555,6 +556,12 @@ impl Store {
 
     /// Drops the frames of freed pages.
     pub(crate) fn forget(&self, pages: &[u64]) {
+        {
+            let mut pending = lock(&self.pending);
+            for page in pages {
+                pending.remove(page);
+            }
+        }
         let removed: Vec<Arc<Frame>> = {
             let mut frames = lock(&self.frames);
             pages

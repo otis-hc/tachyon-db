@@ -10,6 +10,24 @@ compatible.
 
 ## [Unreleased]
 
+### Fixed
+
+- A cluster checkpoint whose save to `meta.tachyon` failed left pages on disk
+  that no later checkpoint recorded, so the database failed to open after the
+  next one succeeded. Checkpoints now record every page written since the last
+  save.
+- Opening a cluster could take a failed read of `meta.tachyon` for an unfinished
+  creation and delete every segment. A missing or emptied `meta.tachyon` next to
+  segments, or any failed read, is now an error, and `meta.tachyon` is durable
+  before the first segment is created.
+- A cluster's sync could return while another thread's sync of the same
+  segment was still running, and a sync after a failed one could report
+  success for writes the failure dropped. Syncs now run one at a time, and the
+  first failure fails every later one until the database is reopened.
+- `Db::convert` makes the copy durable before publishing it, instead of relying
+  on closing it, and no longer replaces a file that appeared at `to` while it
+  ran.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

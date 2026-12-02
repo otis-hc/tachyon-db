@@ -117,12 +117,17 @@ impl Cluster {
     /// recovers what the log holds past the last checkpoint.
     pub(crate) fn open(dir: Arc<dyn Dir>, mut options: Options) -> Result<Self> {
         options.check()?;
-        if !dir.list()?.iter().all(|name| ours(name)) {
+        let names = dir.list()?;
+        if !names.iter().all(|name| ours(name)) {
             return Err(Error::InvalidOptions(
                 "the directory holds files of no database",
             ));
         }
-        let meta = Meta::open(&*dir, &options)?;
+        let segments = names.iter().any(|name| name != meta::FILE);
+        let meta = Meta::open(&*dir, &options, segments)?;
+        // Durable before any segment exists, so a lost one is never taken
+        // for an unfinished creation.
+        dir.sync()?;
         let encryption = options.encryption.take();
         let base = SegIo::new(Arc::clone(&dir), BASE, BASE_SEGMENT);
         let found = meta.control()?;
