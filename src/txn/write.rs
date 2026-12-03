@@ -669,11 +669,23 @@ impl WriteTxn {
         if self.exists(to)? {
             return Err(Error::TableExists(to.to_owned()));
         }
-        for index in self.index_tables(from)? {
-            let suffix = index
-                .strip_prefix(from)
-                .ok_or(Error::Corruption("index table outside its table's prefix"))?;
-            self.rename_one(&index, &format!("{to}{suffix}"))?;
+        let indexes = self
+            .index_tables(from)?
+            .into_iter()
+            .map(|index| {
+                let suffix = index
+                    .strip_prefix(from)
+                    .ok_or(Error::Corruption("index table outside its table's prefix"))?;
+                let renamed = format!("{to}{suffix}");
+                Ok((index, renamed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Checked before any is renamed, so an overlong name changes nothing.
+        for (_, renamed) in &indexes {
+            self.check_key(renamed.as_bytes())?;
+        }
+        for (index, renamed) in &indexes {
+            self.rename_one(index, renamed)?;
         }
         self.rename_one(from, to)
     }

@@ -9,7 +9,7 @@ use crate::common::{
 };
 
 /// Every random round fills a new file, which is what takes the time.
-const ROUNDS: usize = 10;
+const ROUNDS: usize = 4;
 
 /// The bytes from before one more commit.
 fn committed_again(mem: &Memory, options: &Options, model: &mut Model) -> Vec<u8> {

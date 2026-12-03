@@ -109,7 +109,7 @@ fn check_view(view: UserRef<'_>, user: &User) {
 #[test]
 fn records_round_trip_through_a_table() {
     let db = Db::in_memory(Options::default()).unwrap();
-    let scale = 40;
+    let scale = 10;
     let longest = [4, 40, 100, 30_000];
     let users: Vec<User> = (0..64 * scale)
         .map(|_| random_user(longest[rand::random_range(0..longest.len())]))

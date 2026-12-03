@@ -136,12 +136,16 @@ record! {
 
 const OLD_BY_NAME: Index<ItemV1, String> = Index::new("by_name", |item| item.name.clone());
 const BY_NAME: Index<Item, String> = Index::new("by_name", |item| item.name.clone());
+const BY_PRICE: Index<Item, u64> = Index::new("by_price", |item| item.cents);
 const OLD_ITEMS: IndexedDef<u64, ItemV1> = IndexedDef::new(TableDef::new("items"), &[&OLD_BY_NAME]);
-const ITEMS: IndexedDef<u64, Item> = IndexedDef::new(TableDef::new("items"), &[&BY_NAME]);
-const GOODS: IndexedDef<u64, Item> = IndexedDef::new(TableDef::new("goods"), &[&BY_NAME]);
+const ITEMS: IndexedDef<u64, Item> =
+    IndexedDef::new(TableDef::new("items"), &[&BY_NAME, &BY_PRICE]);
+const GOODS: IndexedDef<u64, Item> =
+    IndexedDef::new(TableDef::new("goods"), &[&BY_NAME, &BY_PRICE]);
 
 /// A conversion that fails leaves the table as it was; one that succeeds
-/// rewrites every row it keeps, and a rename carries the rebuilt indexes.
+/// rewrites every row it keeps, and a rename carries the rebuilt indexes,
+/// or, with a name too long for one of them, none of them.
 #[test]
 fn convert_retypes_rows_and_rename_moves_indexes() {
     let db = Db::in_memory(Options::default()).unwrap();
@@ -190,6 +194,14 @@ fn convert_retypes_rows_and_rename_moves_indexes() {
     assert_eq!(kept, expected.len() as u64);
 
     db.write(|tx| tx.indexed(ITEMS).map(drop)).unwrap();
+    // Fits the 1024-byte key limit with `\0by_name`, not with `\0by_price`.
+    let overlong = "x".repeat(1016);
+    db.write(|tx| {
+        let renamed = tx.rename_table("items", &overlong);
+        assert!(matches!(renamed, Err(Error::KeyTooLarge { .. })));
+        Ok(())
+    })
+    .unwrap();
     db.write(|tx| {
         assert!(tx.rename_table("items", "goods")?);
         tx.table::<u64, u64>("items")?;

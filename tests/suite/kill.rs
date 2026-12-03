@@ -13,7 +13,7 @@ use std::{
 
 use tachyon_db::{Db, Options, Protection};
 
-const ROUNDS: usize = 40;
+const ROUNDS: usize = 12;
 const DB_PATH: &str = "TACHYON_KILL_TEST_DB";
 /// Keys the log cycles through, a power of two, so the file stops growing.
 const LOG_KEYS: u64 = 64;

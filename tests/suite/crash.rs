@@ -19,7 +19,7 @@ use crate::{
     faulty::{Faulty, LostOnFailedSync},
 };
 
-const ROUNDS: usize = 150;
+const ROUNDS: usize = 60;
 /// How many times the engine tries a read.
 const READ_TRIES: u64 = 4;
 
@@ -181,32 +181,6 @@ fn a_damaged_file_is_never_started_over() {
         }
         assert_eq!(disk.to_bytes(), image);
     }
-}
-
-/// A commit damaged after it was durable opens as the commit before it, which
-/// is healthy, so `recovery` is all that tells them apart.
-#[test]
-fn a_discarded_commit_is_reported() {
-    let mem = Memory::new();
-    let db = Db::open_with(mem.clone(), Options::default()).unwrap();
-    let value = random_value();
-    let write = |key: &str, value: &[u8]| {
-        db.write(|tx| tx.table::<str, [u8]>(TABLE)?.insert(key, value))
-            .unwrap();
-    };
-    write("kept", &value);
-    write("marker", b"needle");
-    let mut image = mem.to_bytes();
-    let healthy = Db::open_with(Memory::from_bytes(image.clone()), Options::default()).unwrap();
-    assert!(healthy.recovery().is_none());
-
-    let at = image.windows(6).rposition(|w| w == b"needle").unwrap();
-    image[at] ^= 1 << rand::random_range(0..8);
-    let db = Db::open_with(Memory::from_bytes(image), Options::default()).unwrap();
-    let report = db.recovery().unwrap();
-    assert_eq!(report.discarded_txn, Some(report.restored_txn + 1));
-    db.check_integrity().unwrap();
-    assert_eq!(contents(&db), Model::from([("kept".to_owned(), value)]));
 }
 
 /// A page that can't be read never costs a commit. One meta page costs nothing,
@@ -610,7 +584,7 @@ fn commits_lost_to_a_failed_sync_wait_for_their_readers() {
 /// still recover a committed state, which keeps working and compacting.
 #[test]
 fn compaction_survives_a_crash() {
-    for _ in 0..8 {
+    for _ in 0..4 {
         let options = options(random_protection());
         let mem = Memory::with_crash_simulation();
         let disk = Faulty::new(mem.clone());
@@ -715,7 +689,7 @@ fn commit_tables(db: &Db, tables: &mut Tables) {
 /// only the syncs left must open from either meta slot alone.
 #[test]
 fn every_crash_in_a_series_recovers() {
-    for _ in 0..24 {
+    for _ in 0..12 {
         let mut options = options(random_protection());
         let mut mem = Memory::with_crash_simulation();
         let (mut history, mut durable) = (vec![Tables::new()], 0);

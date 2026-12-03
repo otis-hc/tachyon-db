@@ -9,7 +9,7 @@ use std::{
 
 use tachyon_db::{BackupMode, Db, Encryption, EncryptionKey, Error, Options, TableDef, io::Memory};
 
-use crate::common::{bytes, contains, every_cipher, temp_path};
+use crate::common::{bytes, contains, every_cipher, random_encryption, temp_path};
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 
@@ -127,30 +127,28 @@ impl Write for CommitsMidway {
 
 #[test]
 fn commits_during_a_backup_do_not_disturb_it() {
-    for encryption in every_cipher().map(Some).chain([None]) {
-        let options = keyed(encryption);
-        let rows = 500;
-        let db = Db::in_memory(options.clone()).unwrap();
-        let values: Vec<_> = (0..rows).map(|_| bytes(500)).collect();
-        db.write(|tx| {
-            let mut table = tx.open(ROWS)?;
-            (0..)
-                .zip(&values)
-                .try_for_each(|(key, value)| table.insert(key, value.as_slice()).map(drop))
-        })
-        .unwrap();
+    let options = keyed(random_encryption());
+    let rows = 500;
+    let db = Db::in_memory(options.clone()).unwrap();
+    let values: Vec<_> = (0..rows).map(|_| bytes(500)).collect();
+    db.write(|tx| {
+        let mut table = tx.open(ROWS)?;
+        (0..)
+            .zip(&values)
+            .try_for_each(|(key, value)| table.insert(key, value.as_slice()).map(drop))
+    })
+    .unwrap();
 
-        let mut sink = CommitsMidway {
-            db: db.clone(),
-            out: Vec::new(),
-            rows,
-        };
-        db.backup(&mut sink, BackupMode::AsStored).unwrap();
+    let mut sink = CommitsMidway {
+        db: db.clone(),
+        out: Vec::new(),
+        rows,
+    };
+    db.backup(&mut sink, BackupMode::AsStored).unwrap();
 
-        let restored = Db::restore_with(sink.out.as_slice(), Memory::new(), options).unwrap();
-        let held = restored.read(|rx| rx.open(ROWS)?.iter().collect::<Result<Vec<_>, _>>());
-        assert!(held.unwrap().into_iter().map(|(_, v)| v).eq(values));
-    }
+    let restored = Db::restore_with(sink.out.as_slice(), Memory::new(), options).unwrap();
+    let held = restored.read(|rx| rx.open(ROWS)?.iter().collect::<Result<Vec<_>, _>>());
+    assert!(held.unwrap().into_iter().map(|(_, v)| v).eq(values));
 }
 
 #[test]

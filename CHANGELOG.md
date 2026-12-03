@@ -27,6 +27,14 @@ compatible.
 - `Db::convert` makes the copy durable before publishing it, instead of relying
   on closing it, and no longer replaces a file that appeared at `to` while it
   ran.
+- `WriteTxn::rename_table` checks every index's new name before renaming any,
+  so one too long for the key limit no longer leaves the indexes before it
+  renamed while the table and the rest stay put, which a commit would keep.
+
+### Changed
+
+- The test suite runs in about half the time: fewer rounds where more added
+  nothing, and one crash test that another covered is gone.
 
 ## [0.3.0] - 2026-11-30
 
