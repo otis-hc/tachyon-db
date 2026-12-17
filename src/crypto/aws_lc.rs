@@ -8,31 +8,17 @@ fn random(out: &mut [u8]) -> Result<()> {
     rand::fill(out).map_err(no_error)
 }
 
-/// `aws-lc-rs` opens a tag in place only right after its ciphertext.
+/// A failed open leaves `data` unspecified here, unlike in `glomar`.
 fn open_aead(
     key: &aead::LessSafeKey,
     nonce: aead::Nonce,
     tag: &Tag,
     data: &mut [u8],
 ) -> Result<()> {
-    let mut sealed = Vec::with_capacity(data.len().saturating_add(TAG_LEN));
-    sealed.extend_from_slice(data);
-    sealed.extend_from_slice(tag);
-    let opened = key
-        .open_in_place(nonce, aead::Aad::empty(), &mut sealed)
-        .map(|plain| data.copy_from_slice(plain));
-    crate::crypto::wipe(&mut sealed);
-    opened.map_err(|_| {
-        data.fill(0);
-        forged()
-    })
-}
-
-impl Extracted for Prk {
-    fn key(&self, cipher: Cipher, info: &[&[u8]]) -> Result<Box<dyn PageKey>> {
-        match cipher {
-            Cipher::Aes256GcmSiv => self.aead(&aead::AES_256_GCM_SIV, info),
-            Cipher::Aes256CtrHmacSha512 => self.ctr_hmac(info),
-        }
-    }
+    key.open_in_place_separate_tag(nonce, aead::Aad::empty(), tag, data)
+        .map(drop)
+        .map_err(|_| {
+            data.fill(0);
+            forged()
+        })
 }

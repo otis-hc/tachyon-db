@@ -443,17 +443,23 @@ impl Allocator {
         out
     }
 
-    /// Frees every data page below `next_page` that `used` leaves out.
-    pub(crate) fn rebuild(next_page: u64, mut used: Vec<(u64, u64)>) -> Result<Self> {
-        used.sort_unstable();
+    /// Frees every data page below `next_page` that `used` leaves out: at
+    /// once if `held` leaves it out too, else pending at `txn`, as older
+    /// states still reach it.
+    pub(crate) fn rebuild(
+        next_page: u64,
+        used: &[(u64, u64)],
+        held: &[(u64, u64)],
+        txn: u64,
+    ) -> Result<Self> {
+        let now = gaps(next_page, used.iter().chain(held))?;
+        let later = gaps(next_page, used.iter().chain(&now))?;
         let mut alloc = Self::new(next_page);
-        let mut gap = FIRST_DATA_PAGE;
-        for (start, pages) in used.into_iter().chain([(next_page, 0)]) {
-            let end = start.min(next_page);
-            if end > gap {
-                alloc.free_now(gap, end.saturating_sub(gap))?;
-            }
-            gap = gap.max(add(start, pages)?);
+        for &(start, pages) in &later {
+            alloc.free_later(txn, start, pages)?;
+        }
+        for &(start, pages) in &now {
+            alloc.free_now(start, pages)?;
         }
         alloc.clear_log();
         Ok(alloc)
@@ -545,6 +551,22 @@ impl Allocator {
     }
 }
 
+/// The `(start, pages)` runs of data pages below `next_page` that no extent
+/// of `used`, which may overlap, covers.
+fn gaps<'a>(next_page: u64, used: impl Iterator<Item = &'a (u64, u64)>) -> Result<Vec<(u64, u64)>> {
+    let mut used: Vec<_> = used.copied().collect();
+    used.sort_unstable();
+    let (mut gaps, mut gap) = (Vec::new(), FIRST_DATA_PAGE);
+    for (start, pages) in used.into_iter().chain([(next_page, 0)]) {
+        let end = start.min(next_page);
+        if end > gap {
+            gaps.push((gap, end.saturating_sub(gap)));
+        }
+        gap = gap.max(add(start, pages)?);
+    }
+    Ok(gaps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +606,45 @@ mod tests {
         let tail = usize::try_from(alloc.next_page()).unwrap();
         for (p, &used) in used.iter().enumerate() {
             assert_eq!(unused[p] || p >= tail, !used, "page {p}");
+        }
+    }
+
+    /// A rebuild frees what no state reaches at once, and what only older
+    /// states reach once `txn` is reclaimed.
+    #[test]
+    fn rebuild_holds_what_older_states_reach() {
+        let next = FIRST_DATA_PAGE + 200;
+        let runs = || -> Vec<(u64, u64)> {
+            (0..12)
+                .map(|_| {
+                    let start = rand::random_range(FIRST_DATA_PAGE..next);
+                    (start, rand::random_range(1..=(next - start).min(9)))
+                })
+                .collect()
+        };
+        let (used, held, txn) = (runs(), runs(), rand::random_range(1..u64::MAX));
+        let covers =
+            |runs: &[(u64, u64)], p: u64| runs.iter().any(|&(s, n)| (s..s + n).contains(&p));
+        let mut alloc = Allocator::rebuild(next, &used, &held, txn).unwrap();
+        for p in FIRST_DATA_PAGE..next {
+            let free = alloc
+                .free
+                .range(..=p)
+                .next_back()
+                .is_some_and(|(&s, &n)| p < s + n);
+            let unused = free || p >= alloc.next_page();
+            assert_eq!(unused, !covers(&used, p) && !covers(&held, p), "page {p}");
+        }
+        alloc.reclaim(txn).unwrap();
+        let mut unused = vec![false; usize::try_from(next).unwrap()];
+        for (start, len) in alloc.unused() {
+            for p in start..start + len {
+                unused[usize::try_from(p).unwrap()] = true;
+            }
+        }
+        for p in FIRST_DATA_PAGE..next {
+            let gone = unused[usize::try_from(p).unwrap()] || p >= alloc.next_page();
+            assert_eq!(gone, !covers(&used, p), "page {p}");
         }
     }
 

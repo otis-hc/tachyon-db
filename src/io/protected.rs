@@ -8,7 +8,8 @@
 //! A read checks the CRC and touches the code only if that fails. The CRC then
 //! checks the repair, since a page damaged past the code's limit can decode
 //! into a wrong one. What can't be repaired is passed up as it is, for the
-//! pager's checks to refuse.
+//! pager's checks to refuse. Damage the CRC doesn't cover, such as to parity,
+//! waits for [`scrub`](Protected::scrub), which seals each page afresh.
 //!
 //! Repaired pages are rewritten where they are, which breaks no promise of
 //! copy-on-write: the bytes are the ones committed, and a crash during the
@@ -25,8 +26,12 @@
 //! [`read_second`](Protected::read_second).
 
 use std::{
+    collections::BTreeSet,
     fmt, io,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{IoBackend, PageWrite, read_retrying};
@@ -34,7 +39,7 @@ use crate::{
     Protection,
     checksum::ISO_HDLC,
     ecc::{self, CODEWORD, MESSAGE},
-    num::{to_u64, usize_from},
+    num::{lock, to_u64, usize_from},
     pager::meta::{FIRST_DATA_PAGE, Header},
 };
 
@@ -96,6 +101,10 @@ pub(crate) struct Protected {
     page_size: usize,
     payload: usize,
     repaired: AtomicU64,
+    /// Mirrored pages whose first copy a check refused for the second, and
+    /// which no write has replaced since: both may look sound, and only the
+    /// second is right.
+    stale: Mutex<BTreeSet<u64>>,
 }
 
 impl fmt::Debug for Protected {
@@ -123,6 +132,7 @@ impl Protected {
             page_size: usize_from(header.page_size),
             payload: payload(header),
             repaired: AtomicU64::new(0),
+            stale: Mutex::default(),
         }
     }
 
@@ -294,16 +304,30 @@ impl Protected {
 
     /// Best effort: the page was read, so a failure here loses nothing yet.
     fn write_back(&self, offset: u64, block: &[u8]) {
+        drop(self.repair(offset, block));
+    }
+
+    fn repair(&self, offset: u64, block: &[u8]) -> io::Result<()> {
         self.repaired.fetch_add(1, Ordering::Relaxed);
-        drop(self.backend.write_batch(vec![PageWrite {
+        self.backend.write_batch(vec![PageWrite {
             offset,
             data: block.to_vec(),
-        }]));
+        }])
+    }
+
+    fn is_stale(&self, page: u64) -> bool {
+        lock(&self.stale).contains(&page)
     }
 
     fn read_page(&self, page: u64, block: &mut [u8]) -> io::Result<()> {
         let placed = self.place(page);
         let offset = self.offset_of(placed)?;
+        if self.is_stale(page) {
+            let copy = self.offset_of(placed | COPY_BIT)?;
+            if matches!(self.read_copy(page, copy, block), Ok(true)) {
+                return Ok(());
+            }
+        }
         let first = self.read_copy(page, offset, block);
         if matches!(first, Ok(true)) || self.header.protection != Protection::Mirror {
             return first.map(drop);
@@ -336,8 +360,10 @@ impl Protected {
         Ok(true)
     }
 
-    /// Best effort: replaces first copies with the second ones, which the
-    /// caller has found to be the right ones.
+    /// Replaces first copies with the second ones, which the caller has
+    /// found to be the right ones. A first copy that fails to be replaced is
+    /// remembered as stale, so neither reads nor [`scrub`](Self::scrub) take
+    /// it for the right one.
     pub(crate) fn promote_second(&self, offset: u64, len: usize) -> io::Result<()> {
         let first = self.page_at(offset)?;
         let (mut held, mut block) = (vec![0; self.page_size], vec![0; self.page_size]);
@@ -345,38 +371,81 @@ impl Protected {
             let placed = self.place(page);
             let (at, copy) = (self.offset_of(placed)?, self.offset_of(placed | COPY_BIT)?);
             let good = self.read_copy(page, copy, &mut block)?;
+            if !good {
+                continue;
+            }
             let first_held = self.backend.read_at(at, &mut held).is_ok();
-            if good && !(first_held && held == block) {
-                self.write_back(at, &block);
+            let promoted = first_held && held == block || self.repair(at, &block).is_ok();
+            if promoted {
+                lock(&self.stale).remove(&page);
+            } else {
+                lock(&self.stale).insert(page);
             }
         }
         Ok(())
     }
 
-    /// Reads both copies of the `(start, pages)` runs and has each good one
-    /// replace a bad one. Data pages have just passed the pager's checks by
-    /// their first copies, so those win if both look good.
+    /// Reads every copy of the `(start, pages)` runs and rewrites each that
+    /// isn't as sealed. Damage past the CRC, such as to parity, is only found
+    /// this way, as reads don't look at the code while the CRC passes.
+    ///
+    /// Under [`Protection::Mirror`] a good copy replaces a bad one. Data pages
+    /// have just passed the pager's checks, which put the right copy first,
+    /// so those win if both look good, unless that failed and left the first
+    /// stale.
     pub(crate) fn scrub(&self, runs: &[(u64, u64)]) -> io::Result<()> {
-        if self.header.protection != Protection::Mirror {
+        if self.header.protection == Protection::None {
             return Ok(());
         }
+        let mirrored = self.header.protection == Protection::Mirror;
         let (mut first, mut second) = (vec![0; self.page_size], vec![0; self.page_size]);
         for &(start, pages) in runs {
             for page in (start..start.saturating_add(pages)).filter(|&page| page != 0) {
                 let placed = self.place(page);
-                let (at, copy) = (self.offset_of(placed)?, self.offset_of(placed | COPY_BIT)?);
+                let at = self.offset_of(placed)?;
                 let first_good = matches!(self.read_copy(page, at, &mut first), Ok(true));
+                let first_sealed = first_good.then(|| self.sealed(page, &first));
+                if !mirrored {
+                    if let Some(sealed) = first_sealed.filter(|sealed| *sealed != first) {
+                        self.write_back(at, &sealed);
+                    }
+                    continue;
+                }
+                let copy = self.offset_of(placed | COPY_BIT)?;
                 let second_good = matches!(self.read_copy(page, copy, &mut second), Ok(true));
-                if first_good && !second_good {
-                    self.write_back(copy, &first);
-                } else if second_good && !first_good {
-                    self.write_back(at, &second);
-                } else if first_good && first != second && page >= FIRST_DATA_PAGE {
-                    self.write_back(copy, &first);
+                let second_sealed = second_good.then(|| self.sealed(page, &second));
+                let stale = self.is_stale(page);
+                let (want_first, want_second) = match (first_sealed, second_sealed) {
+                    (Some(f), Some(s)) if page < FIRST_DATA_PAGE => (f, s),
+                    (Some(_), Some(s)) if stale => (s.clone(), s),
+                    (Some(_), None) if stale => continue,
+                    (Some(f), _) => (f.clone(), f),
+                    (None, Some(s)) => (s.clone(), s),
+                    (None, None) => continue,
+                };
+                if want_first != first {
+                    let repaired = self.repair(at, &want_first).is_ok();
+                    if repaired && stale {
+                        lock(&self.stale).remove(&page);
+                    }
+                }
+                if want_second != second {
+                    self.write_back(copy, &want_second);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The page holding the payload of `block`, sealed afresh.
+    fn sealed(&self, page: u64, block: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.page_size);
+        self.seal(
+            page,
+            block.get(..self.payload).unwrap_or_default(),
+            &mut out,
+        );
+        out
     }
 
     /// Writes every copy of the `(start, pages)` runs back as it's stored, a
@@ -459,6 +528,7 @@ impl IoBackend for Protected {
             return self.backend.write_batch(writes);
         }
         let mut sealed = Vec::with_capacity(writes.len());
+        let mut written = Vec::new();
         for write in writes {
             let first = self.page_at(write.offset)?;
             let count = write.data.len().div_ceil(self.payload);
@@ -470,6 +540,7 @@ impl IoBackend for Protected {
                 self.seal(page, payload, &mut data);
             }
             if self.header.protection == Protection::Mirror {
+                written.push((first, to_u64(count)));
                 for (page, block) in (first..).zip(data.chunks(self.page_size)) {
                     let placed = self.place(page);
                     for at in [placed, placed | COPY_BIT] {
@@ -486,7 +557,13 @@ impl IoBackend for Protected {
                 });
             }
         }
-        self.backend.write_batch(sealed)
+        self.backend.write_batch(sealed)?;
+        lock(&self.stale).retain(|page| {
+            !written
+                .iter()
+                .any(|&(first, count)| (first..first.saturating_add(count)).contains(page))
+        });
+        Ok(())
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -547,7 +624,8 @@ mod tests {
     }
 
     /// Up to the code's limit in every column, anywhere in the page, or a
-    /// burst, and the repair reaches the disk.
+    /// burst, and the repair reaches the disk. Damage to parity alone only a
+    /// scrub finds.
     #[test]
     fn repairs_flips_and_bursts_and_heals_the_disk() {
         let (memory, io) = protected(Protection::Ecc);
@@ -571,8 +649,21 @@ mod tests {
 
         let mut burst = [0; 240];
         rand::fill(&mut burst[..]);
-        damage(&memory, 4096 + rand::random_range(0..3800), &burst);
+        // Starting in the payload: damage to parity alone passes the CRC, so
+        // nothing reads it until the payload is damaged too.
+        damage(&memory, 4096 + rand::random_range(0..io.payload()), &burst);
         assert_eq!(read(&io), data);
+        assert_eq!(memory.to_bytes(), healthy);
+
+        let past_crc = io.payload() + CRC_LEN;
+        damage(
+            &memory,
+            4096 + rand::random_range(past_crc..=4096 - burst.len()),
+            &burst,
+        );
+        assert_eq!(read(&io), data);
+        assert_ne!(memory.to_bytes(), healthy);
+        io.scrub(&[(1, 1)]).unwrap();
         assert_eq!(memory.to_bytes(), healthy);
     }
 
@@ -623,10 +714,93 @@ mod tests {
         assert_eq!(io.repaired(), 1);
     }
 
+    /// [`Memory`] whose writes fail while `failing`.
+    #[derive(Clone, Debug, Default)]
+    struct Unwritable {
+        memory: Memory,
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl IoBackend for Unwritable {
+        fn size(&self) -> io::Result<u64> {
+            self.memory.size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.memory.read_at(offset, buf)
+        }
+
+        fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+            if self.failing.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.memory.write_batch(writes)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "unwritable"
+        }
+    }
+
+    /// Both copies sound, the first a generation behind: once the pager has
+    /// taken the second, a promotion that fails must not let reads or a
+    /// scrub take the first for the right one.
+    #[test]
+    fn a_failed_promotion_never_lets_the_stale_copy_win() {
+        let disk = Unwritable::default();
+        let header = Header {
+            page_size: 4096,
+            protection: Protection::Mirror,
+        };
+        let io = Protected::new(Box::new(disk.clone()), header, Vec::new());
+        let page = FIRST_DATA_PAGE;
+        let at = page * to_u64(io.payload());
+        let block = |copy: u64| {
+            let offset = io.offset_of(io.place(page) | copy).unwrap();
+            usize::try_from(offset).unwrap()..usize::try_from(offset).unwrap() + 4096
+        };
+        let write = || {
+            let mut data = vec![0; io.payload()];
+            rand::fill(&mut data[..]);
+            let write = PageWrite {
+                offset: at,
+                data: data.clone(),
+            };
+            io.write_batch(vec![write]).unwrap();
+            data
+        };
+        let read = || {
+            let mut out = vec![0; io.payload()];
+            io.read_at(at, &mut out).unwrap();
+            out
+        };
+        let old = write();
+        let stale = disk.memory.to_bytes()[block(0)].to_vec();
+        let new = write();
+        damage(&disk.memory, block(0).start, &stale);
+        assert_eq!(read(), old);
+        let mut second = vec![0; io.payload()];
+        assert!(io.read_second(at, &mut second).unwrap());
+        assert_eq!(second, new);
+
+        disk.failing.store(true, Ordering::Relaxed);
+        io.promote_second(at, io.payload()).unwrap();
+        disk.failing.store(false, Ordering::Relaxed);
+        assert_eq!(read(), new);
+        io.scrub(&[(page, 1)]).unwrap();
+        let image = disk.memory.to_bytes();
+        assert_eq!(image[block(0)], image[block(COPY_BIT)]);
+        assert_eq!(read(), new);
+    }
+
     #[test]
     fn places_copies_apart_without_overlap() {
         let (_, io) = protected(Protection::Mirror);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for page in 0..4 * GROUP_PAGES {
             assert!(seen.insert(io.place(page)));
             assert!(seen.insert(io.place(page) | COPY_BIT));

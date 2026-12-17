@@ -20,7 +20,7 @@ use crate::{
     Error, Result,
     bytes::{Put, Reader},
     checksum::CRC32C,
-    crypto::{PageKey, TAG_LEN, Wiped},
+    crypto::{PageKey, TAG_LEN, Wiped, wipe},
     io::{IoBackend, PageWrite},
     num::{add, lock, to_u64, to_usize},
 };
@@ -34,8 +34,10 @@ const SPILL: usize = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
     /// Whole pages, as a page's first change after a checkpoint and every
-    /// structural change log them, at once; `fresh` were free before.
+    /// structural change log them, at once; `fresh` were free before. `xid`
+    /// is the transaction whose change they carry, or 0 for none.
     Image {
+        xid: u64,
         fresh: Vec<u64>,
         pages: Vec<(u64, Vec<u8>)>,
     },
@@ -71,9 +73,14 @@ pub(crate) enum Record {
     Untree {
         root: u64,
     },
+    /// The log was durable up to `upto` when this was appended.
+    Synced {
+        upto: u64,
+    },
 }
 
-const IMAGE: u8 = 1;
+/// An image without its `xid`, as 0.3.0 logged it.
+const IMAGE_V0: u8 = 1;
 const SET: u8 = 2;
 const COMMIT: u8 = 3;
 const ABORT: u8 = 4;
@@ -81,16 +88,38 @@ const ALLOC: u8 = 5;
 const FREE: u8 = 6;
 const TREE: u8 = 7;
 const UNTREE: u8 = 8;
+const SYNCED: u8 = 9;
+const IMAGE: u8 = 10;
 
 const fn corrupt() -> Error {
     Error::Corruption("malformed log record")
 }
 
 impl Record {
+    /// Bytes [`encode`](Self::encode) appends.
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Image { fresh, pages, .. } => pages.iter().fold(
+                17_usize.saturating_add(fresh.len().saturating_mul(8)),
+                |sum, (_, node)| sum.saturating_add(12).saturating_add(node.len()),
+            ),
+            Self::Set { key, value, .. } => 19_usize
+                .saturating_add(key.len())
+                .saturating_add(value.len()),
+            Self::Commit { .. }
+            | Self::Abort { .. }
+            | Self::Untree { .. }
+            | Self::Synced { .. } => 9,
+            Self::Free { .. } | Self::Tree { .. } => 17,
+            Self::Alloc { .. } => 25,
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Image { fresh, pages } => {
+            Self::Image { xid, fresh, pages } => {
                 out.put_u8(IMAGE);
+                out.put_u64(*xid);
                 out.put_u32(u32::try_from(fresh.len()).map_err(|_| corrupt())?);
                 for page in fresh {
                     out.put_u64(*page);
@@ -142,14 +171,20 @@ impl Record {
                 out.put_u8(UNTREE);
                 out.put_u64(*root);
             }
+            Self::Synced { upto } => {
+                out.put_u8(SYNCED);
+                out.put_u64(*upto);
+            }
         }
         Ok(())
     }
 
     fn decode(body: &[u8]) -> Result<Self> {
         let mut r = Reader::new(body);
-        let record = match r.u8()? {
-            IMAGE => Self::Image {
+        let tag = r.u8()?;
+        let record = match tag {
+            IMAGE | IMAGE_V0 => Self::Image {
+                xid: if tag == IMAGE { r.u64()? } else { 0 },
                 fresh: (0..r.u32()?).map(|_| r.u64()).collect::<Result<_>>()?,
                 pages: (0..r.u32()?)
                     .map(|_| {
@@ -181,6 +216,7 @@ impl Record {
                 root: r.u64()?,
             },
             UNTREE => Self::Untree { root: r.u64()? },
+            SYNCED => Self::Synced { upto: r.u64()? },
             _ => return Err(corrupt()),
         };
         if !r.is_empty() {
@@ -210,42 +246,56 @@ impl Seal {
         crc.finalize()
     }
 
+    /// Appends `record` framed. The body is encoded in place, into room
+    /// reserved for it, so no reallocation leaves plaintext behind; on an
+    /// error `out` may hold part of it, which the caller cuts and wipes.
     fn frame(&self, lsn: u64, record: &Record, out: &mut Vec<u8>) -> Result<()> {
-        let mut body = Wiped(Vec::new());
-        record.encode(&mut body.0)?;
-        let len = u32::try_from(body.0.len()).map_err(|_| corrupt())?;
+        let start = out.len();
+        out.reserve(FRAME.saturating_add(record.encoded_len()));
+        out.resize(start.saturating_add(FRAME), 0);
+        record.encode(out)?;
+        debug_assert_eq!(
+            out.len().saturating_sub(start),
+            FRAME.saturating_add(record.encoded_len())
+        );
+        let (head, body) = out
+            .get_mut(start..)
+            .ok_or_else(corrupt)?
+            .split_at_mut(FRAME);
+        let len = u32::try_from(body.len()).map_err(|_| corrupt())?;
         let check = if let Some(key) = &self.key {
-            key.seal(lsn, &mut body.0)?
+            key.seal(lsn, body)?
         } else {
             let mut check = [0; CHECK_LEN];
-            let crc = self.crc(lsn, len, &body.0).to_le_bytes();
+            let crc = self.crc(lsn, len, body).to_le_bytes();
             check
                 .get_mut(..4)
                 .ok_or_else(corrupt)?
                 .copy_from_slice(&crc);
             check
         };
-        out.put_u32(len);
-        out.extend_from_slice(&check);
-        out.extend_from_slice(&body.0);
+        let (len_out, check_out) = head.split_at_mut(4);
+        len_out.copy_from_slice(&len.to_le_bytes());
+        check_out.copy_from_slice(&check);
         Ok(())
     }
 
     /// The record at the start of `bytes` and its framed length, if it's
-    /// whole and passes its check.
-    fn unframe(&self, lsn: u64, bytes: &[u8]) -> Option<(Record, usize)> {
-        let mut r = Reader::new(bytes);
-        let len = r.u32().ok()?;
-        let check: [u8; CHECK_LEN] = r.take(CHECK_LEN).ok()?.try_into().ok()?;
-        let mut body = Wiped(r.take(usize::try_from(len).ok()?).ok()?.to_vec());
+    /// whole and passes its check. A sealed body is opened in place.
+    fn unframe(&self, lsn: u64, bytes: &mut [u8]) -> Option<(Record, usize)> {
+        let (head, rest) = bytes.split_at_mut_checked(FRAME)?;
+        let (len, check) = head.split_at(4);
+        let len = u32::from_le_bytes(len.try_into().ok()?);
+        let check: [u8; CHECK_LEN] = check.try_into().ok()?;
+        let body = rest.get_mut(..usize::try_from(len).ok()?)?;
         if let Some(key) = &self.key {
-            key.open(lsn, &check, &mut body.0).ok()?;
+            key.open(lsn, &check, body).ok()?;
         } else {
-            let crc = self.crc(lsn, len, &body.0).to_le_bytes();
+            let crc = self.crc(lsn, len, body).to_le_bytes();
             (check.get(..4)? == crc.as_slice()).then_some(())?;
         }
-        let record = Record::decode(&body.0).ok()?;
-        Some((record, FRAME.checked_add(body.0.len())?))
+        let record = Record::decode(body).ok()?;
+        Some((record, FRAME.checked_add(body.len())?))
     }
 }
 
@@ -298,9 +348,18 @@ impl Wal {
         let (end, out, spill) = {
             let mut tail = lock(&self.tail);
             let (records, out) = f(tail.epoch)?;
-            for record in &records {
+            let mark = tail.buf.len();
+            let framed = records.iter().try_for_each(|record| {
                 let lsn = add(tail.start, to_u64(tail.buf.len()))?;
-                self.seal.frame(lsn, record, &mut tail.buf)?;
+                self.seal.frame(lsn, record, &mut tail.buf)
+            });
+            if let Err(e) = framed {
+                // `f` changed memory past what the log holds: nothing may be
+                // logged or checkpointed after this.
+                self.failed.store(true, Ordering::Release);
+                wipe(tail.buf.get_mut(mark..).unwrap_or_default());
+                tail.buf.truncate(mark);
+                return Err(e);
             }
             let end = add(tail.start, to_u64(tail.buf.len()))?;
             (end, out, tail.buf.len() >= SPILL)
@@ -318,6 +377,11 @@ impl Wal {
         tail.epoch = tail.epoch.wrapping_add(1);
         let redo = tail.start.saturating_add(to_u64(tail.buf.len()));
         (tail.epoch, redo, f())
+    }
+
+    /// Where the log is known durable up to.
+    pub(crate) fn synced(&self) -> u64 {
+        self.synced.load(Ordering::Acquire)
     }
 
     pub(crate) fn end(&self) -> u64 {
@@ -389,17 +453,69 @@ fn failed() -> Error {
 
 /// The records from `from` to the end of the log, with their LSNs, and where
 /// the log ends.
+///
+/// The log ends at the first record that fails its check, which a crash
+/// leaves where the log wasn't durable. Records past it saying the log was
+/// durable beyond it make it damage instead, which fails the scan.
 pub(crate) fn scan(io: &SegIo, seal: &Seal, from: u64) -> Result<(Vec<(u64, Record)>, u64)> {
-    let bytes = Wiped(io.read_from(from)?);
-    let (mut records, mut at) = (Vec::new(), 0_usize);
-    while let Some((record, len)) = bytes.0.get(at..).and_then(|rest| {
+    let mut bytes = Wiped(io.read_from(from)?);
+    let (records, at) = read_frames(seal, &mut bytes, from, 0);
+    let end = add(from, to_u64(at))?;
+    // Only found if the bad record's length survived.
+    let next = bytes
+        .get(at..at.saturating_add(4))
+        .and_then(|len| Some(u32::from_le_bytes(len.try_into().ok()?)))
+        .and_then(|len| {
+            at.checked_add(FRAME)?
+                .checked_add(to_usize(len.into()).ok()?)
+        });
+    if let Some(next) = next.filter(|&next| next < bytes.len()) {
+        let (past, _) = read_frames(seal, &mut bytes, from, next);
+        let durable = past
+            .iter()
+            .any(|(_, r)| matches!(r, Record::Synced { upto } if *upto > end));
+        if durable {
+            return Err(Error::Corruption("the log is damaged where it was durable"));
+        }
+    }
+    Ok((records, end))
+}
+
+/// Makes the log from `from` to `end` durable as it reads now, before
+/// recovery builds on it. It's written again first: what a crashed process
+/// wrote reads back from the kernel's cache even if it never reached the
+/// disk, and after a sync that failed it's marked clean, so a sync alone
+/// wouldn't write it.
+pub(crate) fn settle(io: &SegIo, from: u64, end: u64) -> Result<()> {
+    let mut bytes = io.read_from(from)?;
+    bytes.truncate(to_usize(end.saturating_sub(from))?);
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    io.write_batch(vec![PageWrite {
+        offset: from,
+        data: bytes,
+    }])?;
+    Ok(io.sync()?)
+}
+
+/// The records framed from offset `at` of `bytes`, which start at LSN `from`,
+/// and the offset of the first that fails its check.
+fn read_frames(
+    seal: &Seal,
+    bytes: &mut [u8],
+    from: u64,
+    mut at: usize,
+) -> (Vec<(u64, Record)>, usize) {
+    let mut records = Vec::new();
+    while let Some((lsn, (record, len))) = bytes.get_mut(at..).and_then(|rest| {
         let lsn = from.checked_add(to_u64(at))?;
-        seal.unframe(lsn, rest)
+        Some((lsn, seal.unframe(lsn, rest)?))
     }) {
-        records.push((add(from, to_u64(at))?, record));
+        records.push((lsn, record));
         at = at.saturating_add(len);
     }
-    Ok((records, add(from, to_u64(at))?))
+    (records, at)
 }
 
 #[cfg(test)]
@@ -416,6 +532,7 @@ mod tests {
     fn random_record() -> Record {
         match rand::random_range(0..3) {
             0 => Record::Image {
+                xid: rand::random(),
                 fresh: vec![rand::random()],
                 pages: vec![(rand::random(), bytes(300)), (rand::random(), bytes(9))],
             },
@@ -452,5 +569,43 @@ mod tests {
         assert!(found.len() >= synced.len());
         assert_eq!(found, records[..found.len()]);
         assert_eq!(scan(&io, &Seal::new(8, None), 0).unwrap().0, []);
+    }
+
+    /// Damage past the last durable point reads as a crash's torn end, and
+    /// damage before it, which a later record vouches for, fails the scan.
+    #[test]
+    fn damage_where_the_log_was_durable_fails_the_scan() {
+        let dir = MemoryDir::new();
+        let io = SegIo::new(Arc::new(dir.clone()), "wal", 512);
+        let seal = Seal::new(7, None);
+        let wal = Wal::new(
+            SegIo::new(Arc::new(dir), "wal", 512),
+            Seal::new(7, None),
+            0,
+            1,
+        );
+        let durable: Vec<Record> = (0..20).map(|_| random_record()).collect();
+        let (lsn, ()) = wal.append(|_| Ok((durable.clone(), ()))).unwrap();
+        wal.sync(lsn).unwrap();
+        let claim = Record::Synced { upto: wal.synced() };
+        let (end, ()) = wal
+            .append(|_| Ok((vec![claim, random_record()], ())))
+            .unwrap();
+        wal.sync(end).unwrap();
+        let flip = |at: u64| {
+            let byte = io.read_from(at).unwrap()[0];
+            io.write_batch(vec![PageWrite {
+                offset: at,
+                data: vec![byte ^ 1],
+            }])
+            .unwrap();
+        };
+
+        flip(end - 1);
+        let (found, _) = scan(&io, &seal, 0).unwrap();
+        assert_eq!(found.len(), durable.len() + 1);
+
+        flip(to_u64(FRAME));
+        assert!(matches!(scan(&io, &seal, 0), Err(Error::Corruption(_))));
     }
 }

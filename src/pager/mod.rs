@@ -170,17 +170,17 @@ impl Pager {
     }
 
     pub(crate) fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
-        if let Some(node) = self.cache.get(ptr.page, ptr.check) {
+        if let Some(node) = self.cache.get(ptr) {
             return Ok(node);
         }
         let node = Arc::new(Node::decode(self.read_checked(ptr)?)?);
-        self.cache.insert(ptr.page, ptr.check, Arc::clone(&node));
+        self.cache.insert(ptr, Arc::clone(&node));
         Ok(node)
     }
 
     /// Caches a node this process just wrote.
     pub(crate) fn cache(&self, ptr: &NodePtr, node: Arc<Node>) {
-        self.cache.insert(ptr.page, ptr.check, node);
+        self.cache.insert(ptr, node);
     }
 
     pub(crate) fn write(&self, writes: Vec<PageWrite>) -> Result<()> {

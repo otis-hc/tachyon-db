@@ -17,7 +17,7 @@
 use crate::{
     Error, Result,
     bytes::{Put, Reader, varint_len},
-    crypto::Wiped,
+    crypto::{self, Wiped},
     num::{overflow, usize_from},
     pager::NodePtr,
 };
@@ -290,6 +290,16 @@ struct Slot {
     /// [`head`] of the key, so searching rarely touches the arena.
     head: u64,
 }
+
+crypto::plain!(
+    Slot,
+    Slot {
+        off: 0,
+        klen: 0,
+        vlen: 0,
+        head: 0
+    }
+);
 
 /// The first eight key bytes as a number, zero-padded: heads that differ
 /// order their keys, equal ones need the full comparison.

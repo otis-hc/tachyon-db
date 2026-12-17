@@ -64,7 +64,7 @@ impl Store {
     /// Creates an empty tree for `xid` and returns its root.
     pub(crate) fn create_tree(&self, xid: u64) -> Result<u64> {
         let mut root = 0;
-        self.restructure(&mut [], |space| {
+        self.restructure(&mut [], xid, |space| {
             root = space.take(1)?;
             space.trees.insert(root, xid);
             let leaf = Node::Leaf(Entries::default());
@@ -188,12 +188,12 @@ impl Store {
                     key: key.to_vec(),
                     value: chain,
                 };
-                self.log_leaf(page, &mut data, node, change)?;
+                self.log_leaf(page, &mut data, node, xid, change)?;
                 drop(data);
                 return Ok(out);
             }
         }
-        self.split(root, key, status, f)
+        self.split(root, key, xid, status, f)
     }
 
     /// [`modify`](Self::modify) of a full leaf: prunes it, then splits it
@@ -202,6 +202,7 @@ impl Store {
         &self,
         root: u64,
         key: &[u8],
+        xid: u64,
         status: &Status,
         mut f: impl FnMut(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T)>,
     ) -> Result<T> {
@@ -246,7 +247,7 @@ impl Store {
             .map(|(p, d)| (*p, Arc::clone(&d.node)))
             .collect();
         let leaf_page = held.last().map_or(root, |(p, _)| *p);
-        self.restructure(&mut held, |space| {
+        self.restructure(&mut held, xid, |space| {
             let mut nodes = Vec::new();
             let mut records = Vec::new();
             for (start, pages) in dead {
@@ -318,7 +319,7 @@ impl Store {
             let Some((pruned, dead)) = changed else {
                 continue;
             };
-            self.restructure(&mut held, |space| {
+            self.restructure(&mut held, 0, |space| {
                 let mut records = Vec::new();
                 for (start, pages) in dead {
                     space.give(start, pages)?;

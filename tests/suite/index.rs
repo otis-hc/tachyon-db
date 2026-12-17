@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use tachyon_db::{Db, Error, Index, IndexedDef, Options, TableDef, record};
+use tachyon_db::{
+    AsValue, Db, Error, Index, IndexedDef, Options, TableDef, Value, WriteTxn, record,
+};
 
 record! {
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +21,17 @@ const BY_NAME: Index<Row, String> = Index::new("by_name", |row| row.name.clone()
 const BY_LABEL: Index<Row, u8> = Index::multi("by_label", |row| row.labels.clone());
 const ROWS: IndexedDef<u64, Row> =
     IndexedDef::new(TableDef::new("rows"), &[&BY_AUTHOR, &BY_NAME, &BY_LABEL]);
+
+/// A row whose encoding indexes the table it's inserted into.
+struct Indexing<'t>(&'t WriteTxn, Row);
+
+impl AsValue<Row> for Indexing<'_> {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        const FRESH: IndexedDef<u64, Row> = IndexedDef::new(TableDef::new("fresh"), &[&BY_AUTHOR]);
+        drop(self.0.indexed(FRESH));
+        self.1.encode(out);
+    }
+}
 
 fn random_row() -> Row {
     let name_len = rand::random_range(0..3);
@@ -206,4 +219,65 @@ fn indexes_follow_their_declaration() {
     })
     .unwrap();
     db.check_integrity().unwrap();
+}
+
+/// A handle opened before another changed the table's indexes can't change
+/// it, an extractor panicking part-way through a build fails the
+/// transaction, and `check` catches an index another extractor filled.
+#[test]
+fn indexes_stay_whole() {
+    const PLAIN: TableDef<u64, Row> = TableDef::new("rows");
+    const ONLY_NAME: IndexedDef<u64, Row> = IndexedDef::new(PLAIN, &[&BY_NAME]);
+    const PANICKY: Index<Row, u8> = Index::new("panicky", |row| {
+        assert_ne!(row.name, "panic", "extractor panicked");
+        row.author
+    });
+    const UPPER: Index<Row, String> = Index::new("by_name", |row| row.name.to_uppercase());
+    let db = Db::in_memory(Options::default()).unwrap();
+    db.write(|tx| tx.open(PLAIN)?.extend((0..300).map(|k| (k, random_row()))))
+        .unwrap();
+
+    db.write(|tx| {
+        let mut stale = tx.indexed(ONLY_NAME)?;
+        drop(tx.indexed(ROWS)?);
+        let row = random_row();
+        assert!(matches!(stale.insert(0, &row), Err(Error::TableIndexed(_))));
+        tx.indexed(ROWS)?.insert(0, &row).map(drop)
+    })
+    .unwrap();
+    db.begin_read().indexed(ROWS).unwrap().check().unwrap();
+
+    let tx = db.begin_write().unwrap();
+    let panics = Row {
+        name: "panic".into(),
+        ..random_row()
+    };
+    tx.indexed(ROWS).unwrap().insert(u64::MAX, &panics).unwrap();
+    let build = || tx.indexed(IndexedDef::new(PLAIN, &[&PANICKY])).map(drop);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).is_err());
+    assert!(matches!(tx.commit(), Err(Error::TransactionFailed)));
+
+    let lower = Row {
+        name: "a".into(),
+        ..random_row()
+    };
+    // A fresh key: replacing a row already named "a" would leave its entry right.
+    db.write(|tx| {
+        tx.indexed(IndexedDef::new(PLAIN, &[&UPPER]))?
+            .insert(u64::MAX, &lower)
+            .map(drop)
+    })
+    .unwrap();
+    assert!(matches!(
+        db.begin_read().indexed(ONLY_NAME).unwrap().check(),
+        Err(Error::Corruption(_))
+    ));
+
+    let tx = db.begin_write().unwrap();
+    let mut fresh = tx.open(TableDef::<u64, Row>::new("fresh")).unwrap();
+    let indexing = Indexing(&tx, random_row());
+    assert!(matches!(
+        fresh.insert(0, indexing),
+        Err(Error::TableIndexed(_))
+    ));
 }

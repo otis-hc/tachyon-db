@@ -117,7 +117,9 @@ impl Db {
     /// # Errors
     /// Fails as [`backup`](Self::backup) does, and with
     /// [`io::ErrorKind::AlreadyExists`] if `path` exists: a backup never
-    /// replaces a file, which might be the live database.
+    /// replaces a file, which might be the live database. The file appears
+    /// through a hard link, the only way to rule that out atomically, so this
+    /// also fails where the file system allows none.
     #[cfg(any(unix, windows))]
     pub fn backup_to(&self, path: impl AsRef<Path>, mode: BackupMode) -> Result<()> {
         write_new_file(path.as_ref(), |mut file| {
@@ -209,7 +211,7 @@ impl Db {
         }
         io.write_spare()?;
         io.sync()?;
-        let (db, _) = Self::with_backend(io.into_inner(), options)?;
+        let db = Self::with_backend(io.into_inner(), options)?;
         db.check_integrity()?;
         Ok(db)
     }
@@ -435,13 +437,11 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Moves `tmp` to `path` unless something has appeared there meanwhile. Only
-/// a hard link can do that atomically, and only where one is allowed, so some
-/// file systems and Android fall back on the check [`write_new_file`] made.
+/// a hard link does that atomically, so where none is allowed this fails: a
+/// rename could replace a file another process created meanwhile, such as a
+/// database it has open.
 #[cfg(any(unix, windows))]
 pub(super) fn publish(tmp: &Path, path: &Path) -> Result<()> {
-    match fs::hard_link(tmp, path) {
-        Ok(()) => Ok(fs::remove_file(tmp)?),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e.into()),
-        Err(_) => Ok(fs::rename(tmp, path)?),
-    }
+    fs::hard_link(tmp, path)?;
+    Ok(fs::remove_file(tmp)?)
 }

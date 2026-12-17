@@ -118,8 +118,9 @@ impl BlobStager {
     /// Flushes what's buffered and hands the value over for attaching.
     ///
     /// # Errors
-    /// Fails if the backend does, if an earlier write failed, or with
-    /// [`Error::StagedBlobInvalid`] if a recovery ended the staging.
+    /// Fails if the backend does, if an earlier write failed, with
+    /// [`Error::StagedBlobInvalid`] if a recovery ended the staging, and with
+    /// [`Error::Poisoned`] while a failed commit awaits recovery.
     pub fn finish(mut self) -> Result<StagedBlob> {
         let written = self.with_writer(|writer, pager, to| writer.finish(pager, to))?;
         Ok(StagedBlob {
@@ -145,6 +146,10 @@ impl BlobStager {
         let gate = read(&db.stage_gate);
         if *gate != *epoch {
             return Err(Error::StagedBlobInvalid);
+        }
+        // Its recovery may hand out pages that readers of lost commits hold.
+        if db.is_poisoned() {
+            return Err(Error::Poisoned);
         }
         let failed = || {
             Error::Io(io::Error::other(

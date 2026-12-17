@@ -33,6 +33,15 @@ macro_rules! ring_like_backend {
 
         struct Prk(hkdf::Prk);
 
+        impl Extracted for Prk {
+            fn key(&self, cipher: Cipher, info: &[&[u8]]) -> Result<Box<dyn PageKey>> {
+                match cipher {
+                    Cipher::Aes256GcmSiv => self.aead(&aead::AES_256_GCM_SIV, info),
+                    Cipher::Aes256CtrHmacSha512 => self.ctr_hmac(info),
+                }
+            }
+        }
+
         struct Aead(aead::LessSafeKey);
 
         struct CtrHmac {

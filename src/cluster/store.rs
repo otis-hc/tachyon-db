@@ -75,6 +75,10 @@ pub(crate) struct Space {
     pub(crate) trees: BTreeMap<u64, u64>,
     /// Transactions with a commit record that are still running.
     pub(crate) committing: BTreeSet<u64>,
+    /// Extents given back so far, and how many of those the log has made
+    /// durable: pages given back are written over only after that.
+    pub(crate) gave: u64,
+    pub(crate) gave_durable: u64,
 }
 
 const fn bad_space() -> Error {
@@ -157,6 +161,7 @@ impl Space {
         for extents in self.owned.values_mut() {
             extents.retain(|&(s, _)| s < start || s >= end);
         }
+        self.gave = self.gave.saturating_add(1);
         Ok(())
     }
 }
@@ -277,13 +282,14 @@ impl Store {
         }
     }
 
-    /// Replaces a leaf's node, logging `change` unless this is the page's
-    /// first change of the epoch, which logs the whole page.
+    /// Replaces a leaf's node, logging `change` by `xid` unless this is the
+    /// page's first change of the epoch, which logs the whole page.
     pub(crate) fn log_leaf(
         &self,
         page: u64,
         data: &mut RwLockWriteGuard<'_, FrameData>,
         node: Node,
+        xid: u64,
         change: Record,
     ) -> Result<()> {
         let page_size = self.page_size();
@@ -292,6 +298,7 @@ impl Store {
                 change
             } else {
                 Record::Image {
+                    xid,
                     fresh: Vec::new(),
                     pages: vec![(page, image(&node, page_size)?)],
                 }
@@ -307,11 +314,12 @@ impl Store {
     /// Logs a change of several pages as one record: `held` are existing
     /// pages under their frames' write locks, and `build` returns the new
     /// nodes, of those and of pages it takes from the space, with any other
-    /// records. Runs under an exclusive tree latch, so no one else holds the
-    /// frames.
+    /// records. `xid` made the change, or 0 if no transaction did. Runs under
+    /// an exclusive tree latch, so no one else holds the frames.
     pub(crate) fn restructure(
         &self,
         held: &mut [(u64, RwLockWriteGuard<'_, FrameData>)],
+        xid: u64,
         build: impl FnOnce(&mut Space) -> Result<(Vec<(u64, Node)>, Vec<Record>)>,
     ) -> Result<()> {
         let page_size = self.page_size();
@@ -337,6 +345,7 @@ impl Store {
             // After `extra`, which frees what `build` gave back before taking.
             let mut records = extra;
             records.push(Record::Image {
+                xid,
                 fresh,
                 pages: images,
             });
@@ -347,8 +356,13 @@ impl Store {
 
     /// Takes `pages` for `xid`'s blob, at `at` if those are free, freed
     /// unless it commits.
+    ///
+    /// Blob pages are written in place, past the log, so pages given back
+    /// are handed out only once the log that gave them back is durable: a
+    /// crash could otherwise restore what held them, such as a version
+    /// pruned for a commit the crash then lost, over the new bytes.
     pub(crate) fn alloc(&self, xid: u64, pages: u64, at: Option<u64>) -> Result<u64> {
-        let (_, start) = self.wal.append(|_| {
+        let (end, (start, gave)) = self.wal.append(|_| {
             let mut space = lock(&self.space);
             let start = match at {
                 Some(at) if space.is_free(at, pages)? => {
@@ -358,9 +372,15 @@ impl Store {
                 _ => space.take(pages)?,
             };
             space.owned.entry(xid).or_default().push((start, pages));
+            let gave = (space.gave > space.gave_durable).then_some(space.gave);
             drop(space);
-            Ok((vec![Record::Alloc { xid, start, pages }], start))
+            Ok((vec![Record::Alloc { xid, start, pages }], (start, gave)))
         })?;
+        if let Some(gave) = gave {
+            self.wal.sync(end)?;
+            let mut space = lock(&self.space);
+            space.gave_durable = space.gave_durable.max(gave);
+        }
         Ok(start)
     }
 
@@ -416,14 +436,20 @@ impl Store {
             space.owned.remove(&xid);
             space.committing.insert(xid);
             drop(space);
-            Ok((vec![Record::Commit { xid }], ()))
+            let synced = Record::Synced {
+                upto: self.wal.synced(),
+            };
+            Ok((vec![synced, Record::Commit { xid }], ()))
         })?;
         Ok(end)
     }
 
+    /// Publishes `xid`'s commit. Under the space lock, so a checkpoint
+    /// sees it running or committed, never neither.
     pub(crate) fn committed(&self, xid: u64) {
+        let mut space = lock(&self.space);
         self.xact.end(xid, false);
-        lock(&self.space).committing.remove(&xid);
+        space.committing.remove(&xid);
     }
 
     /// Logs `xid`'s abort and frees its pages.
@@ -524,8 +550,9 @@ impl Store {
 
     /// The control record as of now, under the log's lock.
     fn control(&self) -> Control {
-        let (next_xid, active, aborted) = self.xact.state();
+        // Taken first: see `committed`.
         let space = lock(&self.space);
+        let (next_xid, active, aborted) = self.xact.state();
         let running = active
             .into_iter()
             .filter(|x| !space.committing.contains(x))
@@ -592,8 +619,10 @@ pub(crate) fn from_image(bytes: &[u8], page_size: usize) -> Result<Node> {
     if bytes.len() > page_size {
         return Err(Error::Corruption("page image larger than a page"));
     }
-    let mut page = Wiped(bytes.to_vec());
-    page.0.resize(page_size, 0);
+    // Sized up front, so growing it leaves no copy behind.
+    let mut page = Wiped(Vec::with_capacity(page_size));
+    page.extend_from_slice(bytes);
+    page.resize(page_size, 0);
     Node::decode(page)
 }
 

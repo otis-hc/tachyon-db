@@ -140,7 +140,8 @@ impl IoBackend for Faulty {
 
 /// Linux after a failed sync: the writes it lost stay readable from the
 /// kernel's cache, marked clean, so no later sync writes them. Unless
-/// `forget_lost`, when they go from the cache too, as some file systems do.
+/// `forget_lost`, when they go from the cache too, as some file systems do;
+/// with `tear_lost` as well, a random part of them reached the disk.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LostOnFailedSync {
     cached: Memory,
@@ -148,6 +149,7 @@ pub(crate) struct LostOnFailedSync {
     unsynced: Arc<Mutex<Vec<PageWrite>>>,
     pub(crate) fail_next_sync: Arc<AtomicBool>,
     pub(crate) forget_lost: Arc<AtomicBool>,
+    pub(crate) tear_lost: Arc<AtomicBool>,
 }
 
 impl LostOnFailedSync {
@@ -184,6 +186,16 @@ impl IoBackend for LostOnFailedSync {
                     offset: 0,
                     data: durable,
                 }])?;
+                if self.tear_lost.load(Relaxed) {
+                    let torn: Vec<PageWrite> =
+                        writes.into_iter().filter(|_| rand::random()).collect();
+                    let copies = torn.iter().map(|w| PageWrite {
+                        offset: w.offset,
+                        data: w.data.clone(),
+                    });
+                    self.durable.write_batch(copies.collect())?;
+                    self.cached.write_batch(torn)?;
+                }
             }
             return Err(eio());
         }

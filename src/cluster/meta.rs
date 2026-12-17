@@ -117,7 +117,7 @@ impl Meta {
         if segments && unfinished(&*io, &options, sealed) {
             return Err(Error::Corruption("meta.tachyon is missing or damaged"));
         }
-        let (db, _) = Db::with_backend(io, options)?;
+        let db = Db::with_backend(io, options)?;
         Ok(Self { db, sealed })
     }
 

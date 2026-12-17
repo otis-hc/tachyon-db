@@ -19,7 +19,9 @@ pub enum Error {
     /// be dropped. The database itself is fine.
     TransactionFailed,
     /// A failed sync lost commits that readers still hold, so writing waits
-    /// until they end. See [`Db::begin_write`](crate::Db::begin_write).
+    /// until they end. See [`Db::begin_write`](crate::Db::begin_write). A
+    /// [`BlobStager`](crate::BlobStager) fails with this from a failed commit
+    /// until a write recovers from it.
     Poisoned,
     /// An encoded key or table name is longer than a quarter of a page.
     KeyTooLarge {
@@ -55,7 +57,9 @@ pub enum Error {
     StagedBlobInvalid,
     /// The table has indexes, so changing it through a plain
     /// [`TableMut`](crate::TableMut) would leave them stale. Change it through
-    /// [`WriteTxn::indexed`](crate::WriteTxn::indexed).
+    /// [`WriteTxn::indexed`](crate::WriteTxn::indexed). An
+    /// [`IndexedMut`](crate::IndexedMut) fails with this too once another
+    /// opening changed the table's indexes; open it again.
     TableIndexed(String),
     /// A table or index name holds a `\0`, which separates them in the
     /// catalog, or an index name is empty or declared twice.
@@ -63,7 +67,8 @@ pub enum Error {
     /// A table with this name already exists.
     TableExists(String),
     /// Under the `cluster` engine, another transaction wrote a row this one
-    /// tried to write, and this one can't see that change. Retry the
+    /// tried to write, or changed a table's indexes or record while this one
+    /// wrote its rows, and this one can't see that change. Retry the
     /// transaction; [`Db::write`](crate::Db::write) does so on its own.
     WriteConflict,
     /// The engine in use can't do this yet; the text says what.

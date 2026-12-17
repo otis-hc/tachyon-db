@@ -238,7 +238,9 @@ Each index is a table of keys only, filed beside its own and hidden from
 `list_tables`. An index added to the declaration is built from the rows already
 there, and one taken out is deleted, so give an index a new name when its
 function changes. Once a table has indexes, plain handles can still read it but
-not change it.
+not change it, and neither can an `IndexedMut` opened before another opening
+added or dropped one. `IndexedTable::check` checks that every index holds
+exactly what the rows call for.
 
 ## Changing tables
 
@@ -432,7 +434,10 @@ vacuum, which drops the row versions no reader can see and frees deleted tables.
 
 Not there yet:
 
-- `Protection` covers the data pages, not the write-ahead log.
+- `Protection` covers the data pages, not the write-ahead log. A damaged log
+  record that a later one shows was durable fails the open with
+  `Error::Corruption` rather than dropping the commits after it, but nothing
+  repairs it.
 - `Db::check_integrity` and `Db::stage` are unsupported.
 - Vacuum runs only from `Db::compact`, and the files never shrink.
 - A row rewritten while a long reader still sees its old versions can fail with
@@ -479,7 +484,8 @@ and far more usually are, as long as no column takes more than 16.
 A repaired page is rewritten in place. `Db::stats` counts these in
 `repaired_pages`, and a count that rises means the disk is failing. Damage is only
 found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
-repairs, everything live, both copies of it under `Mirror`. `Ecc` can't repair a
+repairs, everything live, both copies of it under `Mirror`. It also rewrites a page
+whose parity alone is damaged, which reads don't notice while the data is intact. `Ecc` can't repair a
 page that can't be read at all, which then fails its reads. If it's part of the
 last commit, or both copies of a meta slot are, the open fails with `Error::Io`
 until the read succeeds, rather than give up a commit over what may pass. Pages

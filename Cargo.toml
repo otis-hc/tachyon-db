@@ -1,12 +1,13 @@
 [package]
 name = "tachyon-db"
 description = "Embedded key-value store: one copy-on-write file, or a directory for many writers"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.95"
 license = "0BSD OR Apache-2.0"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
-readme = "README.md"
+repository = "https://tee-git.com/hacer-bark/tachyon-db"
+documentation = "https://docs.rs/tachyon-db"
 keywords = ["database", "embedded", "key-value", "storage"]
 categories = ["database-implementations"]
 include = ["/src", "/tests", "/LICENSE-*", "/README.md"]
@@ -18,9 +19,10 @@ tokio = ["dep:tokio"]
 cluster = []
 # Encryption providers; see `Provider`. Any subset can be enabled.
 glomar = ["dep:glomar"]
-aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys"]
+# Every provider but `glomar`, which has its own, wipes through `zeroize`.
+aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys", "dep:zeroize"]
 # One AWS-LC is linked per build, so this replaces `aws-lc-rs` if both are on.
-fips = ["dep:aws-lc-rs", "aws-lc-rs/fips"]
+fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "dep:zeroize"]
 rustcrypto = [
     "dep:aes",
     "dep:aes-gcm-siv",
@@ -29,6 +31,10 @@ rustcrypto = [
     "dep:hkdf",
     "dep:hmac",
     "dep:sha2",
+    "dep:zeroize",
+    "aes-gcm-siv/zeroize",
+    "hmac/zeroize",
+    "sha2/zeroize",
 ]
 
 [package.metadata.docs.rs]
@@ -39,22 +45,23 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 aes-gcm-siv = { version = "0.12", default-features = false, features = ["aes"], optional = true }
-aws-lc-rs = { version = "1", default-features = false, optional = true }
+aws-lc-rs = { version = "1.20", default-features = false, optional = true }
 crc-turbo-rs = "0.1"
 ctr = { version = "0.10", features = ["zeroize"], optional = true }
 getrandom = { version = "0.4", optional = true }
-glomar = { version = "0.4", optional = true }
+glomar = { version = "0.6", optional = true }
 hkdf = { version = "0.13", optional = true }
 hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 rand = "0.10"
 # Benchmarks only: the engines tachyon-db is compared against.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 redb = "5"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [[bench]]
 name = "read"

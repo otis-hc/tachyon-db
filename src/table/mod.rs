@@ -26,7 +26,7 @@ pub use write::{BlobWriter, TableMut};
 use crate::{
     AsValue, BlobReader, Key, ReadTxn, Result, Value, blob,
     btree::{self, Source},
-    crypto::wipe,
+    crypto::wipe_plaintext,
     pager::NodePtr,
 };
 
@@ -325,7 +325,7 @@ fn with_buf<R>(cell: &'static LocalKey<Cell<Vec<u8>>>, f: impl FnOnce(&mut Vec<u
     impl Drop for Lease {
         fn drop(&mut self) {
             let mut buf = std::mem::take(&mut self.1);
-            wipe(&mut buf);
+            wipe_plaintext(&mut buf);
             if buf.capacity() <= MAX_KEPT {
                 self.0.try_with(|kept| kept.set(buf)).ok();
             }

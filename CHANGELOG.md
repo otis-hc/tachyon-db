@@ -8,7 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-17
+
+### Added
+
+- `IndexedTable::check` checks that each declared index holds exactly the
+  entries the rows call for, which `Db::check_integrity`, knowing no row types,
+  can't.
+- `Db::check_integrity` checks the shape of every tree too: keys ascending
+  within the bounds the branches above set, and every leaf at the same depth,
+  which a tree a bug built wrong can break with every checksum intact.
 
 ### Fixed
 
@@ -30,11 +39,109 @@ compatible.
 - `WriteTxn::rename_table` checks every index's new name before renaming any,
   so one too long for the key limit no longer leaves the indexes before it
   renamed while the table and the rest stay put, which a commit would keep.
+- A cluster handed out pages a vacuum or delete had just given back, and
+  wrote a blob over them, before the log recording that was durable. A crash
+  could then bring back what held them, such as a version pruned for a commit
+  under `Durability::Eventual` that the crash lost, over the blob's bytes, and
+  reading it failed as corrupt. Blobs now take such pages only once the log is
+  synced.
+- A cluster log record that failed to frame after its transaction's change was
+  made in memory could leave the records before it logged alone, and a later
+  checkpoint write the unlogged change. The log now drops the whole append and
+  fails until the database is reopened.
+- Cached nodes are matched on their page's transaction too, not only its
+  checksum, so a reused page whose CRC32C collides with the old one's can't be
+  served from the cache.
+- Under `Protection::Ecc` and `Mirror`, damage to a page's parity alone went
+  unnoticed, as reads only decode a page whose CRC fails, and quietly left it
+  less to repair with. `Db::check_integrity`, and recovery for the pages it
+  checks, now seal each page afresh and rewrite it where the disk differs.
+- Recovering in place after a failed sync checked the newest commit's pages
+  against the node cache, which still held what the disk may have lost, and
+  could build on a commit a reopen can't read. Recovery now reads every page
+  from the disk.
+- A free list that failed to load was rebuilt from the opened commit's trees
+  alone, which freed pages the fallback meta slot, or a reader still open
+  after a failed sync, reached. Pages only those reach now stay pending until
+  they're gone, and a failed read of the free list fails the open instead of
+  rebuilding it.
+- A cluster checkpoint racing a commit's publication could record it as
+  running, and a crash after then rolled the commit back. A commit is now
+  published under the lock the checkpoint reads it under.
+- An `IndexedMut` opened before another opening of the same table added or
+  dropped an index kept changing the table with its old set, which left the
+  new index missing rows. It now fails with `Error::TableIndexed`; open it
+  again.
+- Under the cluster engine, a change to a table beyond its rows ignored
+  concurrent transactions it couldn't see: an index built or a table
+  converted while another transaction wrote rows committed without those
+  rows, and a table renamed or deleted after another transaction built an
+  index left that index behind. Building or dropping an index, upgrading a
+  table's record, converting, renaming and deleting a table now fail with
+  `Error::WriteConflict` against unseen writes or such changes to the table,
+  and those writes against them.
+- A panic in an index's key function, or anywhere else in a change made of
+  several, left the transaction able to commit what was done of it. The
+  transaction now fails, as on an error.
+- Opening a cluster took a damaged log record for the end of the log, which
+  dropped every commit after it. Each commit now logs how far the log was
+  synced, and opening fails as corrupt when a record past the damage says the
+  damaged one was durable. Damage that also hits the record's length still
+  reads as the end of the log.
+- A cluster transaction's first change to a leaf after a checkpoint, logged as
+  a whole page, carried no transaction id. If another commit made it durable
+  and a crash came before the transaction ended, opening took the change for
+  committed. Page images now name their transaction.
+- Opening a cluster replayed log that a killed process wrote but never synced,
+  then wrote pages over what only that log could rebuild before syncing it, so
+  a power loss during that recovery could leave a cluster that fails to open.
+  Opening now writes the log it read again and syncs it first, which also
+  covers writes an earlier failed sync dropped.
+- Recovering in place from a failed commit could fall back past a commit a
+  sync had made durable, if the storage lost it, and go on writing with
+  nothing reporting the loss, its traces overwritten. Writing now fails with
+  `Error::Corruption` and writes nothing, so a reopen rolls back and
+  `Db::recovery` reports it.
+- A `BlobStager` went on taking pages after a failed commit, from the
+  allocator recovery rebuilt, which could hand out pages that a reader of a
+  commit the failed sync lost still reads. Stagers now fail with
+  `Error::Poisoned` until a write recovers.
+- Under `Protection::Mirror`, a first copy the pager refused for the second
+  whose promotion then failed to write looked sound to the next scrub, which
+  wrote it over the only right copy. Such pages are now remembered: reads take
+  the second copy and scrubs keep it.
+- Backups, restores and conversions to a file fell back on a rename where hard
+  links aren't allowed, which replaces a file that appeared at the path
+  meanwhile, such as a database another process has open. They now fail
+  there instead.
+- `TableMut::insert` and `remove` checked that the table had no indexes before
+  encoding the key and value, so an `AsValue` that opened the table through
+  `WriteTxn::indexed` while being encoded could commit a row the new index
+  lacked. The check now comes after encoding.
+- `Db::open` synced the parent directory only when it created the file, so a
+  crash before that sync left a file the next open took for existing, whose
+  directory entry a power loss could still drop. Every open syncs it now.
 
 ### Changed
 
 - The test suite runs in about half the time: fewer rounds where more added
   nothing, and one crash test that another covered is gone.
+- Plaintext buffers are wiped only once the process has opened an encrypted
+  database, so plain ones no longer pay for it. Wiping goes through `glomar`'s
+  own `zeroize` when that feature is on, and otherwise through the `zeroize`
+  crate, now a dependency of `aws-lc-rs`, `fips` and `rustcrypto`.
+- `rustcrypto` turns on the `zeroize` features of `aes-gcm-siv`, `hmac` and
+  `sha2`, so HMAC and HKDF key state and GCM-SIV's per-nonce keys are wiped
+  too.
+- `aws-lc-rs` opens pages in place, without copying each into a new buffer;
+  it now needs `aws-lc-rs` 1.20.
+- Cluster log records are encoded straight into the log's buffer, sized up
+  front, rather than built apart and copied in, and opening decrypts the log
+  in place instead of copying each record out.
+- Each cluster commit logs a 9-byte record of how far the log was synced, and
+  page images carry their transaction's id. 0.3.0 can't read logs holding
+  them: reopen a cluster that crashed with this version once before going
+  back.
 
 ## [0.3.0] - 2026-11-30
 

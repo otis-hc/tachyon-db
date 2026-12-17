@@ -107,7 +107,9 @@ impl Db {
     /// Fails as [`open`](Self::open) and [`copy_to`](Self::copy_to) do, and
     /// with [`std::io::ErrorKind::AlreadyExists`] if `to` exists or a crashed
     /// conversion left its `.converting` copy, which is the caller's to
-    /// remove.
+    /// remove. A file at `to` appears through a hard link, as with
+    /// [`backup_to`](Self::backup_to), so converting to one fails where the
+    /// file system allows none.
     #[cfg(all(feature = "cluster", any(unix, windows)))]
     pub fn convert(
         from: impl AsRef<std::path::Path>,

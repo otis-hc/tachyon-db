@@ -114,6 +114,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         self.txn
     }
 
+    pub(super) const fn index(&self) -> usize {
+        self.index
+    }
+
     pub(super) fn tree(&self) -> Result<Tree<'_>> {
         let (root, generation) = self.txn.table_state(self.index)?;
         Ok(Tree {
@@ -173,16 +177,18 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Fails with [`Error::KeyTooLarge`] for a key over a quarter of a page, or
     /// if the backend does.
     pub fn insert(&mut self, key: impl AsValue<K>, value: impl AsValue<V>) -> Result<bool> {
-        self.check_writable()?;
+        // Checked once encoding, which may reach the transaction, is done.
         with_key(key, |key| {
             self.txn.check_key(key)?;
             if let Some(bytes) = value.encoded().filter(|b| !self.txn.fits_leaf(b)) {
+                self.check_writable()?;
                 let stored = self.txn.store_blob(self.index, bytes)?;
                 return self.txn.put(self.index, key, &stored);
             }
             with_buf(&VALUE_BUF, |inline| {
                 inline.push(blob::INLINE);
                 value.encode_into(inline);
+                self.check_writable()?;
                 let stored = self.txn.store_value(self.index, inline)?;
                 self.txn.put(self.index, key, &stored)
             })
@@ -210,8 +216,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove(&mut self, key: impl AsValue<K>) -> Result<bool> {
-        self.check_writable()?;
-        with_key(key, |key| self.txn.delete(self.index, key))
+        with_key(key, |key| {
+            self.check_writable()?;
+            self.txn.delete(self.index, key)
+        })
     }
 
     /// Removes every entry with a key in `range`, and returns how many there
@@ -423,8 +431,8 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
     /// Fails with [`Error::KeyTooLarge`] for a key over a quarter of a page, and
     /// with [`Error::BlobWriterOpen`] if another writer is open.
     pub fn writer(&mut self, key: impl AsValue<K>) -> Result<BlobWriter<'_>> {
-        self.check_writable()?;
         let key = encode_arg(key);
+        self.check_writable()?;
         self.txn.check_key(&key)?;
         let writer = self.txn.blob_start(self.index)?;
         Ok(BlobWriter {
@@ -446,8 +454,8 @@ impl<K: Key + ?Sized> TableMut<'_, K, [u8]> {
     /// database or lost to a recovery, and with [`Error::BlobWriterOpen`] if a
     /// writer is open. On failure, `blob` is freed.
     pub fn attach(&mut self, key: impl AsValue<K>, blob: StagedBlob) -> Result<bool> {
-        self.check_writable()?;
         let key = encode_arg(key);
+        self.check_writable()?;
         self.txn.check_key(&key)?;
         let stored = self.txn.attach_blob(self.index, blob)?;
         self.txn.put(self.index, &key, &stored)

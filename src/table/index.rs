@@ -17,7 +17,7 @@ use super::{
 use crate::{
     AsValue, Error, Key, KeyPart, ReadTxn, Result, Value, WriteTxn, blob,
     btree::{Entry, Source},
-    crypto::{Wiped, wipe},
+    crypto::wipe_plaintext,
 };
 
 /// Separates a table's name from an index's in the catalog, so table names
@@ -310,6 +310,49 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedTable<'t, K, V> {
             skip::<I>,
         )
     }
+
+    /// Checks that each declared index holds exactly the entries the rows
+    /// call for. [`Db::check_integrity`](crate::Db::check_integrity) checks every table's
+    /// structure, but knows no row types, so it can't tell an index that
+    /// misses a row from one that doesn't.
+    ///
+    /// # Errors
+    /// Fails with [`Error::Corruption`] if an index disagrees with the rows,
+    /// if the backend fails, or if a row doesn't decode as `V`.
+    pub fn check(&self) -> Result<()> {
+        for &index in self.def.indexes {
+            let name = self.def.index_table(index.name());
+            let key_type = IndexedDef::<K, V>::key_type(&index.key_type());
+            let (root, len) = self.txn.open_table(&name, &key_type, &<()>::type_name())?;
+            let mut expected = 0_u64;
+            let mut rows = self.table.iter();
+            while let Some(entry) = rows.next_entry()? {
+                let row = blob::with_value(self.txn.pager(), entry.value(), V::decode)?;
+                let mut parts = Parts::default();
+                index.parts(&row, &mut parts.0);
+                parts.0.sort_unstable();
+                parts.0.dedup_by(|a, b| {
+                    let same = a == b;
+                    if same {
+                        wipe_plaintext(a);
+                    }
+                    same
+                });
+                for part in &mut parts.0 {
+                    part.extend_from_slice(entry.key());
+                    if crate::btree::get(self.txn, root, part)?.is_none() {
+                        return Err(Error::Corruption("an index misses a row"));
+                    }
+                }
+                expected = expected.saturating_add(crate::num::to_u64(parts.0.len()));
+            }
+            // Every entry the rows call for is there, so any more are extra.
+            if self.txn.table_len(root, len)? != expected {
+                return Err(Error::Corruption("an index holds entries no row calls for"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'a, K: Key + ?Sized, V: Value + ?Sized + 'static> Indexes<'a> for IndexedTable<'_, K, V> {
@@ -355,6 +398,8 @@ impl<K: Key + ?Sized, V: Value + ?Sized + 'static> fmt::Debug for IndexedTable<'
 pub struct IndexedMut<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> {
     table: TableMut<'t, K, V>,
     indexes: Vec<OpenIndex<'t, V>>,
+    /// The table's version of its set of indexes this handle keeps.
+    version: u64,
     def: IndexedDef<K, V>,
 }
 
@@ -371,7 +416,7 @@ struct Change {
 /// Index entries hold row data, so they're wiped like any other plaintext.
 impl Drop for Change {
     fn drop(&mut self) {
-        drop(Wiped(std::mem::take(&mut self.key)));
+        wipe_plaintext(&mut self.key);
     }
 }
 
@@ -381,9 +426,7 @@ struct Parts(Vec<Vec<u8>>);
 
 impl Drop for Parts {
     fn drop(&mut self) {
-        self.0
-            .iter_mut()
-            .for_each(|part| drop(Wiped(std::mem::take(part))));
+        self.0.iter_mut().for_each(wipe_plaintext);
     }
 }
 
@@ -409,8 +452,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
         }
         txn.all_or_nothing(|| {
             let declared: Vec<_> = def.indexes.iter().map(|i| index_table(*i).0).collect();
+            let mut altered = false;
             for stale in stored.iter().filter(|name| !declared.contains(name)) {
                 txn.delete_one(stale)?;
+                altered = true;
             }
             let mut indexes = Vec::with_capacity(def.indexes.len());
             for index in def.indexes {
@@ -419,13 +464,15 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
                 let handle = TableMut::keeping_indexes(txn, handle);
                 if !stored.contains(&name) {
                     build(&table, *index, &handle)?;
+                    altered = true;
                 }
                 indexes.push((*index, handle));
             }
-            txn.set_indexed(table_index, !indexes.is_empty())?;
+            let version = txn.set_indexes(table_index, !indexes.is_empty(), altered)?;
             Ok(Self {
                 table,
                 indexes,
+                version,
                 def,
             })
         })
@@ -571,6 +618,9 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
         old: Option<&V::Owned>,
         new: Option<&V::Owned>,
     ) -> Result<Vec<Change>> {
+        self.table
+            .txn()
+            .check_indexes(self.table.index(), self.version)?;
         let entries = |index: &dyn AnyIndex<V>, row: Option<&V::Owned>| {
             let mut parts = Parts::default();
             if let Some(row) = row {
@@ -583,7 +633,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
             parts.0.dedup_by(|a, b| {
                 let same = a == b;
                 if same {
-                    wipe(a);
+                    wipe_plaintext(a);
                 }
                 same
             });

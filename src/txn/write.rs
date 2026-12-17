@@ -114,6 +114,9 @@ pub(super) struct OpenTable {
     pub(super) deleted: bool,
     /// Has indexes, which only an [`IndexedMut`] keeps in step.
     indexed: bool,
+    /// Bumped whenever the set of indexes changes, which makes the
+    /// [`IndexedMut`]s opened before it stale.
+    indexes: u64,
     /// Bumped on every change, so iterators notice changes made through
     /// another handle.
     generation: u64,
@@ -169,15 +172,17 @@ impl TxState {
             changed: true,
             deleted: false,
             indexed: false,
+            indexes: 0,
             generation: 0,
         });
     }
 
-    /// Runs `f`, failing the transaction if it fails part-way.
+    /// Runs `f`, failing the transaction if it fails or panics part-way.
     fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.check_failed()?;
+        self.failed = true;
         let result = f(self);
-        self.failed |= result.is_err();
+        self.failed = result.is_err();
         result
     }
 
@@ -187,6 +192,17 @@ impl TxState {
             return Err(Error::BlobWriterOpen);
         }
         self.guard(f)
+    }
+}
+
+/// Fails the transaction when dropped armed, as it is when unwinding.
+struct FailOnDrop<'a>(Option<&'a WriteTxn>);
+
+impl Drop for FailOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(Ok(mut st)) = self.0.map(WriteTxn::st_mut) {
+            st.failed = true;
+        }
     }
 }
 
@@ -290,6 +306,8 @@ impl WriteTxn {
     /// backend does, or if stored data fails its checks.
     pub fn delete_table(&self, name: &str) -> Result<bool> {
         check_name(name)?;
+        #[cfg(feature = "cluster")]
+        self.alter_named(name)?;
         for index in self.index_tables(name)? {
             self.delete_one(&index)?;
         }
@@ -449,7 +467,7 @@ impl WriteTxn {
     pub fn abort(self) {}
 
     /// Runs `f`, a change made of several, and fails the transaction if `f`
-    /// does, as part of it may have been made.
+    /// fails or panics, as part of it may have been made.
     pub(crate) fn all_or_nothing<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         {
             let st = self.st()?;
@@ -458,9 +476,10 @@ impl WriteTxn {
                 return Err(Error::BlobWriterOpen);
             }
         }
+        let mut failing = FailOnDrop(Some(self));
         let result = f();
-        if result.is_err() {
-            self.st_mut()?.failed = true;
+        if result.is_ok() {
+            failing.0 = None;
         }
         result
     }
@@ -514,13 +533,70 @@ impl WriteTxn {
         btree::remove(pager, ws, catalog, name.as_bytes()).map(drop)
     }
 
-    /// Sets whether the table may change only through an
-    /// [`IndexedMut`].
-    pub(crate) fn set_indexed(&self, index: usize, indexed: bool) -> Result<()> {
+    /// Sets whether the table may change only through an [`IndexedMut`],
+    /// and with `altered` that its set of indexes changed. Returns the
+    /// version of that set an [`IndexedMut`] must hold to change the table.
+    pub(crate) fn set_indexes(&self, index: usize, indexed: bool, altered: bool) -> Result<u64> {
+        #[cfg(feature = "cluster")]
+        if altered {
+            self.alter(index)?;
+        }
         let mut st = self.st_mut()?;
         st.table(index)?;
-        if let Some(table) = st.tables.get_mut(index) {
-            table.indexed = indexed;
+        let table = st
+            .tables
+            .get_mut(index)
+            .ok_or(Error::Corruption("unknown table handle"))?;
+        table.indexed = indexed;
+        if altered {
+            table.indexes = table.indexes.wrapping_add(1);
+        }
+        Ok(table.indexes)
+    }
+
+    /// Fails unless `indexes` is the table's version of its set of indexes,
+    /// so an [`IndexedMut`] opened before another changed it can't skip one.
+    pub(crate) fn check_indexes(&self, index: usize, indexes: u64) -> Result<()> {
+        let st = self.st()?;
+        let table = st.table(index)?;
+        if table.indexes != indexes {
+            return Err(Error::TableIndexed(table.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Notes that the table changes beyond its rows, which under the
+    /// cluster engine no concurrent write to its rows, nor other such
+    /// change, may race. Every change to a table's indexes, types, name or
+    /// existence notes it, so its indexes can't change unseen either.
+    #[cfg(feature = "cluster")]
+    fn alter(&self, index: usize) -> Result<()> {
+        let root = self.st()?.table(index)?.meta.root;
+        self.alter_root(root)
+    }
+
+    /// [`alter`](Self::alter) for table `name`, open or not, if it exists.
+    #[cfg(feature = "cluster")]
+    fn alter_named(&self, name: &str) -> Result<()> {
+        if self.engine.cluster().is_none() {
+            return Ok(());
+        }
+        let root = {
+            let st = self.st()?;
+            match st.position(name) {
+                Some(i) => st.table(i)?.meta.root,
+                None => self.catalog_get(&st, name)?.and_then(|meta| meta.root),
+            }
+        };
+        self.alter_root(root)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn alter_root(&self, root: Option<NodePtr>) -> Result<()> {
+        if let Some(tx) = self.engine.cluster()
+            && let Some(root) = root
+        {
+            tx.alter(root.page)?;
         }
         Ok(())
     }
@@ -552,6 +628,8 @@ impl WriteTxn {
     pub(crate) fn open_table(&self, name: &str, key_type: &str, value_type: &str) -> Result<usize> {
         let (index, upgrade) = self.find_table(name, key_type, value_type)?;
         if upgrade != Upgrade::None {
+            #[cfg(feature = "cluster")]
+            self.alter(index)?;
             self.all_or_nothing(|| {
                 if upgrade == Upgrade::Rows {
                     crate::table::version_rows(self, index)?;
@@ -616,6 +694,7 @@ impl WriteTxn {
             changed: false,
             deleted: false,
             indexed,
+            indexes: 0,
             generation: 0,
         });
         Ok((st.tables.len().saturating_sub(1), upgrade))
@@ -653,6 +732,7 @@ impl WriteTxn {
                     changed: true,
                     deleted: false,
                     indexed,
+                    indexes: 0,
                     generation: 0,
                 });
             }
@@ -669,6 +749,8 @@ impl WriteTxn {
         if self.exists(to)? {
             return Err(Error::TableExists(to.to_owned()));
         }
+        #[cfg(feature = "cluster")]
+        self.alter_named(from)?;
         let indexes = self
             .index_tables(from)?
             .into_iter()

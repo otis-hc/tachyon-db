@@ -9,10 +9,9 @@ use ctr::{
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
-use super::{
-    Backend, Cipher, Extracted, PageKey, TAG_LEN, Tag, forged, nonce_bytes, refused, wipe,
-};
+use super::{Backend, Cipher, Extracted, PageKey, TAG_LEN, Tag, forged, nonce_bytes, refused};
 use crate::Result;
 
 #[derive(Debug)]
@@ -40,23 +39,18 @@ impl Extracted for Prk {
     fn key(&self, cipher: Cipher, info: &[&[u8]]) -> Result<Box<dyn PageKey>> {
         match cipher {
             Cipher::Aes256GcmSiv => {
-                let mut key = [0; 32];
-                self.fill(info, &mut key)?;
-                let aead = Aes256GcmSiv::new((&key).into());
-                wipe(&mut key);
-                Ok(Box::new(GcmSiv(aead)))
+                let mut key = Zeroizing::new([0; 32]);
+                self.fill(info, &mut *key)?;
+                Ok(Box::new(GcmSiv(Aes256GcmSiv::new((&*key).into()))))
             }
             Cipher::Aes256CtrHmacSha512 => {
-                let (mut enc, mut mac) = ([0; 32], [0; 64]);
-                self.fill(&[info, &[b"e".as_slice()]].concat(), &mut enc)?;
-                self.fill(&[info, &[b"m".as_slice()]].concat(), &mut mac)?;
-                let key = CtrHmac {
-                    enc,
-                    mac: <Hmac<Sha512> as KeyInit>::new_from_slice(&mac).map_err(|_| refused())?,
-                };
-                wipe(&mut enc);
-                wipe(&mut mac);
-                Ok(Box::new(key))
+                let (mut enc, mut mac) = (Zeroizing::new([0; 32]), Zeroizing::new([0; 64]));
+                self.fill(&[info, &[b"e".as_slice()]].concat(), &mut *enc)?;
+                self.fill(&[info, &[b"m".as_slice()]].concat(), &mut *mac)?;
+                Ok(Box::new(CtrHmac {
+                    enc: *enc,
+                    mac: <Hmac<Sha512> as KeyInit>::new_from_slice(&*mac).map_err(|_| refused())?,
+                }))
             }
         }
     }
@@ -93,7 +87,7 @@ struct CtrHmac {
 
 impl Drop for CtrHmac {
     fn drop(&mut self) {
-        wipe(&mut self.enc);
+        self.enc.zeroize();
     }
 }
 

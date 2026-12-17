@@ -8,7 +8,7 @@
 //! in PostgreSQL. Aborted versions stay until pruned, so the log is redo-only.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -208,8 +208,8 @@ pub(crate) struct Xact {
 #[derive(Debug, Default)]
 struct XactState {
     next: u64,
-    /// Running transactions, by id.
-    active: BTreeSet<u64>,
+    /// Running transactions, by id, with their snapshots' horizons.
+    active: BTreeMap<u64, u64>,
     aborted: Aborted,
     /// Live snapshots, counted by horizon.
     snapshots: BTreeMap<u64, usize>,
@@ -221,11 +221,19 @@ pub(crate) struct Status {
     aborted: Aborted,
     /// Versions deleted by a committed id below this are dead to everyone.
     horizon: u64,
+    /// See [`Status::writer_horizon`].
+    writers: u64,
 }
 
 impl Status {
     pub(crate) fn aborted(&self, xid: u64) -> bool {
         self.aborted.contains(&xid)
+    }
+
+    /// Ids below this have ended, seen by every running writer or by none.
+    /// Readers don't hold it back.
+    pub(crate) const fn writer_horizon(&self) -> u64 {
+        self.writers
     }
 
     pub(crate) fn aborted_ids(&self) -> &HashSet<u64> {
@@ -265,7 +273,7 @@ impl Xact {
     }
 
     fn snapshot(self: &Arc<Self>, st: &mut XactState, xid: u64) -> Snapshot {
-        let active: Vec<u64> = st.active.iter().copied().filter(|&x| x != xid).collect();
+        let active: Vec<u64> = st.active.keys().copied().filter(|&x| x != xid).collect();
         let horizon = active.first().copied().unwrap_or(st.next).min(st.next);
         let count = st.snapshots.entry(horizon).or_default();
         *count = count.saturating_add(1);
@@ -288,8 +296,8 @@ impl Xact {
         let mut st = lock(&self.state);
         let xid = st.next;
         st.next = xid.saturating_add(1);
-        st.active.insert(xid);
         let snap = self.snapshot(&mut st, xid);
+        st.active.insert(xid, snap.horizon);
         drop(st);
         snap
     }
@@ -310,13 +318,23 @@ impl Xact {
         Status {
             aborted: Arc::clone(&st.aborted),
             horizon: Self::horizon(&st),
+            writers: Self::writer_horizon(&st),
         }
     }
 
     fn horizon(st: &XactState) -> u64 {
         let oldest_snapshot = st.snapshots.keys().next().copied().unwrap_or(u64::MAX);
-        let oldest_active = st.active.first().copied().unwrap_or(u64::MAX);
+        let oldest_active = st.active.keys().next().copied().unwrap_or(u64::MAX);
         oldest_snapshot.min(oldest_active).min(st.next)
+    }
+
+    /// The oldest running writer began first, so no writer's snapshot is
+    /// older than its own.
+    fn writer_horizon(st: &XactState) -> u64 {
+        st.active
+            .first_key_value()
+            .map_or(st.next, |(&xid, &horizon)| xid.min(horizon))
+            .min(st.next)
     }
 
     /// The next id, the running ones, and the aborted ones.
@@ -324,7 +342,7 @@ impl Xact {
         let st = lock(&self.state);
         (
             st.next,
-            st.active.iter().copied().collect(),
+            st.active.keys().copied().collect(),
             Arc::clone(&st.aborted),
         )
     }
@@ -339,7 +357,7 @@ impl Xact {
     /// Whether `xid` has ended.
     pub(crate) fn finished(&self, xid: u64) -> bool {
         let st = lock(&self.state);
-        xid < st.next && !st.active.contains(&xid)
+        xid < st.next && !st.active.contains_key(&xid)
     }
 }
 

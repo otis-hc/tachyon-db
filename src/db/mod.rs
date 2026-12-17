@@ -230,16 +230,13 @@ impl Db {
             return Self::open_dir(crate::io::Directory::open(path.as_ref())?, options);
         }
         let io = Box::new(crate::io::Posix::open(path.as_ref())?);
-        let (db, created) = Self::with_backend(io, options)?;
-        // Without this a power loss can drop the new file's directory entry.
-        // NTFS journals directory entries itself.
+        // Without this a power loss can drop a new file's directory entry. On
+        // every open, as one that crashed after creating the file but before
+        // this leaves one the next open takes for existing. NTFS journals
+        // directory entries itself.
         #[cfg(unix)]
-        if created {
-            crate::io::sync_parent_dir(path.as_ref())?;
-        }
-        #[cfg(not(unix))]
-        let _ = created;
-        Ok(db)
+        crate::io::sync_parent_dir(path.as_ref())?;
+        Self::with_backend(io, options)
     }
 
     /// Opens or creates a database on a backend of your own.
@@ -247,7 +244,7 @@ impl Db {
     /// # Errors
     /// Fails as [`open`](Self::open) does.
     pub fn open_with(backend: impl IoBackend + 'static, options: Options) -> Result<Self> {
-        Self::with_backend(Box::new(backend), options).map(|(db, _)| db)
+        Self::with_backend(Box::new(backend), options)
     }
 
     /// Creates an empty database in memory, which is gone once the last
@@ -320,30 +317,23 @@ impl Db {
         }
     }
 
-    /// Also returns whether the file was (re)created.
-    pub(crate) fn with_backend(
-        io: Box<dyn IoBackend>,
-        mut options: Options,
-    ) -> Result<(Self, bool)> {
+    pub(crate) fn with_backend(io: Box<dyn IoBackend>, mut options: Options) -> Result<Self> {
         options.check()?;
         // Not kept: from here on only derived keys stay in memory.
         let encryption = options.encryption.take();
-        let created = unfinished(&*io, &options, encryption.is_some());
-        let (io, crypt) = if created {
+        let (io, crypt) = if unfinished(&*io, &options, encryption.is_some()) {
             create(io, &options, encryption.as_ref())?
         } else {
             let (header, crypt, head) = read_header(&*io, encryption.as_ref())?;
             (Protected::new(io, header, head), crypt)
         };
         let pager = Pager::new(io, options.cache_bytes, crypt);
-        let (state, alloc, recovery) = recovery::recover(&pager)?;
+        let (state, alloc, recovery) = recovery::recover(&pager, &[], 0)?;
         // Best effort: what's in memory is enough to run on.
         drop(pager.protected().heal_head());
-        let repaired = recovery.is_some();
-        let db = Self {
+        Ok(Self {
             engine: Engine::File(Arc::new(Inner::new(pager, options, state, alloc, recovery))),
-        };
-        Ok((db, created || repaired))
+        })
     }
 
     /// Starts a read-only transaction on the latest committed state.
@@ -391,6 +381,9 @@ impl Db {
     /// # }
     /// ```
     ///
+    /// A stager's writes fail with [`Error::Poisoned`] from a failed commit
+    /// until [`begin_write`](Self::begin_write) recovers from it.
+    ///
     /// # Errors
     /// Fails with [`Error::Unsupported`] under the `cluster` engine, whose
     /// writers don't wait for each other in the first place.
@@ -414,7 +407,10 @@ impl Db {
     /// Fails if that recovery does: with [`Error::Io`] while the storage still
     /// fails, and with [`Error::Poisoned`] while readers hold commits that a
     /// failed sync lost. Also fails with [`Error::Corruption`] if the free list
-    /// is inconsistent.
+    /// is inconsistent, or if recovering would lose a commit a sync had made
+    /// durable, which only the storage losing it can cause. Nothing is written
+    /// then, so reopening rolls back to what reads and
+    /// [`recovery`](Self::recovery) reports it.
     pub fn begin_write(&self) -> Result<WriteTxn> {
         #[cfg(feature = "cluster")]
         if let Engine::Cluster(cluster) = &self.engine {
@@ -653,6 +649,9 @@ impl Db {
     /// After a clean close the last commit isn't checked, like the ones before
     /// it, so damage to it fails the reads that reach it and
     /// [`check_integrity`](Self::check_integrity) instead of showing up here.
+    ///
+    /// This handle never rolls back past a synced commit on its own: if
+    /// recovering from a failed commit would, writing fails until a reopen.
     ///
     /// ```
     /// use tachyon_db::{Db, Options};
@@ -943,7 +942,8 @@ impl Inner {
                 if self.poisoned.load(Ordering::Acquire) {
                     // Before trying, so an error or a panic still hands on.
                     self.writer_free.notify_one();
-                    *slot = Some(self.recover()?);
+                    let synced = slot.as_ref().map_or(0, |state| state.durable_txn);
+                    *slot = Some(self.recover(synced)?);
                     self.poisoned.store(false, Ordering::Release);
                 }
                 return Ok(slot.take());
@@ -969,6 +969,12 @@ impl Inner {
         self.poisoned.store(true, Ordering::Release);
     }
 
+    /// Whether the writer state awaits a recovery, which ends every lease
+    /// and may free pages that readers of lost commits still hold.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
     /// Cuts the file back to `keep` pages, sparing leases past it.
     pub(crate) fn trim(&self, keep: u64, slack: u64) {
         let alloc = lock(&self.alloc);
@@ -977,10 +983,16 @@ impl Inner {
 
     /// The writer state as reopening would find it, which it also publishes.
     /// Blobs staged before it are lost, as their leases were never persisted.
-    fn recover(&self) -> Result<WriterState> {
+    /// Fails, writing nothing, if that is older than `synced`, the last commit
+    /// a sync made durable: the storage lost it, which only a reopen reports.
+    fn recover(&self, synced: u64) -> Result<WriterState> {
         // Held throughout, so no stager writes while recovery rewrites.
         let mut epoch = write(&self.stage_gate);
-        let (state, alloc, _) = recovery::recover(&self.pager)?;
+        let pinned: Vec<Meta> = lock(&self.published)
+            .iter()
+            .filter_map(|p| Some(p.upgrade()?.meta))
+            .collect();
+        let (state, alloc, _) = recovery::recover(&self.pager, &pinned, synced)?;
         *lock(&self.alloc) = alloc;
         *epoch = epoch.wrapping_add(1);
         drop(epoch);

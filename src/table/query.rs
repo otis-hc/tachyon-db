@@ -8,7 +8,7 @@ use super::{Range, Tree, decode_entry, index::part};
 use crate::{
     Error, Index, Key, KeyPart, Result, Value,
     btree::{self, Entry},
-    crypto::Wiped,
+    crypto::wipe_plaintext,
 };
 
 /// What a [`Query`] needs from the indexed table it came from.
@@ -258,10 +258,10 @@ impl<K: Key + ?Sized, V: Value + ?Sized> DoubleEndedIterator for Query<'_, K, V>
 /// The keys looked up hold row data, so they're wiped like other plaintext.
 impl<K: Key + ?Sized, V: Value + ?Sized> Drop for Query<'_, K, V> {
     fn drop(&mut self) {
-        drop(Wiped(std::mem::take(&mut self.probe)));
+        wipe_plaintext(&mut self.probe);
         self.filters
             .iter_mut()
-            .for_each(|(_, part)| drop(Wiped(std::mem::take(part))));
+            .for_each(|(_, part)| wipe_plaintext(part));
     }
 }
 

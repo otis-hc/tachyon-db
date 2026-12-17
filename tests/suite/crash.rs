@@ -8,7 +8,10 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use tachyon_db::{Db, Durability, Error, Options, Protection, io::Memory};
+use tachyon_db::{
+    Db, Durability, Error, Options, Protection,
+    io::{IoBackend, Memory, PageWrite},
+};
 
 use crate::{
     common::{
@@ -547,6 +550,36 @@ fn a_failed_sync_is_never_trusted() {
     }
 }
 
+/// A failed sync can leave a commit's meta on disk without all its pages,
+/// while this process still caches them. Recovery must check the disk, or it
+/// builds on a commit a reopen can't read.
+#[test]
+fn recovery_reads_past_the_node_cache() {
+    for _ in 0..32 {
+        let options = Options {
+            durability: Durability::Eventual,
+            ..options(random_protection())
+        };
+        let disk = LostOnFailedSync::default();
+        disk.forget_lost.store(true, Ordering::Relaxed);
+        disk.tear_lost.store(true, Ordering::Relaxed);
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        let mut model = Model::new();
+        commit_random(&db, &mut model, 30);
+        db.sync().unwrap();
+        commit_random(&db, &mut model, 30);
+        disk.fail_next_sync.store(true, Ordering::Relaxed);
+        db.sync().unwrap_err();
+
+        drop(db.begin_write().unwrap());
+        db.check_integrity().unwrap();
+        let recovered = contents(&db);
+        drop(db);
+        let db = Db::open_with(disk, options).unwrap();
+        assert_eq!(contents(&db), recovered);
+    }
+}
+
 /// A failed sync whose writes the kernel drops costs the commits since the
 /// last good one, which readers may have seen. Their pages are free once
 /// rolled back, so writing resumes only after those readers end.
@@ -568,6 +601,9 @@ fn commits_lost_to_a_failed_sync_wait_for_their_readers() {
     disk.fail_next_sync.store(true, Ordering::Relaxed);
     db.sync().unwrap_err();
     assert!(matches!(db.begin_write(), Err(Error::Poisoned)));
+    // Staging takes pages from the allocator recovery rebuilt, which can be
+    // the reader's.
+    assert!(matches!(db.stage().unwrap().finish(), Err(Error::Poisoned)));
     assert_eq!(contents(&db), durable);
     drop(reader);
     let mut acked = durable;
@@ -751,4 +787,45 @@ fn every_crash_in_a_series_recovers() {
         assert!(history[durable..].contains(&all_tables(&db.begin_read())));
         db.check_integrity().unwrap();
     }
+}
+
+/// Storage that loses a synced commit's pages makes recovering from a later
+/// failed commit fall back past it. That fails writing instead of going on
+/// quietly, and leaves the loss for the next open to report.
+#[test]
+fn in_place_recovery_never_drops_a_synced_commit() {
+    let options = Options {
+        durability: Durability::Immediate,
+        ..options(Protection::None)
+    };
+    let mem = Memory::new();
+    let disk = Faulty::new(mem.clone());
+    let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+    let mut kept = Model::new();
+    commit_random(&db, &mut kept, 30);
+    let before = mem.to_bytes();
+    let insert = |db: &Db| db.write(|tx| tx.table::<str, [u8]>(TABLE)?.insert("new", &[1][..]));
+    insert(&db).unwrap();
+    let after = mem.to_bytes();
+    for p in FIRST_DATA_PAGE..pages(&after) {
+        if p >= pages(&before) || page(&after, p) != page(&before, p) {
+            let mut rotten = page(&after, p).to_vec();
+            rot(&mut rotten);
+            let offset = u64::try_from(p * PAGE).unwrap();
+            mem.write_batch(vec![PageWrite {
+                offset,
+                data: rotten,
+            }])
+            .unwrap();
+        }
+    }
+
+    disk.full(true);
+    insert(&db).unwrap_err();
+    disk.full(false);
+    assert!(matches!(db.begin_write(), Err(Error::Corruption(_))));
+    drop(db);
+    let db = Db::open_with(disk, options).unwrap();
+    assert!(db.recovery().is_some());
+    assert_eq!(contents(&db), kept);
 }

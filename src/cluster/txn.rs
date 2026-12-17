@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Bound,
     sync::Arc,
 };
@@ -109,6 +109,8 @@ pub(crate) struct ClusterWrite {
     pub(crate) snap: Snapshot,
     /// Rows added to each tree, less those removed.
     deltas: RefCell<BTreeMap<u64, i64>>,
+    /// Trees whose rows this wrote, as noted in the cluster's schema.
+    trees: RefCell<BTreeSet<u64>>,
     wrote: Cell<bool>,
     blobs: Cell<bool>,
     done: Cell<bool>,
@@ -120,6 +122,7 @@ impl ClusterWrite {
             snap: cluster.store.xact.begin_write(),
             cluster: Arc::clone(cluster),
             deltas: RefCell::default(),
+            trees: RefCell::default(),
             wrote: Cell::new(false),
             blobs: Cell::new(false),
             done: Cell::new(false),
@@ -169,6 +172,11 @@ impl ClusterWrite {
         self.wrote.set(true);
         let store = &self.cluster.store;
         let status = store.xact.status();
+        let first = root != CATALOG && root != COUNTS && self.trees.borrow_mut().insert(root);
+        if first && let Err(e) = self.cluster.schema.write(root, &self.snap, &status) {
+            self.trees.borrow_mut().remove(&root);
+            return Err(e);
+        }
         let max = max_inline(store.page_size());
         let applied = store.modify(root, key, self.snap.xid, &status, |chain| {
             let mut applied = mvcc::apply(&self.snap, &status, chain, change)?;
@@ -208,6 +216,12 @@ impl ClusterWrite {
             self.change(COUNTS, &folded, Change::Put(&sum.to_le_bytes()))?;
         }
         Ok(())
+    }
+
+    /// Notes that this changes the table of tree `root` beyond its rows.
+    pub(crate) fn alter(&self, root: u64) -> Result<()> {
+        let status = self.cluster.store.xact.status();
+        self.cluster.schema.alter(root, &self.snap, &status)
     }
 
     /// Creates an empty tree, freed by vacuum unless the catalog refers to it.

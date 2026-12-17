@@ -42,12 +42,11 @@ mod glomar;
 mod ring_like;
 #[cfg(feature = "rustcrypto")]
 mod rustcrypto;
+mod wipe;
 
-use std::{
-    fmt,
-    ops::{Deref, DerefMut},
-    sync::Arc,
-};
+use std::{fmt, sync::Arc};
+
+pub(crate) use wipe::{Native, Plain, Wiped, mark_confidential, plain, wipe, wipe_plaintext};
 
 use crate::{
     Error, Result,
@@ -283,39 +282,6 @@ impl Encryption {
     }
 }
 
-/// `black_box` keeps the fill from being optimized out as a dead store.
-pub(crate) fn wipe(secret: &mut [u8]) {
-    secret.fill(0);
-    std::hint::black_box(secret);
-}
-
-/// A buffer of plaintext, wiped up to its capacity when dropped. Growing it can
-/// leave a copy in the old allocation, so reserve up front where it matters.
-#[derive(Debug, Default)]
-pub(crate) struct Wiped<T: Copy + Default>(pub(crate) Vec<T>);
-
-impl<T: Copy + Default> Drop for Wiped<T> {
-    fn drop(&mut self) {
-        self.0.resize(self.0.capacity(), T::default());
-        self.0.fill(T::default());
-        std::hint::black_box(self.0.as_mut_slice());
-    }
-}
-
-impl<T: Copy + Default> Deref for Wiped<T> {
-    type Target = Vec<T>;
-
-    fn deref(&self) -> &Vec<T> {
-        &self.0
-    }
-}
-
-impl<T: Copy + Default> DerefMut for Wiped<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.0
-    }
-}
-
 #[cfg(any(
     feature = "glomar",
     feature = "aws-lc-rs",
@@ -355,6 +321,7 @@ impl Crypt {
     /// Keys a new file, returning them with its first page.
     pub(crate) fn create(enc: &Encryption, file: Header) -> Result<(Self, Vec<u8>)> {
         let backend = enc.provider.backend(enc.cipher)?;
+        mark_confidential();
         let mut page = vec![0; crate::num::usize_from(file.page_size)];
         backend.random(&mut page)?;
         let (salt, rest) = page.split_at_mut(SALT_LEN);
@@ -377,6 +344,7 @@ impl Crypt {
     /// them with its header.
     pub(crate) fn open(enc: &Encryption, page: &[u8; HEADER_LEN]) -> Result<(Self, Header)> {
         let backend = enc.provider.backend(HEADER_CIPHER)?;
+        mark_confidential();
         let (salt, rest) = page.split_at(SALT_LEN);
         let (tag, sealed) = rest.split_at(TAG_LEN);
         let tag: Tag = tag.try_into().map_err(|_| too_short())?;

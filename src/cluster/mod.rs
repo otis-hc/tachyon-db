@@ -7,6 +7,7 @@
 
 mod meta;
 mod mvcc;
+mod schema;
 mod seg;
 mod store;
 mod tree;
@@ -23,6 +24,7 @@ use std::{
 use self::{
     meta::{Control, Meta},
     mvcc::Xact,
+    schema::Schema,
     seg::SegIo,
     store::{Space, Store, from_image},
     wal::{Record, Seal, Wal},
@@ -97,6 +99,7 @@ impl View<'_> {
 pub(crate) struct Cluster {
     pub(crate) store: Store,
     pub(crate) durability: Durability,
+    pub(crate) schema: Schema,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -167,6 +170,9 @@ impl Cluster {
         let wal_io = SegIo::new(dir, WAL, WAL_SEGMENT);
         let old_seal = Seal::new(control.log_generation, wal_key(control.log_generation)?);
         let (records, end) = wal::scan(&wal_io, &old_seal, control.redo)?;
+        // The checkpoint below writes base pages over what only this log
+        // can rebuild.
+        wal::settle(&wal_io, control.redo, end)?;
         let mut replay = Replay::new(&control, pager.page_size());
         if fresh {
             for root in [CATALOG, COUNTS] {
@@ -195,6 +201,7 @@ impl Cluster {
         Ok(Self {
             store,
             durability: options.durability,
+            schema: Schema::default(),
         })
     }
 
@@ -277,7 +284,10 @@ impl Replay {
 
     fn apply(&mut self, record: Record) -> Result<()> {
         match record {
-            Record::Image { fresh, pages } => {
+            Record::Image { xid, fresh, pages } => {
+                if xid != 0 {
+                    self.seen.insert(xid);
+                }
                 for page in fresh {
                     self.space.take_at(page, 1)?;
                 }
@@ -332,6 +342,7 @@ impl Replay {
             Record::Untree { root } => {
                 self.space.trees.remove(&root);
             }
+            Record::Synced { .. } => {}
         }
         Ok(())
     }
