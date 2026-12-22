@@ -27,6 +27,14 @@ pub trait Value {
     /// # Errors
     /// Fails with [`Error::Corruption`] if the bytes aren't a valid encoding.
     fn decode(bytes: &[u8]) -> Result<Self::Owned>;
+    /// Decodes a temporary buffer. Implementations can take its contents
+    /// when the owned representation matches the encoding.
+    ///
+    /// # Errors
+    /// Fails as [`decode`](Self::decode) does.
+    fn decode_buffer(bytes: &mut Vec<u8>) -> Result<Self::Owned> {
+        Self::decode(bytes)
+    }
     /// Reads bytes produced by [`encode`](Self::encode) without copying them.
     ///
     /// # Errors
@@ -319,6 +327,9 @@ impl Value for [u8] {
     fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
         Ok(bytes.to_vec())
     }
+    fn decode_buffer(bytes: &mut Vec<u8>) -> Result<Self::Owned> {
+        Ok(std::mem::take(bytes))
+    }
     fn encoded(&self) -> Option<&[u8]> {
         Some(self)
     }
@@ -339,6 +350,9 @@ impl Value for Vec<u8> {
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
         Ok(bytes.to_vec())
+    }
+    fn decode_buffer(bytes: &mut Vec<u8>) -> Result<Self::Owned> {
+        Ok(std::mem::take(bytes))
     }
     fn encoded(&self) -> Option<&[u8]> {
         Some(self)
@@ -361,6 +375,12 @@ impl Value for str {
     fn decode(bytes: &[u8]) -> Result<String> {
         String::from_utf8(bytes.to_vec()).map_err(|_| mismatch())
     }
+    fn decode_buffer(bytes: &mut Vec<u8>) -> Result<Self::Owned> {
+        String::from_utf8(std::mem::take(bytes)).map_err(|err| {
+            *bytes = err.into_bytes();
+            mismatch()
+        })
+    }
     fn encoded(&self) -> Option<&[u8]> {
         Some(self.as_bytes())
     }
@@ -381,6 +401,9 @@ impl Value for String {
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
         str::decode(bytes)
+    }
+    fn decode_buffer(bytes: &mut Vec<u8>) -> Result<Self::Owned> {
+        str::decode_buffer(bytes)
     }
     fn encoded(&self) -> Option<&[u8]> {
         Some(self.as_bytes())

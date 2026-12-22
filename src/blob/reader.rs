@@ -5,16 +5,18 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
 };
 
-use super::{BlobRef, Stored, decode, load_pages};
+use super::{BlobRef, Pages, Stored, decode};
 use crate::{
     Result,
     crypto::Wiped,
-    num::{mul, to_u64, to_usize},
+    num::{add, mul, to_u64, to_usize},
     txn::Pin,
 };
 
-/// Reads one value as a stream through [`Read`] and [`Seek`], using the same
-/// memory however large it is. See [`Table::reader`](crate::Table::reader).
+/// Reads one value, or one record field, as a stream through [`Read`] and
+/// [`Seek`], using the same memory however large it is. See
+/// [`Table::reader`](crate::Table::reader) and
+/// [`Table::field_reader`](crate::Table::field_reader).
 ///
 /// Every page is checked as it's read, wherever the read starts, so no damaged
 /// byte is returned.
@@ -51,6 +53,7 @@ use crate::{
 pub struct BlobReader {
     pin: Pin,
     data: Data,
+    base: u64,
     len: u64,
     pos: u64,
 }
@@ -63,9 +66,9 @@ enum Data {
 /// A blob and the pages last read.
 struct Paged {
     blob: BlobRef,
-    held: Wiped<u8>,
-    /// Blob offset of `held`'s first byte.
-    start: u64,
+    pages: Pages,
+    /// Blob offset of the first buffered byte.
+    start: Option<u64>,
 }
 
 impl BlobReader {
@@ -73,12 +76,11 @@ impl BlobReader {
         let (data, len) = match decode(stored)? {
             Stored::Inline(value) => (Data::Inline(Wiped(value.to_vec())), to_u64(value.len())),
             Stored::Blob(blob) => {
-                blob.check_len(pin.pager())?;
                 let len = blob.len;
                 let paged = Paged {
+                    pages: Pages::new(pin.pager(), &blob)?,
                     blob,
-                    held: Wiped::default(),
-                    start: 0,
+                    start: None,
                 };
                 (Data::Paged(Box::new(paged)), len)
             }
@@ -86,18 +88,52 @@ impl BlobReader {
         Ok(Self {
             pin,
             data,
+            base: 0,
             len,
             pos: 0,
         })
     }
 
-    /// The value's total length in bytes.
+    /// Narrows the stream to `range`, relative to its current start.
+    pub(crate) fn restrict(mut self, range: std::ops::Range<u64>) -> Result<Self> {
+        if !(range.start..=self.len).contains(&range.end) {
+            return Err(crate::Error::Corruption("field outside record"));
+        }
+        self.base = add(self.base, range.start)?;
+        self.len = range.end.saturating_sub(range.start);
+        Ok(self)
+    }
+
+    /// Reads at `pos` without moving the cursor, stopping at `limit`.
+    pub(crate) fn read_at(&mut self, pos: u64, limit: u64, buf: &mut [u8]) -> Result<usize> {
+        let len = limit.min(self.len);
+        if pos >= len || buf.is_empty() {
+            return Ok(0);
+        }
+        let start = self.base.saturating_add(pos);
+        let end = self.base.saturating_add(len);
+        match &mut self.data {
+            Data::Paged(paged) => read_paged(&self.pin, paged, start, end, buf),
+            Data::Inline(value) => {
+                let rest = value
+                    .get(to_usize(start)?..to_usize(end)?)
+                    .unwrap_or_default();
+                let n = rest.len().min(buf.len());
+                buf.get_mut(..n)
+                    .unwrap_or_default()
+                    .copy_from_slice(rest.get(..n).unwrap_or_default());
+                Ok(n)
+            }
+        }
+    }
+
+    /// The stream's total length in bytes.
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
     }
 
-    /// Returns whether the value is empty.
+    /// Returns whether the stream is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
@@ -105,31 +141,45 @@ impl BlobReader {
 }
 
 fn read_paged(pin: &Pin, paged: &mut Paged, pos: u64, len: u64, buf: &mut [u8]) -> Result<usize> {
-    if pos >= len {
-        return Ok(0);
-    }
     let db_pager = pin.pager();
-    let held = pos
-        .checked_sub(paged.start)
-        .filter(|&within| within < to_u64(paged.held.len()));
-    let within = if let Some(within) = held {
+    let offset = paged.start.and_then(|start| pos.checked_sub(start));
+    let buffered = to_u64(paged.pages.bytes.len());
+    let within = if let Some(within) = offset.filter(|&n| n < buffered) {
         within
     } else {
         let payload = to_u64(db_pager.blob_payload());
         let page = pos.checked_div(payload).unwrap_or(0);
-        if let Err(e) = load_pages(db_pager, &paged.blob, page, &mut paged.held) {
-            // What's there failed its check, and a retry must not be served it.
-            paged.held.clear();
-            return Err(e);
+        let end = len.min(pos.saturating_add(to_u64(buf.len())));
+        let requested = end.div_ceil(payload).saturating_sub(page);
+        let sequential = offset == Some(buffered) || (pos == 0 && to_u64(buf.len()) >= payload);
+        let limit = if sequential {
+            len.div_ceil(payload).saturating_sub(page)
+        } else {
+            requested
+        };
+        // Invalidate before I/O, including when a custom backend unwinds.
+        paged.start = None;
+        let mut load = |count| paged.pages.load(db_pager, &paged.blob.extents, page, count);
+        if let Err(e) = load(limit) {
+            // Damage confined to read-ahead must not hide a good requested page.
+            if requested >= limit.min(to_u64(super::BATCH_PAGES)) {
+                return Err(e);
+            }
+            load(requested)?;
         }
-        paged.start = mul(page, payload)?;
-        pos.saturating_sub(paged.start)
+        let start = mul(page, payload)?;
+        paged.start = Some(start);
+        pos.saturating_sub(start)
     };
-    let rest = paged.held.get(to_usize(within)?..).unwrap_or_default();
+    let rest = paged
+        .pages
+        .bytes
+        .get(to_usize(within)?..)
+        .unwrap_or_default();
     let n = rest
         .len()
         .min(buf.len())
-        .min(to_usize(len.saturating_sub(pos))?);
+        .min(usize::try_from(len.saturating_sub(pos)).unwrap_or(usize::MAX));
     buf.get_mut(..n)
         .unwrap_or_default()
         .copy_from_slice(rest.get(..n).unwrap_or_default());
@@ -138,20 +188,7 @@ fn read_paged(pin: &Pin, paged: &mut Paged, pos: u64, len: u64, buf: &mut [u8]) 
 
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = match &mut self.data {
-            Data::Paged(paged) => read_paged(&self.pin, paged, self.pos, self.len, buf)?,
-            Data::Inline(value) => {
-                let rest = usize::try_from(self.pos)
-                    .ok()
-                    .and_then(|pos| value.get(pos..))
-                    .unwrap_or_default();
-                let n = rest.len().min(buf.len());
-                buf.get_mut(..n)
-                    .unwrap_or_default()
-                    .copy_from_slice(rest.get(..n).unwrap_or_default());
-                n
-            }
-        };
+        let n = self.read_at(self.pos, self.len, buf)?;
         self.pos = self.pos.saturating_add(to_u64(n));
         Ok(n)
     }

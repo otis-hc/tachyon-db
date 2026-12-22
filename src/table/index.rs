@@ -327,7 +327,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedTable<'t, K, V> {
             let mut expected = 0_u64;
             let mut rows = self.table.iter();
             while let Some(entry) = rows.next_entry()? {
-                let row = blob::with_value(self.txn.pager(), entry.value(), V::decode)?;
+                let row = blob::owned::<V>(self.txn.pager(), entry.value())?;
                 let mut parts = Parts::default();
                 index.parts(&row, &mut parts.0);
                 parts.0.sort_unstable();
@@ -486,11 +486,11 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
     /// by the key, over a quarter of a page, or if the backend does.
     pub fn insert(&mut self, key: impl AsValue<K>, row: impl AsValue<V>) -> Result<bool> {
         with_key(key, |key| {
+            self.table.txn().check_key(key)?;
             with_buf(&VALUE_BUF, |value| {
                 row.encode_into(value);
                 let row = V::decode(value)?;
                 let old = self.get_encoded(key)?;
-                self.table.txn().check_key(key)?;
                 let changes = self.changes(key, old.as_ref(), Some(&row))?;
                 self.table.txn().all_or_nothing(|| {
                     self.apply(&changes)?;
@@ -542,7 +542,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
             let pager = self.table.txn().pager();
             let doomed = batch(self.table.scan(after, Bound::Unbounded), |entry| {
                 last = Some(entry.key().to_vec());
-                let row = blob::with_value(pager, entry.value(), V::decode)?;
+                let row = blob::owned::<V>(pager, entry.value())?;
                 Ok(!keep(&K::decode(entry.key())?, &row))
             })?;
             let Some(last) = last else {
@@ -709,7 +709,7 @@ fn build<K: Key + ?Sized, V: Value + ?Sized>(
 ) -> Result<()> {
     let mut rows = table.scan(Bound::Unbounded, Bound::Unbounded);
     while let Some(entry) = rows.next_entry()? {
-        let row = blob::with_value(table.txn().pager(), entry.value(), V::decode)?;
+        let row = blob::owned::<V>(table.txn().pager(), entry.value())?;
         let mut parts = Parts::default();
         index.parts(&row, &mut parts.0);
         for part in &mut parts.0 {

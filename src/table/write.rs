@@ -34,13 +34,7 @@ pub(crate) fn version_rows(txn: &WriteTxn, index: usize) -> Result<()> {
             let Some(entry) = range.next_entry()? else {
                 break;
             };
-            let row = blob::with_value(table.src().pager(), entry.value(), |value| {
-                let mut row = Wiped(Vec::with_capacity(value.len().saturating_add(1)));
-                row.push(1);
-                row.extend_from_slice(value);
-                Ok(row)
-            })?;
-            rows.push((entry.key().to_vec(), row));
+            rows.push((entry.key().to_vec(), Wiped(entry.value().to_vec())));
         }
         // Unshared, the nodes can be changed in place.
         drop(range);
@@ -48,8 +42,19 @@ pub(crate) fn version_rows(txn: &WriteTxn, index: usize) -> Result<()> {
             return Ok(());
         };
         after = Bound::Excluded(last.clone());
-        for (key, row) in &rows {
-            table.put_encoded(key, row)?;
+        for (key, mut row) in rows {
+            match blob::decode(&row)? {
+                blob::Stored::Inline(_) => {
+                    // Replace the inline tag with the record version.
+                    *row.first_mut()
+                        .ok_or(Error::Corruption("empty stored row"))? = 1;
+                    table.put_encoded(&key, &row)?;
+                }
+                blob::Stored::Blob(source) => {
+                    let stored = txn.copy_blob(index, txn.pager(), &source, &[1])?;
+                    txn.put(index, &key, &stored)?;
+                }
+            }
         }
     }
 }

@@ -27,9 +27,20 @@
 //! starts right after the table and the last ends where the record does. A
 //! list's first offset also says how many offsets there are.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::Range};
 
-use crate::{Result, Value, num::overflow, types::mismatch};
+use crate::{
+    BlobReader, Result, Value,
+    num::{overflow, to_u64, to_usize},
+    types::mismatch,
+};
+
+/// A struct declared by [`record!`](crate::record!) whose fields can be
+/// streamed individually through [`Table::field_reader`](crate::Table::field_reader).
+pub trait Record: Value {
+    #[doc(hidden)]
+    const FIELDS: (&'static [&'static str], &'static [Option<usize>], Layout);
+}
 
 /// A type that can be a field of a [`record!`](crate::record!).
 ///
@@ -62,6 +73,17 @@ pub trait Field: Sized {
     /// # Errors
     /// [`Error::Corruption`](crate::Error::Corruption) on an invalid encoding.
     fn read(bytes: &[u8]) -> Result<Self>;
+
+    /// Decodes a list of these fields.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid list or element.
+    fn read_list(bytes: &[u8]) -> Result<Vec<Self>> {
+        let list = List::<Self>::new(bytes)?;
+        (0..list.len())
+            .map(|i| Self::read(list.element(i)?))
+            .collect()
+    }
 }
 
 /// Offset width for a buffer of `len` bytes.
@@ -212,11 +234,15 @@ impl Shape {
     /// # Errors
     /// [`Error::Corruption`](crate::Error::Corruption) if it is too short.
     pub const fn check(self, bytes: &[u8]) -> Result<()> {
+        self.check_len(bytes.len())
+    }
+
+    const fn check_len(self, len: usize) -> Result<()> {
         let head = self
             .offsets()
-            .saturating_mul(width(bytes.len()))
+            .saturating_mul(width(len))
             .saturating_add(self.fixed);
-        if bytes.len() < head || (self.vars == 0 && bytes.len() != head) {
+        if len < head || (self.vars == 0 && len != head) {
             return Err(mismatch());
         }
         Ok(())
@@ -259,29 +285,39 @@ impl Slot {
     /// # Errors
     /// [`Error::Corruption`](crate::Error::Corruption) on bad offsets.
     pub fn bytes(self, record: &[u8], shape: Shape) -> Result<&[u8]> {
+        let range = self.range(record.len(), shape, |at, w| read_offset(record, at, w))?;
+        record.get(range).ok_or_else(mismatch)
+    }
+
+    fn range(
+        self,
+        len: usize,
+        shape: Shape,
+        mut read: impl FnMut(usize, usize) -> Result<usize>,
+    ) -> Result<Range<usize>> {
         match self {
-            Self::Fixed(offset, width) => record
-                .get(offset..offset.saturating_add(width))
-                .ok_or_else(mismatch),
+            Self::Fixed(at, size) => Ok(at..at.checked_add(size).ok_or_else(mismatch)?),
             Self::Var(i) => {
-                let w = width(record.len());
-                let offset_at = |n: usize| {
-                    let at = n.saturating_mul(w).saturating_add(shape.fixed);
-                    read_offset(record, at, w)
-                };
+                let w = width(len);
+                let head = shape
+                    .offsets()
+                    .saturating_mul(w)
+                    .saturating_add(shape.fixed);
+                let mut offset =
+                    |n: usize| read(n.saturating_mul(w).saturating_add(shape.fixed), w);
                 let start = match i.checked_sub(1) {
-                    Some(previous) => offset_at(previous)?,
-                    None => shape
-                        .offsets()
-                        .saturating_mul(w)
-                        .saturating_add(shape.fixed),
+                    Some(previous) => offset(previous)?,
+                    None => head,
                 };
                 let end = if i == shape.offsets() {
-                    record.len()
+                    len
                 } else {
-                    offset_at(i)?
+                    offset(i)?
                 };
-                record.get(start..end).ok_or_else(mismatch)
+                if start < head || start > end || end > len {
+                    return Err(mismatch());
+                }
+                Ok(start..end)
             }
         }
     }
@@ -391,25 +427,81 @@ impl Layout {
     /// [`Error::Corruption`](crate::Error::Corruption) on a missing or unknown
     /// version, or a record too short for its fixed fields.
     pub fn open(self, bytes: &[u8]) -> Result<Stored<'_>> {
-        let (added, body) = if self.latest().is_none() {
-            (&[][..], bytes)
-        } else {
+        let (version, body) = if self.latest().is_some() {
             let (&version, body) = bytes.split_first().ok_or_else(mismatch)?;
-            let known = usize::from(version).checked_sub(1).ok_or_else(mismatch)?;
-            (self.added.get(..known).ok_or_else(mismatch)?, body)
+            (version, body)
+        } else {
+            (1, bytes)
         };
-        let more: usize = added.iter().sum();
-        let shape = Shape {
-            fixed: self.base.fixed,
-            vars: self.base.vars.saturating_add(more),
-        };
+        let (shape, fields) = self.shape(version)?;
         shape.check(body)?;
         Ok(Stored {
             body,
             shape,
-            fields: self.base_fields.saturating_add(more),
+            fields,
         })
     }
+
+    fn shape(self, version: u8) -> Result<(Shape, usize)> {
+        let known = usize::from(version).checked_sub(1).ok_or_else(mismatch)?;
+        let more: usize = self.added.get(..known).ok_or_else(mismatch)?.iter().sum();
+        let shape = Shape {
+            fixed: self.base.fixed,
+            vars: self.base.vars.saturating_add(more),
+        };
+        Ok((shape, self.base_fields.saturating_add(more)))
+    }
+}
+
+/// Position of field `name` in `V`'s declaration.
+pub(crate) fn field_index<V: Record>(name: &str) -> Result<usize> {
+    V::FIELDS
+        .0
+        .iter()
+        .position(|&field| field == name)
+        .ok_or_else(|| crate::Error::InvalidName(name.to_owned()))
+}
+
+/// Narrows a reader over an encoded `V` to field `index`.
+pub(crate) fn field_reader<V: Record>(mut reader: BlobReader, index: usize) -> Result<BlobReader> {
+    let (_, widths, layout) = V::FIELDS;
+    let prefix = usize::from(layout.latest().is_some());
+    let len = to_usize(reader.len())?
+        .checked_sub(prefix)
+        .ok_or_else(mismatch)?;
+    let version = if prefix == 0 {
+        1
+    } else {
+        read_number(&mut reader, 0, 1)?
+    };
+    let (shape, fields) = layout.shape(u8::try_from(version).map_err(|_| mismatch())?)?;
+    shape.check_len(len)?;
+    if index >= fields {
+        return reader.restrict(0..0);
+    }
+    let slot = Slot::of(widths, index);
+    let range = slot.range(len, shape, |at, w| {
+        read_number(&mut reader, prefix.saturating_add(at), w)
+    })?;
+    reader.restrict(
+        to_u64(prefix.saturating_add(range.start))..to_u64(prefix.saturating_add(range.end)),
+    )
+}
+
+fn read_number(reader: &mut BlobReader, at: usize, size: usize) -> Result<usize> {
+    let mut bytes = [0; 8];
+    let mut rest = bytes.get_mut(..size).ok_or_else(mismatch)?;
+    let mut pos = to_u64(at);
+    let end = pos.saturating_add(to_u64(size));
+    while !rest.is_empty() {
+        let n = reader.read_at(pos, end, rest)?;
+        if n == 0 {
+            return Err(mismatch());
+        }
+        pos = pos.saturating_add(to_u64(n));
+        rest = rest.get_mut(n..).ok_or_else(mismatch)?;
+    }
+    to_usize(u64::from_le_bytes(bytes))
 }
 
 /// A stored record, checked against the version that wrote it.
@@ -614,6 +706,9 @@ impl Field for u8 {
     fn write_fixed(items: &[Self], out: &mut Vec<u8>) {
         out.extend_from_slice(items);
     }
+    fn read_list(bytes: &[u8]) -> Result<Vec<Self>> {
+        Ok(bytes.to_vec())
+    }
     fn view(bytes: Result<&[u8]>) -> Self {
         bytes.ok().and_then(|b| b.first().copied()).unwrap_or(0)
     }
@@ -672,8 +767,7 @@ impl<T: Field> Field for Vec<T> {
         List::new(bytes?)
     }
     fn read(bytes: &[u8]) -> Result<Self> {
-        let list = List::<T>::new(bytes)?;
-        (0..list.len()).map(|i| T::read(list.element(i)?)).collect()
+        T::read_list(bytes)
     }
 }
 
@@ -938,6 +1032,11 @@ macro_rules! record {
             pub fn to_owned(self) -> $crate::Result<$name> {
                 $name::from_stored(self.stored)
             }
+        }
+
+        impl $crate::record::Record for $name {
+            const FIELDS: (&'static [&'static str], &'static [Option<usize>], $crate::record::Layout) =
+                (Self::NAMES, Self::WIDTHS, Self::LAYOUT);
         }
 
         impl $crate::record::Field for $name {

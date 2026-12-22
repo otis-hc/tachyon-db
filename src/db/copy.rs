@@ -2,22 +2,20 @@
 //! database fills every page and leaves no free space behind, which also makes
 //! it the way to change a file's page size, cipher or key.
 
-use std::{borrow::Cow, io::Read, ops::Bound};
+use std::{borrow::Cow, ops::Bound};
 
 use super::Db;
 use crate::{
-    BlobReader, Error, Result, WriteTxn,
+    Error, Result, WriteTxn,
     blob::{self, Stored},
     btree::{Cursor, Entry},
     catalog::TableMeta,
-    crypto::Wiped,
     num::to_u64,
     txn::Pin,
 };
 
 /// Bytes copied per commit: a commit holds what it changed in memory.
 const COMMIT_BYTES: u64 = 64 << 20;
-const BUF: usize = 256 << 10;
 
 impl Db {
     /// Copies the latest committed state into `target`, an empty database,
@@ -155,22 +153,11 @@ fn copy_entry(pin: &Pin, tx: &WriteTxn, table: usize, entry: &Entry) -> Result<u
     let (stored, size): (Cow<'_, [u8]>, _) = match blob::decode(value)? {
         // Stored again, as `target` may have smaller pages.
         Stored::Inline(_) => (tx.store_value(table, value)?, to_u64(value.len())),
-        Stored::Blob(source) => (copy_blob(pin.clone(), tx, table, value)?.into(), source.len),
+        Stored::Blob(source) => (
+            tx.copy_blob(table, pin.pager(), &source, &[])?.into(),
+            source.len,
+        ),
     };
     tx.put(table, entry.key(), &stored)?;
     Ok(size.saturating_add(to_u64(entry.key().len())))
-}
-
-/// Streams a blob across, so its size does not matter here.
-fn copy_blob(pin: Pin, tx: &WriteTxn, table: usize, stored: &[u8]) -> Result<Vec<u8>> {
-    let mut reader = BlobReader::new(pin, stored)?;
-    let mut writer = tx.blob_start(table)?;
-    let mut buf = Wiped(vec![0; BUF]);
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            return tx.blob_finish(writer);
-        }
-        tx.blob_write(&mut writer, buf.get(..n).unwrap_or_default())?;
-    }
 }

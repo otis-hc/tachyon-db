@@ -221,6 +221,46 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     }
 }
 
+impl<K: Key + ?Sized, V: crate::record::Record> Table<'_, K, V> {
+    /// Opens one struct field as a seekable stream of its encoded bytes.
+    /// Positions are relative to the field. Strings contain UTF-8 and
+    /// `Vec<u8>` contains the raw bytes. An absent optional field is empty.
+    /// Returns `None` for a missing key.
+    ///
+    /// ```
+    /// use std::io::Read;
+    /// use tachyon_db::{Db, Options, record};
+    /// record! {
+    ///     pub struct Track => TrackRef {
+    ///         pub title: String,
+    ///         pub audio: Vec<u8>,
+    ///     }
+    /// }
+    /// # fn main() -> tachyon_db::Result<()> {
+    /// let db = Db::in_memory(Options::default())?;
+    /// let track = Track { title: "Blue".into(), audio: vec![7; 1 << 20] };
+    /// db.write(|tx| tx.table::<u64, Track>("music")?.insert(1, &track).map(drop))?;
+    /// let rx = db.begin_read();
+    /// let music = rx.table::<u64, Track>("music")?;
+    /// let mut title = String::new();
+    /// music.field_reader(1, "title")?.unwrap().read_to_string(&mut title)?;
+    /// assert_eq!(title, "Blue");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`InvalidName`](crate::Error::InvalidName) for a field `V`
+    /// doesn't declare, and fails if the backend does or stored data fails
+    /// its checks.
+    pub fn field_reader(&self, key: impl AsValue<K>, field: &str) -> Result<Option<BlobReader>> {
+        let index = crate::record::field_index::<V>(field)?;
+        self.encoded_reader(key)?
+            .map(|reader| crate::record::field_reader::<V>(reader, index))
+            .transpose()
+    }
+}
+
 impl<K: Key + ?Sized> Table<'_, K, [u8]> {
     /// Opens the value under `key` as a stream, which reads it in constant
     /// memory however large it is. The reader keeps this transaction's snapshot
@@ -253,6 +293,12 @@ impl<K: Key + ?Sized> Table<'_, K, [u8]> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn reader(&self, key: impl AsValue<K>) -> Result<Option<BlobReader>> {
+        self.encoded_reader(key)
+    }
+}
+
+impl<K: Key + ?Sized, V: Value + ?Sized> Table<'_, K, V> {
+    fn encoded_reader(&self, key: impl AsValue<K>) -> Result<Option<BlobReader>> {
         let Some(entry) = with_key(key, |key| btree::get(self.txn, self.root, key))? else {
             return Ok(None);
         };
@@ -350,7 +396,7 @@ fn decode_entry<K: Key + ?Sized, V: Value + ?Sized>(
     entry: &btree::Entry,
 ) -> Result<(K::Owned, V::Owned)> {
     let key = K::decode(entry.key())?;
-    let value = blob::with_value(src.pager(), entry.value(), V::decode)?;
+    let value = blob::owned::<V>(src.pager(), entry.value())?;
     Ok((key, value))
 }
 
@@ -362,7 +408,7 @@ fn get<V: Value + ?Sized>(
     key: &[u8],
 ) -> Result<Option<V::Owned>> {
     btree::get(src, root, key)?
-        .map(|entry| blob::with_value(src.pager(), entry.value(), V::decode))
+        .map(|entry| blob::owned::<V>(src.pager(), entry.value()))
         .transpose()
 }
 

@@ -128,17 +128,12 @@ pub(crate) fn release(ws: &WriteSet, stored: &[u8]) -> Result<()> {
         .try_for_each(|e| ws.alloc().free_later(ws.txn, e.start, e.pages))
 }
 
-/// Runs `f` on the value's bytes, reading a blob fully and checking its
-/// checksum into a buffer wiped afterwards.
+/// Decodes a value, letting byte and string types take the blob buffer.
 #[inline]
-pub(crate) fn with_value<T>(
-    pager: &Pager,
-    stored: &[u8],
-    f: impl FnOnce(&[u8]) -> Result<T>,
-) -> Result<T> {
+pub(crate) fn owned<V: crate::Value + ?Sized>(pager: &Pager, stored: &[u8]) -> Result<V::Owned> {
     match decode(stored)? {
-        Stored::Inline(value) => f(value),
-        Stored::Blob(blob) => f(&read_all(pager, &blob)?),
+        Stored::Inline(value) => V::decode(value),
+        Stored::Blob(blob) => V::decode_buffer(&mut read_all(pager, &blob)?.0),
     }
 }
 
@@ -146,7 +141,9 @@ pub(crate) fn with_value<T>(
 /// from `budget` (see [`spend`]).
 pub(crate) fn verify(pager: &Pager, blob: &BlobRef, budget: &mut u64) -> Result<()> {
     spend(budget, blob.extents.iter().map(|e| e.pages).sum())?;
-    for_each_batch(pager, blob, |_| {})
+    let mut batches = Batches::new(pager, blob)?;
+    while batches.next()?.is_some() {}
+    Ok(())
 }
 
 /// Most extents a reference may hold and still fit inline.
@@ -194,6 +191,9 @@ impl BlobRef {
             BlobId::Plain(r.u64()?)
         };
         let (txn, count) = (r.u64()?, r.u16()?);
+        if count == 0 || r.remaining() != usize::from(count).saturating_mul(EXTENT_LEN) {
+            return Err(Error::Corruption("bad blob extent count"));
+        }
         let extents = (0..count)
             .map(|_| {
                 Ok(Extent {
@@ -203,9 +203,9 @@ impl BlobRef {
             })
             .collect::<Result<Vec<_>>>()?;
         if len == 0
-            || extents
-                .iter()
-                .any(|e| e.pages == 0 || e.start < FIRST_DATA_PAGE)
+            || extents.iter().any(|e| {
+                e.pages == 0 || e.start < FIRST_DATA_PAGE || e.start.checked_add(e.pages).is_none()
+            })
         {
             return Err(Error::Corruption("malformed blob reference"));
         }
@@ -217,15 +217,15 @@ impl BlobRef {
         })
     }
 
-    /// Checks that the extents have room for the length.
+    /// Only the final page may have padding.
     pub(crate) fn check_len(&self, pager: &Pager) -> Result<()> {
         let payload = to_u64(pager.blob_payload());
         let total = self
             .extents
             .iter()
             .try_fold(0, |sum, e| add(sum, e.pages))?;
-        if mul(total, payload)? < self.len {
-            return Err(Error::Corruption("blob longer than its extents"));
+        if total != self.len.div_ceil(payload) {
+            return Err(Error::Corruption("blob length disagrees with its extents"));
         }
         Ok(())
     }
@@ -274,65 +274,122 @@ fn open_crc_pages(id: u64, first: u64, pages: &mut Vec<u8>, page_size: usize) ->
     Ok(())
 }
 
-/// Reads and checks contiguous pages of a blob from its page `first`, at most
-/// a batch, leaving what they hold in `out`.
-pub(crate) fn load_pages(
-    pager: &Pager,
-    blob: &BlobRef,
+/// One verified batch and its location in the extent list.
+struct Pages {
+    check: Check,
+    bytes: Wiped<u8>,
+    extent: usize,
     first: u64,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let mut skip = first;
-    for e in &blob.extents {
-        if skip >= e.pages {
-            skip = skip.saturating_sub(e.pages);
-            continue;
-        }
-        let run = e.pages.saturating_sub(skip).min(to_u64(BATCH_PAGES));
-        out.resize(to_usize(mul(run, to_u64(pager.page_size()))?)?, 0);
-        return pager.read_verified(add(e.start, skip)?, out, |pages| {
-            match (blob.id, pager.crypt()) {
-                (BlobId::Sealed(id), Some(crypt)) => {
-                    crypto::open_blob_pages(&*crypt.blob_key(&id)?, first, pages, pager.page_size())
-                }
-                (BlobId::Plain(id), None) => open_crc_pages(id, first, pages, pager.page_size()),
-                _ => Err(Error::Corruption("blob of the wrong kind")),
-            }
-        });
-    }
-    Err(Error::Corruption("blob longer than its extents"))
 }
 
-/// Hands every batch of a blob's bytes to `f`, in order.
-pub(crate) fn for_each_batch(
-    pager: &Pager,
-    blob: &BlobRef,
-    mut f: impl FnMut(&[u8]),
-) -> Result<()> {
-    let mut left = blob.len;
-    let mut page = 0;
-    let mut batch = Wiped::default();
-    while left > 0 {
-        load_pages(pager, blob, page, &mut batch)?;
-        let bytes = to_u64(batch.len()).min(left);
-        let held = batch.get(..to_usize(bytes)?).ok_or_else(overflow)?;
-        f(held);
-        left = left.saturating_sub(bytes);
-        let run = batch.len().div_ceil(pager.blob_payload().max(1));
-        page = add(page, to_u64(run))?;
+enum Check {
+    Plain(u64),
+    Sealed(Box<dyn crypto::PageKey>),
+}
+
+impl Pages {
+    fn new(pager: &Pager, blob: &BlobRef) -> Result<Self> {
+        blob.check_len(pager)?;
+        let check = match (blob.id, pager.crypt()) {
+            (BlobId::Sealed(id), Some(crypt)) => Check::Sealed(crypt.blob_key(&id)?),
+            (BlobId::Plain(id), None) => Check::Plain(id),
+            _ => return Err(Error::Corruption("blob of the wrong kind")),
+        };
+        Ok(Self {
+            check,
+            bytes: Wiped::default(),
+            extent: 0,
+            first: 0,
+        })
     }
-    Ok(())
+
+    /// Reads up to `limit` pages starting at blob page `page`.
+    fn load(&mut self, pager: &Pager, extents: &[Extent], page: u64, limit: u64) -> Result<()> {
+        if page < self.first {
+            self.extent = 0;
+            self.first = 0;
+        }
+        let (start, run) = loop {
+            let e = extents
+                .get(self.extent)
+                .ok_or(Error::Corruption("blob longer than its extents"))?;
+            let skip = page.saturating_sub(self.first);
+            if skip < e.pages {
+                break (
+                    add(e.start, skip)?,
+                    e.pages
+                        .saturating_sub(skip)
+                        .min(to_u64(BATCH_PAGES))
+                        .min(limit),
+                );
+            }
+            self.first = add(self.first, e.pages)?;
+            self.extent = self.extent.saturating_add(1);
+        };
+        let size = to_usize(mul(run, to_u64(pager.page_size()))?)?;
+        if size > self.bytes.capacity() {
+            crypto::wipe_plaintext(&mut self.bytes);
+        }
+        self.bytes.resize(size, 0);
+        pager.read_verified(start, &mut self.bytes, |pages| match &self.check {
+            Check::Plain(id) => open_crc_pages(*id, page, pages, pager.page_size()),
+            Check::Sealed(key) => crypto::open_blob_pages(&**key, page, pages, pager.page_size()),
+        })
+    }
+}
+
+/// Sequential batches borrow one reusable buffer.
+pub(crate) struct Batches<'a> {
+    pager: &'a Pager,
+    blob: &'a BlobRef,
+    pages: Pages,
+    pos: u64,
+}
+
+impl<'a> Batches<'a> {
+    pub(crate) fn new(pager: &'a Pager, blob: &'a BlobRef) -> Result<Self> {
+        Ok(Self {
+            pager,
+            blob,
+            pages: Pages::new(pager, blob)?,
+            pos: 0,
+        })
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<&[u8]>> {
+        let left = self.blob.len.saturating_sub(self.pos);
+        if left == 0 {
+            return Ok(None);
+        }
+        let page = self
+            .pos
+            .checked_div(to_u64(self.pager.blob_payload()))
+            .ok_or_else(overflow)?;
+        self.pages
+            .load(self.pager, &self.blob.extents, page, to_u64(BATCH_PAGES))?;
+        let bytes = to_u64(self.pages.bytes.len()).min(left);
+        self.pos = add(self.pos, bytes)?;
+        Ok(Some(
+            self.pages
+                .bytes
+                .get(..to_usize(bytes)?)
+                .ok_or_else(overflow)?,
+        ))
+    }
 }
 
 pub(crate) fn read_all(pager: &Pager, blob: &BlobRef) -> Result<Wiped<u8>> {
-    blob.check_len(pager)?;
+    let mut batches = Batches::new(pager, blob)?;
     // Checked first, as a corrupt length must not reach the allocator.
     if blob.len > pager.io().size()? {
         return Err(Error::Corruption("blob longer than the file"));
     }
     // Exact, so filling it never leaves a copy behind in a smaller one.
     let mut out = Wiped(Vec::new());
-    out.reserve_exact(to_usize(blob.len)?);
-    for_each_batch(pager, blob, |bytes| out.extend_from_slice(bytes))?;
+    out.try_reserve_exact(to_usize(blob.len)?)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+    while let Some(bytes) = batches.next()? {
+        out.extend_from_slice(bytes);
+    }
     Ok(out)
 }

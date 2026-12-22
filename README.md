@@ -174,8 +174,43 @@ fn main() -> tachyon_db::Result<()> {
 
 Records take the idea of `rkyv`, a flat buffer read through relative offsets,
 without its `unsafe`. Fields are decoded by safe code, so nothing needs alignment
-or padding, and each one is checked as it's read, so reading one field of a large
-record costs the same as reading it from a small one.
+or padding. A view decodes only the fields you ask for, but `Ref::value()`
+first loads the entire encoded record.
+
+For a music table with a `String` title and a `Vec<u8>` audio file in the same
+`record!` struct, use `Table::field_reader` to read just the title or stream
+the audio. The reader checks the pages it reads and seeks relative to the
+start of the field.
+
+```rust
+use std::io::{Read, Seek, SeekFrom};
+use tachyon_db::{Db, Result, record};
+
+record! {
+    pub struct Track => TrackRef {
+        pub title: String,
+        pub audio: Vec<u8>,
+    }
+}
+
+fn preview(db: &Db, id: u64, offset: u64, out: &mut impl std::io::Write) -> Result<()> {
+    let rx = db.begin_read();
+    let tracks = rx.table::<u64, Track>("music")?;
+    if let Some(mut title) = tracks.field_reader(id, "title")? {
+        let mut text = String::new();
+        title.read_to_string(&mut text)?;
+        println!("{text}");
+    }
+    if let Some(mut audio) = tracks.field_reader(id, "audio")? {
+        audio.seek(SeekFrom::Start(offset))?;
+        std::io::copy(&mut audio.take(65_536), out)?;
+    }
+    Ok(())
+}
+```
+
+Inserting or replacing a struct still encodes the whole row. For streaming
+uploads or frequent tag edits, see [Staging large values](#staging-large-values).
 
 They're also compact. Fixed fields sit at constant offsets, offsets are only as
 wide as the record's length needs, and a `{ id: u64, name: String }` costs its
@@ -244,10 +279,14 @@ exactly what the rows call for.
 
 ## Changing tables
 
-A record gains fields in a `version` block. Rows written before it stay as they
-are and read the new fields as `None`, so adding one rewrites nothing. A table
-written by an unversioned record gets a one-byte version on each row, the first
-time it's opened for writing under a versioned one.
+A record gains optional fields in a `version` block. The first time a table
+of unversioned records opens for writing under a versioned declaration, the
+database rewrites each row to prepend a version byte. Large values stream
+through fixed-size buffers. On the file engine, allow room on disk for a
+second copy of the table during this upgrade.
+
+Later versions leave existing rows in place. Fields added after a row was
+written read as `None`.
 
 Anything else, such as a field removed or retyped, or a new key type, is a
 `WriteTxn::convert`, which moves every row through a function into a table of

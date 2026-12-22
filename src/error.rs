@@ -62,7 +62,8 @@ pub enum Error {
     /// opening changed the table's indexes; open it again.
     TableIndexed(String),
     /// A table or index name holds a `\0`, which separates them in the
-    /// catalog, or an index name is empty or declared twice.
+    /// catalog, an index name is empty or declared twice, or a record has no
+    /// field of this name.
     InvalidName(String),
     /// A table with this name already exists.
     TableExists(String),
@@ -121,7 +122,7 @@ impl fmt::Display for Error {
                     "table {name:?} has indexes; change it through WriteTxn::indexed"
                 )
             }
-            Self::InvalidName(name) => write!(f, "invalid table or index name {name:?}"),
+            Self::InvalidName(name) => write!(f, "invalid name {name:?}"),
             Self::TableExists(name) => write!(f, "table {name:?} already exists"),
             Self::WriteConflict => f.write_str("a concurrent transaction wrote the same row"),
             Self::Unsupported(what) => write!(f, "not supported by this engine: {what}"),

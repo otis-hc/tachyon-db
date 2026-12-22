@@ -207,22 +207,21 @@ fn move_blob(
         return Ok(0);
     }
     let mut writer = ExtentWriter::new();
-    let mut failed = None;
-    let read = blob::for_each_batch(pager, old, |bytes| {
-        if failed.is_none() {
-            failed = writer
-                .write(pager, &mut Below(&mut *ws, above), bytes)
-                .err();
+    let mut batches = blob::Batches::new(pager, old)?;
+    loop {
+        let bytes = match batches.next() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            // A damaged blob stays where it is, for its reads to report.
+            Err(_) => {
+                writer.abort(ws)?;
+                return Ok(size);
+            }
+        };
+        if let Err(e) = writer.write(pager, &mut Below(&mut *ws, above), bytes) {
+            writer.abort(ws)?;
+            return Err(e);
         }
-    });
-    if let Some(e) = failed {
-        writer.abort(ws)?;
-        return Err(e);
-    }
-    // A damaged blob stays where it is, for its reads to report.
-    if read.is_err() {
-        writer.abort(ws)?;
-        return Ok(size);
     }
     let copy = writer.finish(pager, &mut Below(&mut *ws, above))?;
     if let Written::Blob(placed) = &copy

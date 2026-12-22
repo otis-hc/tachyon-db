@@ -51,7 +51,10 @@ fn versions_add_fields_to_existing_rows() {
     db.write(|tx| {
         let mut users = tx.table::<u64, UserV1>("users")?;
         for id in 0..rand::random_range(50..300) {
-            let user = random_user(id);
+            let mut user = random_user(id);
+            if id == 0 {
+                user.name = rand::random::<u64>().to_string().repeat(65_536);
+            }
             users.insert(
                 id,
                 UserV1 {
@@ -115,6 +118,8 @@ fn versions_add_fields_to_existing_rows() {
             user.email.as_deref()
         );
         assert_eq!(view.age().unwrap(), user.age);
+        let age = users.field_reader(*id, "age").unwrap().unwrap();
+        assert_eq!(age.is_empty(), user.age.is_none());
     }
     for older in [
         rx.table::<u64, UserV1>("users").map(drop),

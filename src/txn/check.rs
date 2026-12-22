@@ -27,7 +27,7 @@ impl WriteTxn {
         let mut tables = Vec::new();
         let mut budget = st.ws.alloc().next_page();
         if let Some(catalog) = st.catalog {
-            walk_ordered(&disk, catalog, &mut budget, &mut |ptr, node| {
+            walk_ordered(&disk, catalog, &mut budget, &mut |ptr, node, _| {
                 used.push((ptr.page, 1));
                 if let Node::Leaf(leaf) = node {
                     for (_, value) in leaf.entries() {
@@ -40,23 +40,19 @@ impl WriteTxn {
         for table in tables {
             let mut entries = 0u64;
             if let Some(root) = table.root {
-                let mut blobs = Vec::new();
-                walk_ordered(&disk, root, &mut budget, &mut |ptr, node| {
+                walk_ordered(&disk, root, &mut budget, &mut |ptr, node, remaining| {
                     used.push((ptr.page, 1));
                     if let Node::Leaf(leaf) = node {
                         for (_, value) in leaf.entries() {
                             entries = entries.saturating_add(1);
                             if let Stored::Blob(b) = blob::decode(value)? {
                                 used.extend(b.extents.iter().map(|e| (e.start, e.pages)));
-                                blobs.push(b);
+                                blob::verify(&db.pager, &b, remaining)?;
                             }
                         }
                     }
                     Ok(())
                 })?;
-                for b in &blobs {
-                    blob::verify(&db.pager, b, &mut budget)?;
-                }
             }
             if entries != table.len {
                 return Err(Error::Corruption("table entry count is wrong"));
@@ -97,7 +93,7 @@ fn walk_ordered(
     disk: &Disk<'_>,
     root: NodePtr,
     budget: &mut u64,
-    visit: &mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
+    visit: &mut dyn FnMut(&NodePtr, &Node, &mut u64) -> Result<()>,
 ) -> Result<()> {
     Ordered {
         disk,
@@ -111,7 +107,7 @@ fn walk_ordered(
 struct Ordered<'a, 'p> {
     disk: &'a Disk<'p>,
     budget: &'a mut u64,
-    visit: &'a mut dyn FnMut(&NodePtr, &Node) -> Result<()>,
+    visit: &'a mut dyn FnMut(&NodePtr, &Node, &mut u64) -> Result<()>,
     leaf_depth: Option<usize>,
 }
 
@@ -129,7 +125,7 @@ impl Ordered<'_, '_> {
         }
         spend(self.budget, 1)?;
         let node = self.disk.node(&ptr)?;
-        (self.visit)(&ptr, &node)?;
+        (self.visit)(&ptr, &node, self.budget)?;
         let keys = match &*node {
             Node::Leaf(leaf) => {
                 if *self.leaf_depth.get_or_insert(depth) != depth {

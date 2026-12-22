@@ -906,6 +906,27 @@ impl WriteTxn {
         })
     }
 
+    /// Streams a stored blob into this transaction, optionally prepending
+    /// a record version. Source and destination page sizes may differ.
+    pub(crate) fn copy_blob(
+        &self,
+        index: usize,
+        source: &Pager,
+        blob: &blob::BlobRef,
+        prefix: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.st()?.table(index)?;
+        self.st_mut()?.mutate(|st| {
+            let mut writer = self.extent_writer();
+            self.write_blob(st, &mut writer, prefix)?;
+            let mut batches = blob::Batches::new(source, blob)?;
+            while let Some(bytes) = batches.next()? {
+                self.write_blob(st, &mut writer, bytes)?;
+            }
+            self.finish_blob(st, writer)
+        })
+    }
+
     /// Takes a staged blob into the transaction and returns its stored form.
     pub(crate) fn attach_blob(&self, index: usize, mut blob: StagedBlob) -> Result<Vec<u8>> {
         let mut st = self.st_mut()?;

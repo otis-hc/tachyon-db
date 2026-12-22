@@ -106,6 +106,7 @@ fn streams_and_reuses_space() {
 fn damage_fails_every_read_of_its_page() {
     const PIECE: usize = 2048;
     for encryption in plain_and_each_provider().take(2) {
+        let payload = PAGE - if encryption.is_some() { 16 } else { 4 };
         // The other modes would repair the damage.
         let options = Options {
             encryption,
@@ -127,6 +128,14 @@ fn damage_fails_every_read_of_its_page() {
         let rx = db.begin_read();
         let table = rx.table::<u64, [u8]>("blobs").unwrap();
         let mut reader = table.reader(1).unwrap().unwrap();
+
+        // The second read reaches the damaged page only through read-ahead.
+        let start = (damaged - FIRST_DATA_PAGE - 4) * payload;
+        reader.seek(SeekFrom::Start(start as u64)).unwrap();
+        let mut good = vec![0; payload];
+        reader.read_exact(&mut good).unwrap();
+        reader.read_exact(&mut good).unwrap();
+        assert_eq!(good, data[start + payload..start + 2 * payload]);
 
         let mut failed = 0;
         let mut piece = [0; PIECE];
@@ -325,4 +334,102 @@ fn a_rolled_back_blob_page_is_never_streamed() {
         assert!(read.is_err());
         assert!(table.get(1).is_err());
     }
+}
+
+tachyon_db::record! {
+    pub struct Track => TrackRef {
+        pub duration: u32,
+        pub title: String,
+        pub audio: Vec<u8>,
+        pub artist: String,
+    }
+}
+
+#[test]
+fn stream_record_fields_without_loading_the_track() {
+    let disk = Faulty::new(Memory::new());
+    let db = Db::open_with(disk.clone(), Options::default()).unwrap();
+    for size in [23, LARGE] {
+        let song = Track {
+            duration: rand::random(),
+            title: "Title".into(),
+            audio: bytes(size),
+            artist: "Artist".into(),
+        };
+        db.write(|tx| tx.table::<u64, Track>("music")?.insert(1, &song).map(drop))
+            .unwrap();
+        let rx = db.begin_read();
+        let table = rx.table::<u64, Track>("music").unwrap();
+        disk.take_bytes_read();
+        for (name, expected) in [("title", &song.title), ("artist", &song.artist)] {
+            let mut text = String::new();
+            table
+                .field_reader(1, name)
+                .unwrap()
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(&text, expected);
+        }
+        assert!(disk.take_bytes_read() <= 5 * PAGE as u64);
+        let mut audio = table.field_reader(1, "audio").unwrap().unwrap();
+        assert_eq!(audio.len(), size as u64);
+        audio.seek(SeekFrom::End(-10)).unwrap();
+        let mut tail = Vec::new();
+        audio.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, song.audio[size - 10..]);
+        audio.rewind().unwrap();
+        let mut data = Vec::new();
+        audio.read_to_end(&mut data).unwrap();
+        assert!(data == song.audio);
+        for key in [1, 2] {
+            assert!(matches!(
+                table.field_reader(key, "missing"),
+                Err(tachyon_db::Error::InvalidName(_))
+            ));
+        }
+        assert!(table.field_reader(2, "audio").unwrap().is_none());
+    }
+}
+
+#[test]
+fn short_seeks_across_staged_extents_retry_at_the_same_offset() {
+    let disk = Faulty::new(Memory::new());
+    let db = Db::open_with(disk.clone(), Options::default()).unwrap();
+    let data = bytes(LARGE);
+    let mut stager = db.stage().unwrap();
+    let mut other = db.stage().unwrap();
+    for part in data.chunks(1 << 20) {
+        stager.write_all(part).unwrap();
+        other.write_all(part).unwrap();
+    }
+    let tx = db.begin_write().unwrap();
+    tx.table::<u64, [u8]>("blobs")
+        .unwrap()
+        .attach(1, stager.finish().unwrap())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(other);
+    let rx = db.begin_read();
+    let mut reader = rx
+        .table::<u64, [u8]>("blobs")
+        .unwrap()
+        .reader(1)
+        .unwrap()
+        .unwrap();
+    disk.take_bytes_read();
+    for at in [3 << 20, 17, 2 << 20] {
+        reader.seek(SeekFrom::Start(at as u64)).unwrap();
+        let mut sample = [0; 24];
+        if at == 17 {
+            disk.fail_reads(0, 4);
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            assert!(reader.read(&mut sample).is_err());
+            assert_eq!(reader.stream_position().unwrap(), at as u64);
+        }
+        reader.read_exact(&mut sample).unwrap();
+        assert_eq!(sample, data[at..at + sample.len()]);
+        assert!(disk.take_bytes_read() <= 2 * PAGE as u64);
+    }
+    db.check_integrity().unwrap();
 }

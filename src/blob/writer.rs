@@ -102,6 +102,7 @@ const fn unwritten() -> BlobRef {
 pub(crate) struct ExtentWriter {
     buf: Wiped<u8>,
     blob: BlobRef,
+    key: Option<Box<dyn crypto::PageKey>>,
     /// Pages written so far.
     pages: u64,
     /// Values shorter stay inline; by default, those that fit a leaf.
@@ -111,7 +112,8 @@ pub(crate) struct ExtentWriter {
 impl ExtentWriter {
     pub(crate) fn new() -> Self {
         Self {
-            buf: Wiped(Vec::with_capacity(CHUNK)),
+            buf: Wiped::default(),
+            key: None,
             blob: unwritten(),
             pages: 0,
             inline: None,
@@ -136,11 +138,20 @@ impl ExtentWriter {
             .checked_div(pager.page_size())
             .unwrap_or(0)
             .saturating_mul(payload);
+        self.blob.len = add(self.blob.len, to_u64(data.len()))?;
         while !data.is_empty() {
+            if self.buf.is_empty() && data.len() >= limit {
+                let (chunk, rest) = data.split_at(limit);
+                self.write_pages(pager, to, chunk)?;
+                data = rest;
+                continue;
+            }
+            if self.buf.capacity() == 0 {
+                self.buf.reserve_exact(limit);
+            }
             let room = limit.saturating_sub(self.buf.len());
             let (head, rest) = data.split_at(room.min(data.len()));
             self.buf.extend_from_slice(head);
-            self.blob.len = add(self.blob.len, to_u64(head.len()))?;
             data = rest;
             if self.buf.len() >= limit {
                 self.flush(pager, to)?;
@@ -153,10 +164,12 @@ impl ExtentWriter {
     pub(crate) fn finish(&mut self, pager: &Pager, to: &mut dyn Place) -> Result<Written> {
         let limit = self.inline.unwrap_or_else(|| max_inline(pager.page_size()));
         if self.blob.extents.is_empty() && self.buf.len() < limit {
+            self.blob.len = 0;
             return Ok(Written::Inline(mem::take(&mut self.buf)));
         }
         self.flush(pager, to)?;
         self.pages = 0;
+        self.key = None;
         Ok(Written::Blob(mem::replace(&mut self.blob, unwritten())))
     }
 
@@ -186,17 +199,29 @@ impl ExtentWriter {
         let payload = pager.blob_payload();
         let count = self.buf.len().div_ceil(payload);
         self.buf.resize(count.saturating_mul(payload), 0);
+        let mut buf = mem::take(&mut self.buf);
+        self.write_pages(pager, to, &buf)?;
+        buf.clear();
+        self.buf = buf;
+        Ok(())
+    }
+
+    fn write_pages(&mut self, pager: &Pager, to: &mut dyn Place, plain: &[u8]) -> Result<()> {
+        let payload = pager.blob_payload();
+        let count = plain.len().div_ceil(payload);
         if self.pages == 0 {
             self.blob.id = BlobId::new(pager)?;
-        }
-        let data = match (self.blob.id, pager.crypt()) {
-            (BlobId::Sealed(id), Some(crypt)) => {
-                crypto::seal_blob_pages(&*crypt.blob_key(&id)?, self.pages, &self.buf, payload)?
+            if let (BlobId::Sealed(id), Some(crypt)) = (self.blob.id, pager.crypt()) {
+                self.key = Some(crypt.blob_key(&id)?);
             }
-            (BlobId::Plain(id), None) => seal_crc_pages(id, self.pages, &self.buf, payload),
+        }
+        let data = match (self.blob.id, self.key.as_deref()) {
+            (BlobId::Sealed(_), Some(key)) => {
+                crypto::seal_blob_pages(key, self.pages, plain, payload)?
+            }
+            (BlobId::Plain(id), None) => seal_crc_pages(id, self.pages, plain, payload),
             _ => return Err(Error::Corruption("blob of the wrong kind")),
         };
-        self.buf.clear();
         self.pages = add(self.pages, to_u64(count))?;
         let mut writes = Vec::new();
         let mut left = &data[..];
@@ -211,6 +236,12 @@ impl ExtentWriter {
                     start,
                     pages: placed,
                 }),
+            }
+            if placed == run && writes.is_empty() {
+                return pager.write(vec![PageWrite {
+                    offset: pager.offset(start)?,
+                    data,
+                }]);
             }
             let (head, rest) = left.split_at(to_usize(placed)?.saturating_mul(pager.page_size()));
             writes.push(PageWrite {

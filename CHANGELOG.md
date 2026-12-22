@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.3.2] - 2026-12-22
+
+### Added
+
+- `Table::field_reader` streams a single encoded field of a `record!` struct
+  with field-relative seeks, so reading tags can skip the media in the same row.
+  An unknown field name returns `Error::InvalidName`.
+- The `record::Record` trait, implemented by `record!` structs.
+
+### Changed
+
+- `crc-turbo-rs` 0.2. Checksum values and the file format are unchanged.
+- Owned records decode `Vec<u8>` fields in bulk. Blob writes avoid a batch
+  copy when the pages fit in one run, and file integrity checks verify blobs
+  as they visit each leaf.
+- Adding the first record version and copying a database stream large values
+  through fixed-size buffers. Owned reads of byte and string values reuse the
+  verified buffer.
+- Small random reads skip read-ahead. Sequential reads track the current
+  extent and encrypted streams derive their page key once per blob.
+
+### Fixed
+
+- Blob reads reject malformed extent counts and lengths, return an error on
+  failed buffer reservation, and stream past the 32-bit address space limit
+  on 32-bit targets. Empty reads no longer fetch pages.
+- Damage in read-ahead pages no longer prevents a read of healthy pages.
+  A failed read or backend panic invalidates the reader's cached batch.
+
 ## [0.3.1] - 2026-12-17
 
 ### Added
