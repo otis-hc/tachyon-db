@@ -25,26 +25,40 @@ pub(crate) struct Version<'a> {
     pub(crate) payload: &'a [u8],
 }
 
+/// `xmin`, `xmax` and the payload's length.
+const VERSION_HEADER: usize = 20;
+
 pub(crate) fn decode(chain: &[u8]) -> Result<Vec<Version<'_>>> {
-    let mut r = Reader::new(chain);
-    if r.u8()? != 0 {
-        return Err(Error::Corruption("malformed version chain"));
-    }
+    let mut r = chain_reader(chain)?;
     let mut out = Vec::new();
     while !r.is_empty() {
-        let (xmin, xmax) = (r.u64()?, r.u64()?);
-        let len = to_usize(u64::from(r.u32()?))?;
-        out.push(Version {
-            xmin,
-            xmax,
-            payload: r.take(len)?,
-        });
+        out.push(next_version(&mut r)?);
     }
     Ok(out)
 }
 
+fn chain_reader(chain: &[u8]) -> Result<Reader<'_>> {
+    let mut r = Reader::new(chain);
+    if r.u8()? != 0 {
+        return Err(Error::Corruption("malformed version chain"));
+    }
+    Ok(r)
+}
+
+fn next_version<'a>(r: &mut Reader<'a>) -> Result<Version<'a>> {
+    let (xmin, xmax) = (r.u64()?, r.u64()?);
+    let len = to_usize(u64::from(r.u32()?))?;
+    Ok(Version {
+        xmin,
+        xmax,
+        payload: r.take(len)?,
+    })
+}
+
 pub(crate) fn encode(versions: &[Version<'_>]) -> Result<Vec<u8>> {
-    let mut out = vec![0];
+    let size = |v: &Version<'_>| VERSION_HEADER.saturating_add(v.payload.len());
+    let mut out = Vec::with_capacity(versions.iter().map(size).sum::<usize>().saturating_add(1));
+    out.put_u8(0);
     for v in versions {
         out.put_u64(v.xmin);
         out.put_u64(v.xmax);
@@ -86,20 +100,25 @@ impl Snapshot {
 
     /// The payload of the version this snapshot sees.
     pub(crate) fn visible<'a>(&self, chain: &'a [u8]) -> Result<Option<&'a [u8]>> {
-        Ok(decode(chain)?
-            .into_iter()
-            .find(|v| self.sees(v.xmin) && !self.sees(v.xmax))
-            .map(|v| v.payload))
+        let mut r = chain_reader(chain)?;
+        while !r.is_empty() {
+            let v = next_version(&mut r)?;
+            if self.sees(v.xmin) && !self.sees(v.xmax) {
+                return Ok(Some(v.payload));
+            }
+        }
+        Ok(None)
     }
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
         let mut st = lock(&self.xact.state);
-        if let Some(count) = st.snapshots.get_mut(&self.horizon) {
+        let span = (self.horizon, self.xmax);
+        if let Some(count) = st.snapshots.get_mut(&span) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                st.snapshots.remove(&self.horizon);
+                st.snapshots.remove(&span);
             }
         }
     }
@@ -117,8 +136,8 @@ pub(crate) enum Change<'a> {
 pub(crate) struct Applied {
     /// The new chain, unless nothing changed.
     pub(crate) chain: Option<Vec<u8>>,
-    /// The payload the writer saw, if any.
-    pub(crate) old: Option<Vec<u8>>,
+    /// Whether the writer saw a row.
+    pub(crate) existed: bool,
     /// Payloads the change dropped: the writer's own it replaced, and those
     /// pruned as dead to every snapshot.
     pub(crate) dropped: Vec<Vec<u8>>,
@@ -138,15 +157,13 @@ pub(crate) fn apply(
     versions.retain(|v| !status.aborted(v.xmin));
     let mut applied = Applied {
         chain: None,
-        old: None,
+        existed: false,
         dropped: Vec::new(),
     };
     let top = versions.first_mut();
     match top {
         Some(top) if top.xmin == own => {
-            if top.xmax != own {
-                applied.old = Some(top.payload.to_vec());
-            }
+            applied.existed = top.xmax != own;
             match change {
                 Change::Put(payload) => {
                     applied.dropped.push(top.payload.to_vec());
@@ -160,9 +177,8 @@ pub(crate) fn apply(
         Some(top) if !snap.committed(top.xmin) => return Err(Error::WriteConflict),
         Some(top) => {
             let live = top.xmax == 0 || status.aborted(top.xmax);
-            if live {
-                applied.old = Some(top.payload.to_vec());
-            } else if top.xmax != own && !snap.committed(top.xmax) {
+            applied.existed = live;
+            if !live && top.xmax != own && !snap.committed(top.xmax) {
                 return Err(Error::WriteConflict);
             }
             match change {
@@ -211,8 +227,9 @@ struct XactState {
     /// Running transactions, by id, with their snapshots' horizons.
     active: BTreeMap<u64, u64>,
     aborted: Aborted,
-    /// Live snapshots, counted by horizon.
-    snapshots: BTreeMap<u64, usize>,
+    /// Live snapshots, counted by horizon and `xmax`: ids below the one are
+    /// seen, and from the other on they aren't.
+    snapshots: BTreeMap<(u64, u64), usize>,
 }
 
 /// A transaction's status as of now, for writes and pruning.
@@ -220,7 +237,10 @@ struct XactState {
 pub(crate) struct Status {
     aborted: Aborted,
     /// Versions deleted by a committed id below this are dead to everyone.
-    horizon: u64,
+    pub(crate) horizon: u64,
+    pub(crate) next: u64,
+    /// See [`XactState::snapshots`].
+    snapshots: Vec<(u64, u64)>,
     /// See [`Status::writer_horizon`].
     writers: u64,
 }
@@ -240,14 +260,27 @@ impl Status {
         &self.aborted
     }
 
-    /// Drops the versions of aborted ids and those every snapshot sees
-    /// deleted, handing the payloads of the latter to `dead`.
+    /// Whether every live snapshot sees `v` deleted or doesn't see it at all.
+    /// Later ones see it deleted: an id still running has a live snapshot,
+    /// unless the log failed, after which nothing changes.
+    fn between_snapshots(&self, v: &Version<'_>) -> bool {
+        let unseen = |&(horizon, xmax): &(u64, u64)| v.xmax < horizon || v.xmin >= xmax;
+        v.xmax < self.next && self.snapshots.iter().all(unseen)
+    }
+
+    /// Drops the versions of aborted ids and those no snapshot sees, handing
+    /// the payloads of the latter to `dead`. The newest stays until every
+    /// snapshot sees it deleted, for writers that don't to conflict with.
     pub(crate) fn prune(&self, versions: &mut Vec<Version<'_>>, dead: &mut dyn FnMut(&[u8])) {
+        let mut newest = true;
         versions.retain(|v| {
             if self.aborted(v.xmin) {
                 return false;
             }
-            let gone = v.xmax != 0 && v.xmax < self.horizon && !self.aborted(v.xmax);
+            let replaced = !std::mem::take(&mut newest);
+            let gone = v.xmax != 0
+                && !self.aborted(v.xmax)
+                && (v.xmax < self.horizon || replaced && self.between_snapshots(v));
             if gone {
                 dead(v.payload);
             }
@@ -274,8 +307,10 @@ impl Xact {
 
     fn snapshot(self: &Arc<Self>, st: &mut XactState, xid: u64) -> Snapshot {
         let active: Vec<u64> = st.active.keys().copied().filter(|&x| x != xid).collect();
-        let horizon = active.first().copied().unwrap_or(st.next).min(st.next);
-        let count = st.snapshots.entry(horizon).or_default();
+        // Its own id may yet abort, so it holds pruning back too.
+        let own = if xid == 0 { st.next } else { xid };
+        let horizon = active.first().copied().unwrap_or(own).min(own);
+        let count = st.snapshots.entry((horizon, st.next)).or_default();
         *count = count.saturating_add(1);
         Snapshot {
             xid,
@@ -307,9 +342,7 @@ impl Xact {
         let mut st = lock(&self.state);
         st.active.remove(&xid);
         if aborted {
-            let mut set = (*st.aborted).clone();
-            set.insert(xid);
-            st.aborted = Arc::new(set);
+            Arc::make_mut(&mut st.aborted).insert(xid);
         }
     }
 
@@ -318,12 +351,14 @@ impl Xact {
         Status {
             aborted: Arc::clone(&st.aborted),
             horizon: Self::horizon(&st),
+            next: st.next,
+            snapshots: st.snapshots.keys().copied().collect(),
             writers: Self::writer_horizon(&st),
         }
     }
 
     fn horizon(st: &XactState) -> u64 {
-        let oldest_snapshot = st.snapshots.keys().next().copied().unwrap_or(u64::MAX);
+        let oldest_snapshot = st.snapshots.keys().next().map_or(u64::MAX, |s| s.0);
         let oldest_active = st.active.keys().next().copied().unwrap_or(u64::MAX);
         oldest_snapshot.min(oldest_active).min(st.next)
     }
@@ -387,7 +422,7 @@ mod tests {
         let b = xact.begin_write();
         let c = xact.begin_write();
         let b_chain = apply(&b, &xact.status(), Some(&chain), Change::Put(&v2)).unwrap();
-        assert_eq!(b_chain.old.as_deref(), Some(&v1[..]));
+        assert!(b_chain.existed);
         let b_chain = b_chain.chain.unwrap();
         assert!(matches!(
             apply(&c, &xact.status(), Some(&b_chain), Change::Delete),

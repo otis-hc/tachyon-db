@@ -114,6 +114,13 @@ fn open_leaves_foreign_files_alone() {
         assert!(Db::open_with(mem.clone(), options).is_err());
         assert_eq!(mem.to_bytes(), image);
     }
+    // A block device, which this stands for, reports no size, so what it
+    // holds would pass for a new file.
+    #[cfg(unix)]
+    {
+        let device = tachyon_db::io::Posix::open("/dev/null".as_ref()).unwrap_err();
+        assert_eq!(device.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }
 
 /// The check reads the disk, not the cache that would hide damage to it.

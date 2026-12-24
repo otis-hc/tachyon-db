@@ -18,15 +18,21 @@ pub(crate) const CHUNK: usize = 256 << 10;
 
 /// Where a blob's pages go.
 pub(crate) trait Place {
-    /// Room for up to `run` more pages of a blob laid out in `extents`: where
-    /// it starts and how many pages it has.
+    /// Room for the next pages of a blob laid out in `extents`: where it
+    /// starts and how many pages it has, which can be fewer or more than `run`.
     fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)>;
+
+    /// Takes back room placed past the blob's end, from places that give more
+    /// than asked for.
+    fn give_back(&mut self, _spare: Extent) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Place for WriteSet {
     /// Extends the last extent in place when possible. Once the reference
-    /// nears its extent limit, grows at the file's end, which extends it unless
-    /// a staged blob's lease is in the way.
+    /// nears its extent limit, grows at the file's end by half the blob's size,
+    /// so staged blobs' leases can get in the way only a few more times.
     fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)> {
         self.modified = true;
         let mut alloc = self.alloc();
@@ -36,12 +42,16 @@ impl Place for WriteSet {
                 return Ok((end, run));
             }
         }
-        let start = if extents.len().saturating_add(1) >= max_extents(pager.page_size()) {
-            alloc.alloc_tail(run)?
-        } else {
-            alloc.alloc(run)?
-        };
-        Ok((start, run))
+        if extents.len().saturating_add(1) < max_extents(pager.page_size()) {
+            return Ok((alloc.alloc(run)?, run));
+        }
+        let written: u64 = extents.iter().map(|e| e.pages).sum();
+        let room = run.max(written >> 1);
+        Ok((alloc.alloc_tail(room)?, room))
+    }
+
+    fn give_back(&mut self, spare: Extent) -> Result<()> {
+        self.alloc().free_now(spare.start, spare.pages)
     }
 }
 
@@ -59,6 +69,10 @@ impl Place for Below<'_> {
             }
         }
         self.0.place(pager, extents, run)
+    }
+
+    fn give_back(&mut self, spare: Extent) -> Result<()> {
+        self.0.give_back(spare)
     }
 }
 
@@ -105,6 +119,8 @@ pub(crate) struct ExtentWriter {
     key: Option<Box<dyn crypto::PageKey>>,
     /// Pages written so far.
     pages: u64,
+    /// Room already placed for the pages after those.
+    spare: Option<Extent>,
     /// Values shorter stay inline; by default, those that fit a leaf.
     inline: Option<usize>,
 }
@@ -116,6 +132,7 @@ impl ExtentWriter {
             key: None,
             blob: unwritten(),
             pages: 0,
+            spare: None,
             inline: None,
         }
     }
@@ -168,6 +185,9 @@ impl ExtentWriter {
             return Ok(Written::Inline(mem::take(&mut self.buf)));
         }
         self.flush(pager, to)?;
+        if let Some(spare) = self.spare.take() {
+            to.give_back(spare)?;
+        }
         self.pages = 0;
         self.key = None;
         Ok(Written::Blob(mem::replace(&mut self.blob, unwritten())))
@@ -179,6 +199,7 @@ impl ExtentWriter {
         self.blob
             .extents
             .iter()
+            .chain(&self.spare)
             .try_for_each(|e| alloc.free_now(e.start, e.pages))
     }
 
@@ -227,7 +248,17 @@ impl ExtentWriter {
         let mut left = &data[..];
         while !left.is_empty() {
             let run = to_u64(left.len().div_ceil(pager.page_size()));
-            let (start, placed) = to.place(pager, &self.blob.extents, run)?;
+            let (start, room) = match self.spare.take() {
+                Some(spare) => (spare.start, spare.pages),
+                None => to.place(pager, &self.blob.extents, run)?,
+            };
+            let placed = room.min(run);
+            if room > placed {
+                self.spare = Some(Extent {
+                    start: add(start, placed)?,
+                    pages: room.saturating_sub(placed),
+                });
+            }
             match self.blob.extents.last_mut() {
                 Some(last) if add(last.start, last.pages)? == start => {
                     last.pages = add(last.pages, placed)?;

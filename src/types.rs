@@ -414,9 +414,9 @@ impl Key for String {}
 /// Bytes with `00` escaped as `00 FF`, then the terminator `00 00`, which
 /// sorts below any continuation.
 fn encode_escaped(bytes: &[u8], out: &mut Vec<u8>) {
-    for &b in bytes {
-        out.push(b);
-        if b == 0 {
+    for run in bytes.split_inclusive(|&b| b == 0) {
+        out.extend_from_slice(run);
+        if run.ends_with(&[0]) {
             out.push(0xFF);
         }
     }
@@ -426,16 +426,11 @@ fn encode_escaped(bytes: &[u8], out: &mut Vec<u8>) {
 fn decode_escaped(bytes: &mut &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let [b] = take(bytes, 1)? else {
-            return Err(mismatch());
-        };
-        if *b != 0 {
-            out.push(*b);
-            continue;
-        }
-        match take(bytes, 1)? {
-            [0xFF] => out.push(0),
-            [0] => return Ok(out),
+        let zero = bytes.iter().position(|&b| b == 0).ok_or_else(mismatch)?;
+        out.extend_from_slice(take(bytes, zero)?);
+        match take(bytes, 2)? {
+            [_, 0xFF] => out.push(0),
+            [_, 0] => return Ok(out),
             _ => return Err(mismatch()),
         }
     }

@@ -8,14 +8,15 @@ use std::{
 };
 
 use super::{
-    CATALOG, COUNTS, Cluster, blob_extents,
+    CATALOG, COUNTS, Cluster, blob_extents, max_chain,
     mvcc::{self, Change, Snapshot},
     tree::Batch,
+    vacuum::Dead,
 };
 use crate::{
     Durability, Error, Result,
     blob::{Extent, Place},
-    btree::max_inline,
+    num::{add, lock},
     pager::Pager,
 };
 
@@ -37,10 +38,6 @@ fn decode_count(payload: &[u8]) -> Result<i64> {
 }
 
 impl Cluster {
-    pub(crate) fn get(&self, root: u64, key: &[u8], snap: &Snapshot) -> Result<Option<Vec<u8>>> {
-        self.store.get(root, key, snap)
-    }
-
     pub(crate) fn scan(
         &self,
         root: u64,
@@ -109,10 +106,14 @@ pub(crate) struct ClusterWrite {
     pub(crate) snap: Snapshot,
     /// Rows added to each tree, less those removed.
     deltas: RefCell<BTreeMap<u64, i64>>,
+    /// The rows this deleted, by tree.
+    dead: RefCell<BTreeMap<u64, Dead>>,
     /// Trees whose rows this wrote, as noted in the cluster's schema.
     trees: RefCell<BTreeSet<u64>>,
     wrote: Cell<bool>,
     blobs: Cell<bool>,
+    /// Pages taken for blobs that none has filled yet: a start and a count.
+    lease: Cell<(u64, u64)>,
     done: Cell<bool>,
 }
 
@@ -122,9 +123,11 @@ impl ClusterWrite {
             snap: cluster.store.xact.begin_write(),
             cluster: Arc::clone(cluster),
             deltas: RefCell::default(),
+            dead: RefCell::default(),
             trees: RefCell::default(),
             wrote: Cell::new(false),
             blobs: Cell::new(false),
+            lease: Cell::default(),
             done: Cell::new(false),
         }
     }
@@ -134,7 +137,13 @@ impl ClusterWrite {
     }
 
     pub(crate) fn len(&self, root: u64) -> Result<u64> {
-        let n = self.cluster.count(root, &self.snap)?;
+        // The snapshot may see counts of a dropped tree at a new one's root.
+        let created = lock(&self.cluster.store.space).trees.get(&root) == Some(&self.snap.xid);
+        let n = if created {
+            0
+        } else {
+            self.cluster.count(root, &self.snap)?
+        };
         let own = self.deltas.borrow().get(&root).copied().unwrap_or(0);
         Ok(u64::try_from(n.saturating_add(own)).unwrap_or(0))
     }
@@ -172,17 +181,20 @@ impl ClusterWrite {
         self.wrote.set(true);
         let store = &self.cluster.store;
         let status = store.xact.status();
+        // After `status`: a commit whose sync failed is never seen, but no
+        // snapshot of its own keeps what it replaced from being pruned.
+        store.wal.check()?;
         let first = root != CATALOG && root != COUNTS && self.trees.borrow_mut().insert(root);
         if first && let Err(e) = self.cluster.schema.write(root, &self.snap, &status) {
             self.trees.borrow_mut().remove(&root);
             return Err(e);
         }
-        let max = max_inline(store.page_size());
+        let max = max_chain(store.page_size());
         let applied = store.modify(root, key, self.snap.xid, &status, |chain| {
             let mut applied = mvcc::apply(&self.snap, &status, chain, change)?;
             let chain = applied.chain.take();
             // Too many versions others may still read: the write waits for them.
-            if chain.as_ref().is_some_and(|c| c.len() >= max) {
+            if chain.as_ref().is_some_and(|c| c.len() > max) {
                 return Err(Error::WriteConflict);
             }
             Ok((chain, applied))
@@ -192,7 +204,13 @@ impl ClusterWrite {
             dropped.extend(blob_extents(root, payload)?);
         }
         store.free(&dropped)?;
-        Ok(applied.old.is_some())
+        // A replaced small row goes when its leaf fills up; a large one would
+        // keep its pages until then.
+        if applied.existed && (matches!(change, Change::Delete) || self.blobs.get()) {
+            self.dead.borrow_mut().entry(root).or_default().add(key);
+        }
+        store.checkpoint_if_full();
+        Ok(applied.existed)
     }
 
     /// Folds `root`'s count rows into one, or with `gone` deletes them.
@@ -249,10 +267,11 @@ impl ClusterWrite {
         if !self.wrote.get() {
             self.done.set(true);
             store.xact.end(xid, false);
+            self.cluster.tidy();
             return Ok(());
         }
         let deltas = std::mem::take(&mut *self.deltas.borrow_mut());
-        for (root, delta) in deltas {
+        for (&root, &delta) in &deltas {
             if delta != 0 {
                 self.change(
                     COUNTS,
@@ -264,17 +283,20 @@ impl ClusterWrite {
         if self.blobs.get() {
             store.pager.sync()?;
         }
-        let end = store.log_commit(xid)?;
+        let (start, spare) = self.lease.take();
+        if spare > 0 {
+            store.free(&[(start, spare)])?;
+        }
+        let (end, gave) = store.log_commit(xid)?;
         // Logged: no longer this transaction's to abort.
         self.done.set(true);
         if self.cluster.durability == Durability::Immediate {
-            store.wal.sync(end)?;
+            store.sync_log(end, gave)?;
         }
         store.committed(xid);
-        if store.needs_checkpoint() {
-            // A failure leaves the log longer; the next commit tries again.
-            store.checkpoint(false).ok();
-        }
+        store.checkpoint_if_due();
+        store.dead.committed(self.dead.take(), deltas.into_keys());
+        self.cluster.tidy();
         Ok(())
     }
 }
@@ -294,16 +316,24 @@ impl Drop for ClusterWrite {
 }
 
 /// Allocates a write transaction's blob pages, growing its last extent when
-/// the pages after it are free.
+/// the pages after it are free. Where another blob is in the way it takes half
+/// as many as the blob has already, so blobs written side by side stay few
+/// extents each, which a reference has to list; the commit frees what's left.
 pub(crate) struct BlobPlace<'a>(&'a ClusterWrite);
 
 impl Place for BlobPlace<'_> {
     fn place(&mut self, _: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)> {
-        let at = extents
-            .last()
-            .map(|e| e.start.checked_add(e.pages))
-            .and_then(|end| end);
-        let start = self.0.cluster.store.alloc(self.0.snap.xid, run, at)?;
-        Ok((start, run))
+        let tx = self.0;
+        let (mut start, mut left) = tx.lease.get();
+        if left == 0 {
+            let at = extents.last().and_then(|e| e.start.checked_add(e.pages));
+            let written: u64 = extents.iter().map(|e| e.pages).sum();
+            let store = &tx.cluster.store;
+            (start, left) = store.alloc(tx.snap.xid, run, at, written >> 1)?;
+        }
+        let placed = run.min(left);
+        let rest = add(start, placed)?;
+        tx.lease.set((rest, left.saturating_sub(placed)));
+        Ok((start, placed))
     }
 }

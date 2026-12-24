@@ -19,7 +19,8 @@ impl Posix {
     /// other handles.
     ///
     /// # Errors
-    /// Fails if the file can't be opened, and with
+    /// Fails if the file can't be opened, with
+    /// [`io::ErrorKind::InvalidInput`] if it isn't a regular file, and with
     /// [`io::ErrorKind::WouldBlock`] if it's locked.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
@@ -28,6 +29,14 @@ impl Posix {
             .create(true)
             .truncate(false)
             .open(path)?;
+        // A block device reports no size, so every open would take what it
+        // holds for a new file and start it over.
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a database needs a regular file",
+            ));
+        }
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -44,14 +53,12 @@ impl Posix {
     }
 }
 
-/// Makes a newly created file's directory entry durable.
+/// Makes a newly created file's directory entry durable, wherever symbolic
+/// links in `path` lead.
 #[cfg(unix)]
 pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()
+    let path = path.canonicalize()?;
+    File::open(path.parent().unwrap_or(&path))?.sync_all()
 }
 
 impl IoBackend for Posix {
@@ -64,9 +71,24 @@ impl IoBackend for Posix {
     }
 
     fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
-        writes
-            .iter()
-            .try_for_each(|w| write_all_at(&self.file, &w.data, w.offset))
+        // Neighbours go in one call, each of which costs about what a page does.
+        let mut run = Vec::new();
+        for near in writes.chunk_by(|a, b| end(a) == Some(b.offset)) {
+            for some in near.chunks(MAX_RUN) {
+                match some {
+                    [one] => write_all_at(&self.file, &one.data, one.offset)?,
+                    [first, ..] => {
+                        run.clear();
+                        for w in some {
+                            run.extend_from_slice(&w.data);
+                        }
+                        write_all_at(&self.file, &run, first.offset)?;
+                    }
+                    [] => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -80,6 +102,15 @@ impl IoBackend for Posix {
     fn name(&self) -> &'static str {
         "posix"
     }
+}
+
+/// Writes joined at most: 256 KiB of the default pages.
+const MAX_RUN: usize = 64;
+
+fn end(write: &PageWrite) -> Option<u64> {
+    write
+        .offset
+        .checked_add(crate::num::to_u64(write.data.len()))
 }
 
 #[cfg(unix)]

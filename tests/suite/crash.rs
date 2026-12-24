@@ -311,6 +311,38 @@ fn a_lost_commit_and_a_kill_keep_the_one_before() {
     assert_eq!(contents(&db), next);
 }
 
+/// A page of the last durable commit lost, next to a commit a kill cut short,
+/// only fails the reads that reach it: the file still opens.
+#[test]
+fn a_torn_commit_and_a_lost_page_leave_a_file_openable() {
+    let options = options(none_or_ecc());
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    commit_random(&db, &mut model, 30);
+    let before = mem.to_bytes();
+    commit_random(&db, &mut model, 5);
+    let durable = mem.to_bytes();
+    commit_random(&db, &mut model, 30);
+    let mut torn = mem.to_bytes();
+    drop(db);
+
+    let written = |from: &[u8], to: &[u8]| -> Vec<usize> {
+        (FIRST_DATA_PAGE..pages(to))
+            .filter(|&p| from.get(p * PAGE..(p + 1) * PAGE) != Some(page(to, p)))
+            .collect()
+    };
+    for p in written(&durable, &torn.clone()) {
+        page_mut(&mut torn, p).fill(0xA5);
+    }
+    for p in written(&before, &durable) {
+        let mut lost = torn.clone();
+        page_mut(&mut lost, p).fill(0xA5);
+        let db = Db::open_with(Memory::from_bytes(lost), options.clone()).unwrap();
+        assert!(db.recovery().is_some());
+    }
+}
+
 /// A crash can land one copy of a meta slot and not the other. Opening puts
 /// one commit on both copies of each slot, so the stale one can't be fallen
 /// back on once commits have reused its pages.
@@ -413,6 +445,31 @@ fn a_clean_close_loses_nothing() {
             let opened = open_each_slot(&crashed, &options).map(|db| contents(&db));
             assert!(opened.contains(&states[1]) && opened.contains(&states[2]));
         }
+    }
+}
+
+/// A close whose sync failed leaves the kernel's cache ahead of the disk. A
+/// power loss while the next open settles that keeps the commit.
+#[test]
+fn reopening_after_a_failed_close_keeps_the_commit() {
+    for _ in 0..ROUNDS {
+        let options = options(random_protection());
+        let disk = LostOnFailedSync::default();
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        let mut model = Model::new();
+        for _ in 0..2 {
+            commit_random(&db, &mut model, 1);
+        }
+        disk.fail_next_sync.store(true, Ordering::Relaxed);
+        drop(db);
+
+        for lost in [&disk.fail_next_sync, &disk.forget_lost, &disk.tear_lost] {
+            lost.store(true, Ordering::Relaxed);
+        }
+        Db::open_with(disk.clone(), options.clone()).unwrap_err();
+        let rebooted = Memory::from_bytes(disk.durable.to_bytes());
+        let db = Db::open_with(rebooted, options).unwrap();
+        assert_eq!(contents(&db), model);
     }
 }
 

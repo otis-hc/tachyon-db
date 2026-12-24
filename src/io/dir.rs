@@ -56,9 +56,24 @@ impl Directory {
     /// # Errors
     /// Fails if `path` can't be created or isn't a directory.
     pub fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let existed = path.is_dir();
+        #[cfg(unix)]
+        let missing = path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+            .count();
         std::fs::create_dir_all(path)?;
         #[cfg(unix)]
-        super::sync_parent_dir(path)?;
+        for created in path.ancestors().take(missing.saturating_add(1)) {
+            match super::sync_parent_dir(created) {
+                // Only matters if a crash cut its creation short, and can't be
+                // done where the parent may be entered but not read.
+                Err(e) if existed && e.kind() == io::ErrorKind::PermissionDenied => {}
+                done => done?,
+            }
+        }
         Ok(Self {
             path: path.to_owned(),
         })
@@ -172,5 +187,28 @@ impl Dir for MemoryDir {
 
     fn sync(&self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::PermissionsExt,
+    };
+
+    use super::*;
+
+    /// A service's directory often sits in one it can enter but not read.
+    #[test]
+    fn opens_below_an_unreadable_parent() {
+        let parent = std::env::temp_dir().join(format!("tachyon-dir-{:x}", rand::random::<u64>()));
+        let path = parent.join("db");
+        Directory::open(&path).unwrap();
+        fs::set_permissions(&parent, Permissions::from_mode(0o311)).unwrap();
+        let opened = Directory::open(&path);
+        fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(parent).unwrap();
+        opened.unwrap();
     }
 }

@@ -232,7 +232,7 @@ fn filed_in_all(filters: &[(Tree<'_>, Vec<u8>)], probe: &mut Vec<u8>, key: &[u8]
         probe.clear();
         probe.extend_from_slice(part);
         probe.extend_from_slice(key);
-        if btree::get(index.src, index.root, probe)?.is_none() {
+        if btree::find(index.src, index.root, probe, |_, _| ())?.is_none() {
             return Ok(false);
         }
     }

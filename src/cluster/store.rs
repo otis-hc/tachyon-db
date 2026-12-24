@@ -18,6 +18,7 @@ use std::{
 use super::{
     meta::{Control, Meta},
     mvcc::Xact,
+    vacuum::DeadRows,
     wal::{Record, Wal},
 };
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
     btree::Node,
     crypto::Wiped,
     io::PageWrite,
-    num::{add, lock, mul, read, write},
+    num::{add, lock, mul, read, to_u64, to_usize, try_lock, write},
     pager::{NodePtr, PageMap, Pager},
 };
 
@@ -144,6 +145,9 @@ impl Space {
 
     pub(crate) fn give(&mut self, start: u64, pages: u64) -> Result<()> {
         let (mut start, mut end) = (start, add(start, pages)?);
+        for extents in self.owned.values_mut() {
+            cut(extents, start, end);
+        }
         if let Some((&at, &len)) = self.free.range(..start).next_back()
             && add(at, len)? == start
         {
@@ -158,12 +162,25 @@ impl Space {
         } else {
             self.free.insert(start, end.saturating_sub(start));
         }
-        for extents in self.owned.values_mut() {
-            extents.retain(|&(s, _)| s < start || s >= end);
-        }
         self.gave = self.gave.saturating_add(1);
         Ok(())
     }
+}
+
+/// Takes the pages `start..end` out of `extents`.
+fn cut(extents: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    let overlaps = |&(s, len): &(u64, u64)| s < end && s.saturating_add(len) > start;
+    if !extents.iter().any(overlaps) {
+        return;
+    }
+    let parts = extents.iter().flat_map(|&(s, len)| {
+        let (e, after) = (s.saturating_add(len), s.max(end));
+        [
+            (s, start.min(e).saturating_sub(s)),
+            (after, e.saturating_sub(after)),
+        ]
+    });
+    *extents = parts.filter(|&(_, len)| len > 0).collect();
 }
 
 /// Pages and their log, shared by every transaction.
@@ -177,14 +194,25 @@ pub(crate) struct Store {
     frames: Mutex<PageMap<Arc<Frame>>>,
     pending: Mutex<PageMap<NodePtr>>,
     latches: Mutex<PageMap<Arc<RwLock<()>>>>,
+    /// By page, held while one is read into its frame. A page changes only in
+    /// its frame, so no checkpoint writes it between reading its check and it.
+    loading: [Mutex<()>; LOADING],
     dirty: AtomicUsize,
     max_frames: usize,
     redo: AtomicU64,
-    checkpointing: Mutex<()>,
+    pub(super) checkpointing: Mutex<()>,
+    /// What automatic vacuum has to do.
+    pub(super) dead: DeadRows,
 }
+
+const LOADING: usize = 64;
 
 /// Log bytes past the last checkpoint's redo point that start another.
 const CHECKPOINT_LOG: u64 = 64 << 20;
+/// Bytes of changed pages, or of log, that start one in the middle of a
+/// transaction. Many times what a commit waits for, as each page changed after
+/// a checkpoint is logged whole again.
+const TRANSACTION_BYTES: usize = 256 << 20;
 
 impl Store {
     pub(crate) fn new(
@@ -210,10 +238,12 @@ impl Store {
             frames: Mutex::default(),
             pending: Mutex::default(),
             latches: Mutex::default(),
+            loading: [const { Mutex::new(()) }; LOADING],
             dirty: AtomicUsize::new(0),
             max_frames,
             redo: AtomicU64::new(0),
             checkpointing: Mutex::new(()),
+            dead: DeadRows::default(),
         }
     }
 
@@ -227,10 +257,19 @@ impl Store {
         Arc::clone(lock(&self.latches).entry(root).or_default())
     }
 
+    fn cached(&self, page: u64) -> Option<Arc<Frame>> {
+        let frame = lock(&self.frames).get(&page).cloned()?;
+        frame.used.store(true, Ordering::Relaxed);
+        Some(frame)
+    }
+
     pub(crate) fn frame(&self, page: u64) -> Result<Arc<Frame>> {
-        let cached = lock(&self.frames).get(&page).cloned();
-        if let Some(frame) = cached {
-            frame.used.store(true, Ordering::Relaxed);
+        if let Some(frame) = self.cached(page) {
+            return Ok(frame);
+        }
+        let slot = to_usize(page)?.checked_rem(LOADING).unwrap_or(0);
+        let _loading = self.loading.get(slot).map(lock);
+        if let Some(frame) = self.cached(page) {
             return Ok(frame);
         }
         let pending = lock(&self.pending).get(&page).copied();
@@ -248,31 +287,37 @@ impl Store {
                 .entry(page)
                 .or_insert_with(|| Frame::new(node, false, 0)),
         );
-        if frames.len() > self.max_frames {
-            Self::evict(&mut frames, self.max_frames);
-        }
+        self.evict(&mut frames);
         drop(frames);
         Ok(frame)
     }
 
-    /// Drops clean frames nobody holds, sparing those used since the last
-    /// sweep once.
-    fn evict(frames: &mut PageMap<Arc<Frame>>, max: usize) {
-        let target = max.saturating_sub(max >> 3);
-        let mut excess = frames.len().saturating_sub(target);
-        frames.retain(|_, frame| {
-            if excess == 0 || Arc::strong_count(frame) > 1 {
-                return true;
-            }
-            if frame.used.swap(false, Ordering::Relaxed) {
-                return true;
-            }
-            let clean = frame.data.try_read().is_ok_and(|d| !d.dirty);
-            if clean {
-                excess = excess.saturating_sub(1);
-            }
-            !clean
-        });
+    /// Drops clean frames nobody holds if there are too many, those used since
+    /// the last sweep only in a second one. Dirty ones wait for a checkpoint.
+    fn evict(&self, frames: &mut PageMap<Arc<Frame>>) {
+        let clean = frames
+            .len()
+            .saturating_sub(self.dirty.load(Ordering::Relaxed));
+        if clean <= self.max_frames {
+            return;
+        }
+        let target = self.max_frames.saturating_sub(self.max_frames >> 3);
+        let mut excess = clean.saturating_sub(target);
+        for _ in 0..2 {
+            frames.retain(|_, frame| {
+                if excess == 0
+                    || Arc::strong_count(frame) > 1
+                    || frame.used.swap(false, Ordering::Relaxed)
+                {
+                    return true;
+                }
+                let clean = frame.data.try_read().is_ok_and(|d| !d.dirty);
+                if clean {
+                    excess = excess.saturating_sub(1);
+                }
+                !clean
+            });
+        }
     }
 
     fn mark_dirty(&self, data: &mut FrameData) {
@@ -282,13 +327,12 @@ impl Store {
         }
     }
 
-    /// Replaces a leaf's node, logging `change` by `xid` unless this is the
-    /// page's first change of the epoch, which logs the whole page.
+    /// Logs `change`, which `xid` has made to a leaf's node, unless it's the
+    /// page's first of the epoch, which logs the whole page.
     pub(crate) fn log_leaf(
         &self,
         page: u64,
         data: &mut RwLockWriteGuard<'_, FrameData>,
-        node: Node,
         xid: u64,
         change: Record,
     ) -> Result<()> {
@@ -300,11 +344,10 @@ impl Store {
                 Record::Image {
                     xid,
                     fresh: Vec::new(),
-                    pages: vec![(page, image(&node, page_size)?)],
+                    pages: vec![(page, image(&data.node, page_size)?)],
                 }
             };
             data.imaged = epoch;
-            data.node = Arc::new(node);
             self.mark_dirty(data);
             Ok((vec![record], ()))
         })?;
@@ -314,8 +357,8 @@ impl Store {
     /// Logs a change of several pages as one record: `held` are existing
     /// pages under their frames' write locks, and `build` returns the new
     /// nodes, of those and of pages it takes from the space, with any other
-    /// records. `xid` made the change, or 0 if no transaction did. Runs under
-    /// an exclusive tree latch, so no one else holds the frames.
+    /// records. Those follow the pages' in the log, so what `build` gives back
+    /// it can't take again. `xid` made the change, or 0 if no transaction did.
     pub(crate) fn restructure(
         &self,
         held: &mut [(u64, RwLockWriteGuard<'_, FrameData>)],
@@ -342,46 +385,66 @@ impl Store {
                 }
             }
             drop(frames);
-            // After `extra`, which frees what `build` gave back before taking.
-            let mut records = extra;
-            records.push(Record::Image {
+            // First: a crash that cuts the log after it only leaks what
+            // `extra` frees, while pages freed first would still be in use.
+            let mut records = vec![Record::Image {
                 xid,
                 fresh,
                 pages: images,
-            });
+            }];
+            records.extend(extra);
             Ok((records, ()))
         })?;
         Ok(())
     }
 
-    /// Takes `pages` for `xid`'s blob, at `at` if those are free, freed
-    /// unless it commits.
+    /// Takes `pages` for `xid`'s blob, freed unless it commits: at `at` if
+    /// those are free, else elsewhere, and there at least `least` of them.
+    /// Returns where they start and how many there are.
     ///
     /// Blob pages are written in place, past the log, so pages given back
     /// are handed out only once the log that gave them back is durable: a
     /// crash could otherwise restore what held them, such as a version
     /// pruned for a commit the crash then lost, over the new bytes.
-    pub(crate) fn alloc(&self, xid: u64, pages: u64, at: Option<u64>) -> Result<u64> {
-        let (end, (start, gave)) = self.wal.append(|_| {
+    pub(crate) fn alloc(
+        &self,
+        xid: u64,
+        pages: u64,
+        at: Option<u64>,
+        least: u64,
+    ) -> Result<(u64, u64)> {
+        let (end, (start, pages, gave)) = self.wal.append(|_| {
             let mut space = lock(&self.space);
-            let start = match at {
+            let (start, pages) = match at {
                 Some(at) if space.is_free(at, pages)? => {
                     space.take_at(at, pages)?;
-                    at
+                    (at, pages)
                 }
-                _ => space.take(pages)?,
+                _ => {
+                    let pages = pages.max(least);
+                    (space.take(pages)?, pages)
+                }
             };
             space.owned.entry(xid).or_default().push((start, pages));
             let gave = (space.gave > space.gave_durable).then_some(space.gave);
             drop(space);
-            Ok((vec![Record::Alloc { xid, start, pages }], (start, gave)))
+            let record = Record::Alloc { xid, start, pages };
+            Ok((vec![record], (start, pages, gave)))
         })?;
         if let Some(gave) = gave {
-            self.wal.sync(end)?;
-            let mut space = lock(&self.space);
-            space.gave_durable = space.gave_durable.max(gave);
+            self.sync_log(end, gave)?;
         }
-        Ok(start)
+        Ok((start, pages))
+    }
+
+    /// Makes the log durable up to `end`, before which it gave back the first
+    /// `gave` extents.
+    pub(crate) fn sync_log(&self, end: u64, gave: u64) -> Result<()> {
+        self.wal.sync(end)?;
+        let mut space = lock(&self.space);
+        space.gave_durable = space.gave_durable.max(gave);
+        drop(space);
+        Ok(())
     }
 
     /// Frees a tree's `pages` and its versions' `blobs`, while no checkpoint
@@ -394,18 +457,19 @@ impl Store {
     ) -> Result<()> {
         let _no_checkpoint = lock(&self.checkpointing);
         self.wal.append(|_| {
+            // Before they are free, or this drops what takes them next.
+            self.forget(pages);
             let mut space = lock(&self.space);
-            let mut records = Vec::new();
+            // First, as in `restructure`.
+            let mut records = vec![Record::Untree { root }];
             for (start, n) in pages.iter().map(|&p| (p, 1)).chain(blobs) {
                 space.give(start, n)?;
                 records.push(Record::Free { start, pages: n });
             }
             space.trees.remove(&root);
             drop(space);
-            records.push(Record::Untree { root });
             Ok((records, ()))
         })?;
-        self.forget(pages);
         Ok(())
     }
 
@@ -428,20 +492,21 @@ impl Store {
         Ok(())
     }
 
-    /// Logs `xid`'s commit; its pages are its for good. Returns the end of
-    /// the log, which must be durable before anyone sees the commit.
-    pub(crate) fn log_commit(&self, xid: u64) -> Result<u64> {
-        let (end, ()) = self.wal.append(|_| {
+    /// Logs `xid`'s commit; its pages are its for good. Returns what
+    /// [`sync_log`](Self::sync_log) takes to make it durable, which must be
+    /// done before anyone sees the commit.
+    pub(crate) fn log_commit(&self, xid: u64) -> Result<(u64, u64)> {
+        self.wal.append(|_| {
             let mut space = lock(&self.space);
             space.owned.remove(&xid);
             space.committing.insert(xid);
+            let gave = space.gave;
             drop(space);
             let synced = Record::Synced {
                 upto: self.wal.synced(),
             };
-            Ok((vec![synced, Record::Commit { xid }], ()))
-        })?;
-        Ok(end)
+            Ok((vec![synced, Record::Commit { xid }], gave))
+        })
     }
 
     /// Publishes `xid`'s commit. Under the space lock, so a checkpoint
@@ -469,12 +534,26 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn needs_checkpoint(&self) -> bool {
-        self.wal
-            .end()
-            .saturating_sub(self.redo.load(Ordering::Relaxed))
-            > CHECKPOINT_LOG
-            || self.dirty.load(Ordering::Relaxed) > self.max_frames >> 1
+    /// Checkpoints if more than `dirty` pages or `log` bytes of log wait for
+    /// it. A failure leaves them longer; the next call tries again.
+    fn checkpoint_past(&self, dirty: usize, log: u64) {
+        let logged = self.wal.written();
+        if self.dirty.load(Ordering::Relaxed) > dirty
+            || logged.saturating_sub(self.redo.load(Ordering::Relaxed)) > log
+        {
+            self.checkpoint(false).ok();
+        }
+    }
+
+    pub(crate) fn checkpoint_if_due(&self) {
+        self.checkpoint_past(self.max_frames >> 1, CHECKPOINT_LOG);
+    }
+
+    /// [`checkpoint_if_due`](Self::checkpoint_if_due) between the changes of
+    /// a transaction, so a large one doesn't stay in memory whole.
+    pub(crate) fn checkpoint_if_full(&self) {
+        let pages = TRANSACTION_BYTES.checked_div(self.page_size()).unwrap_or(0);
+        self.checkpoint_past(pages, to_u64(TRANSACTION_BYTES));
     }
 
     /// Writes every dirty page and records where recovery starts. One runs
@@ -483,11 +562,23 @@ impl Store {
         let _one = if wait {
             lock(&self.checkpointing)
         } else {
-            match self.checkpointing.try_lock() {
-                Ok(guard) => guard,
-                Err(_) => return Ok(()),
-            }
+            // One that panicked did no more than one that failed.
+            let Some(guard) = try_lock(&self.checkpointing) else {
+                return Ok(());
+            };
+            guard
         };
+        self.checkpoint_as(false)
+    }
+
+    /// Writes the last checkpoint, after which the log isn't needed. Nothing
+    /// may use the store any more.
+    pub(crate) fn close(&self) -> Result<()> {
+        let _one = lock(&self.checkpointing);
+        self.checkpoint_as(true)
+    }
+
+    fn checkpoint_as(&self, closing: bool) -> Result<()> {
         let (epoch, redo, mut control) = self.wal.begin_checkpoint(|| self.control());
         control.redo = redo;
         #[expect(
@@ -498,7 +589,7 @@ impl Store {
             .iter()
             .map(|(&page, frame)| (page, Arc::clone(frame)))
             .collect();
-        let dirty: Vec<(u64, Arc<Frame>, Arc<Node>)> = frames
+        let mut dirty: Vec<(u64, Arc<Frame>, Arc<Node>)> = frames
             .into_iter()
             .filter_map(|(page, frame)| {
                 let node = {
@@ -508,22 +599,26 @@ impl Store {
                 Some((page, frame, node))
             })
             .collect();
+        // Neighbours can be written in one call.
+        dirty.sort_unstable_by_key(|&(page, ..)| page);
         self.wal.sync(self.wal.end())?;
+        self.wal.check()?;
         // Unique per checkpoint, so no page is sealed twice under one txn.
         let epoch = u32::try_from(epoch).map_err(|_| crate::num::overflow())?;
         let txn = mul(self.generation, 0x1_0000_0000)? | u64::from(epoch);
+        let sealer = self.pager.sealer(txn)?;
         for chunk in dirty.chunks(64) {
             let mut writes = Vec::with_capacity(chunk.len());
-            let mut sealed = Vec::with_capacity(chunk.len());
+            let mut ptrs = Vec::with_capacity(chunk.len());
             for (page, _, node) in chunk {
                 let mut data = node.encode(self.page_size())?;
-                sealed.push(self.pager.seal(*page, txn, &mut data)?);
+                ptrs.push(sealer.seal(*page, &mut data)?);
                 writes.push(PageWrite {
                     offset: self.pager.offset(*page)?,
                     data,
                 });
             }
-            lock(&self.pending).extend(sealed.iter().map(|ptr| (ptr.page, *ptr)));
+            lock(&self.pending).extend(ptrs.iter().map(|ptr| (ptr.page, *ptr)));
             self.pager.write(writes)?;
         }
         self.pager.sync()?;
@@ -532,10 +627,12 @@ impl Store {
                 self.dirty.fetch_sub(1, Ordering::Relaxed);
             }
         }
+        drop(dirty);
         // All of `pending`, as an earlier checkpoint whose save failed has
         // pages on disk that no frame will write again.
         let checks: Vec<NodePtr> = lock(&self.pending).values().copied().collect();
-        self.meta.save(&control, &checks, &[])?;
+        self.wal.start_at(redo)?;
+        self.meta.save(&control, &checks, closing)?;
         {
             let mut pending = lock(&self.pending);
             for ptr in &checks {
@@ -544,6 +641,7 @@ impl Store {
                 }
             }
         }
+        self.evict(&mut lock(&self.frames));
         self.redo.store(redo, Ordering::Relaxed);
         self.wal.truncate_below(redo)
     }

@@ -8,6 +8,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [Unreleased]
+
+### Changed
+
+- Commits to a cluster vacuum as they go, so deleted rows give back their pages
+  without `Db::compact`, and a table used as a queue no longer slows down. On an
+  i7-8750H, 8,000 commits that each push and pop a row take 67 ms instead of
+  2.5 s, and the gap grows with their number. `Db::compact` is still what frees
+  deleted tables.
+- Encrypted commits derive their page key once instead of once per page, and
+  replacing a value with one no longer than it reuses its space. On an
+  i7-8750H, loading an encrypted table runs about 1.25 times as fast, and
+  overwriting rows in place about 1.15 times.
+- Clusters read and replace large values faster. On an i7-8750H, `Table::get`
+  of an 8 KB value takes 3.4 µs instead of 12.2 µs, and a durable commit that
+  replaces a 20 KB one 6.4 ms instead of 15 ms.
+- Commits and cluster recovery use less memory. A single-file commit of 134 MiB
+  of changes peaks at 136 MiB instead of 235 MiB, and opening a cluster reads
+  its log 1 MiB at a time: with 67 MiB of it, the peak is 34 MiB instead of
+  85 MiB.
+- Small commits under `Durability::Eventual` no longer slow down with the number
+  since the last sync. On an i7-8750H, 50,000 one-row commits to a file take
+  2.3 s instead of 30 s.
+- Encrypted pages missing from the cache read about 1.3 times as fast, writes
+  under `Protection::Mirror` run about 1.1 times as fast, and loads and commits
+  to a cluster about 1.2 times (i7-8750H).
+
+### Fixed
+
+- A `Db::restore_dir` cut short by a crash or an error left a cluster that
+  opened normally with rows missing. Opening it now fails with
+  `Error::Corruption`.
+- A cluster that crashed and then lost its `wal.*` files opened without the
+  commits they held. It now fails with `Error::Corruption`. After a clean close
+  they still aren't needed, and clusters last written by 0.3.2 or older open as
+  before.
+- Opening a block device as a database started it over each time, losing what it
+  held. Only regular files open now.
+- Damage to a cluster's `meta.tachyon` could pass for an unfinished creation,
+  which deleted the database, or silently drop the commits since it was last
+  opened. Opening now fails with `Error::Corruption`.
+- A power loss while a cluster split a page, vacuumed, or created or dropped a
+  table could leave pages free that were still in use, so later writes overwrote
+  rows, or `Db::compact` failed from then on.
+- After a panic in a cluster's storage backend during a log write, later commits
+  reported success but were lost on reopening. They now fail until then. One
+  during a checkpoint no longer stops all later automatic ones.
+- Under `Protection::Mirror`, a lost write to the meta pages could open an older
+  commit without a report, though their second copies held the newest.
+- After a close whose sync failed, a power loss during the next open could lose
+  the last commit.
+- A crash during a commit, together with one damaged page of the commit before,
+  made the whole file unopenable. Now only reads of that page fail.
+- Under `Protection::Mirror`, large values could fail to read when neighbouring
+  pages had lost opposite copies.
+- A cluster log holding records this version doesn't know fails to open instead
+  of losing the commits after them.
+- `Db::convert` of a path that doesn't exist fails with `NotFound`, instead of
+  creating an empty database there and converting that.
+- `Db::copy_to` refuses a target that has run migrations, even without tables.
+  The copy used to keep the target's history, so `Db::migrate` could skip steps
+  the copied data needed.
+- An open reader, such as a running backup, no longer makes repeated writes to
+  one row of a cluster, or `Db::compact`, fail with `Error::WriteConflict`.
+- `Db::compact` on a cluster frees the pages that deletes emptied. Before, a
+  table used as a queue got slower however often it was compacted.
+- Reads of a cluster table no longer wait for `Db::compact` to finish with it
+  when a page splits meanwhile.
+- Replacing a cluster table with very long type names in one transaction always
+  failed with `Error::WriteConflict`.
+- Streaming a large value with `TableMut::writer` while hundreds of blobs were
+  staged could fail with a false "malformed tree page" error.
+- Opening a table under its record's first `version` failed with
+  `Error::TypeMismatch` for the rest of the transaction if it was first tried
+  while a `BlobWriter` was open.
+- A failed `Db::convert` removes its unfinished copy, which made the next attempt
+  fail with `AlreadyExists`, and a directory path ending in a slash works.
+- A damaged free list no longer leaks the file's free space when the commit
+  before is damaged too.
+- Creating a database through a symbolic link makes the real file's directory
+  entry durable.
+- Opening a cluster repairs a damaged header on disk, as opening a file does.
+- `Directory::open` no longer fails on an existing directory whose parent can't
+  be read.
+- Large values written to a cluster at the same time could fail with
+  `Error::WriteConflict`, as two uploads of 150 MiB side by side did.
+- Cluster operations could fail with a "locked by another handle" error when two
+  threads reached a new segment file together.
+- After a failed write to a cluster's log, a checkpoint could still write out
+  changes the log didn't hold.
+- One cluster transaction, or one `Db::compact`, kept every page it changed in
+  memory until it ended. Now it writes them out every 256 MiB.
+- `Table::remove_range` took time quadratic in the rows removed from a cluster.
+  Removing 100,000 takes 78 ms instead of 485 ms (i7-8750H).
+- The page cache evicted the page read last and kept stale ones, so a database
+  that fit its cache could still read from disk. After a load that rewrote its
+  pages, `Table::get` took 0.5 µs instead of 3.2 µs (i7-8750H, 200,000 rows).
+- `Db::compact` on a cluster could drop a table committed while it ran, and
+  lose pages of other tables written at the same time. Two calls at once could
+  free the same pages twice.
+- A cluster table created while `Db::compact` ran could start with the row
+  count of a deleted one, as could any after a crash during it, or the next one
+  after a table was created and deleted again meanwhile.
+- Cluster reads failed with a false "page checksum mismatch" if a checkpoint
+  rewrote the page during the read.
+- A cluster kept every page a large write had touched in memory, past
+  `Options::cache_bytes`, until some other page was read from disk.
+- `Directory::open` makes every directory it creates durable, not only the last.
+- README links to repository files now work on crates.io.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added
@@ -282,6 +392,12 @@ compatible.
   did a `BlobReader` of a small value and a panic in a key's or value's
   encoding. They now are.
 
-## [0.1.0] - 2026-11-02
+## [0.1.0] - 2026-11-04
 
 Initial release of `tachyon-db`.
+
+[0.3.2]: https://crates.io/crates/tachyon-db/0.3.2
+[0.3.1]: https://crates.io/crates/tachyon-db/0.3.1
+[0.3.0]: https://crates.io/crates/tachyon-db/0.3.0
+[0.2.0]: https://crates.io/crates/tachyon-db/0.2.0
+[0.1.0]: https://crates.io/crates/tachyon-db/0.1.0

@@ -664,6 +664,10 @@ impl WriteTxn {
         let mut upgrade = Upgrade::None;
         let meta = if let Some(meta) = self.catalog_get(&st, name)? {
             upgrade = meta.upgrade(name, key_type, value_type)?;
+            // Before the table counts as open, which rules some upgrades out.
+            if upgrade != Upgrade::None && st.blob_open {
+                return Err(Error::BlobWriterOpen);
+            }
             indexed = !self
                 .with_catalog(&st, |src, catalog| super::index_tables(src, catalog, name))?
                 .is_empty();

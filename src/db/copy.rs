@@ -45,14 +45,20 @@ impl Db {
     /// ```
     ///
     /// # Errors
-    /// Fails with [`Error::InvalidOptions`] if `target` holds tables, with
-    /// [`Error::KeyTooLarge`] for a key longer than `target`'s pages allow,
-    /// if the backend does, or if stored data fails its checks. A failed copy
-    /// can leave `target` partly filled.
+    /// Fails with [`Error::InvalidOptions`] if `target` holds tables or has run
+    /// migrations, with [`Error::KeyTooLarge`] for a key longer than `target`'s
+    /// pages allow, if the backend does, or if stored data fails its checks. A
+    /// failed copy can leave `target` partly filled.
     pub fn copy_to(&self, target: &Self) -> Result<()> {
-        if !target.begin_read().list_tables()?.is_empty() {
+        // Not `list_tables`, which leaves out a migration history.
+        let held = target.begin_read();
+        if Cursor::front(&held, held.catalog(), Bound::Unbounded)?
+            .next(&held)?
+            .is_some()
+        {
             return Err(Error::InvalidOptions("copy target is not empty"));
         }
+        drop(held);
         let rx = self.begin_read();
         let mut tables = Cursor::front(&rx, rx.catalog(), Bound::Unbounded)?;
         while let Some(entry) = tables.next(&rx)? {
@@ -102,8 +108,9 @@ impl Db {
     /// ```
     ///
     /// # Errors
-    /// Fails as [`open`](Self::open) and [`copy_to`](Self::copy_to) do, and
-    /// with [`std::io::ErrorKind::AlreadyExists`] if `to` exists or a crashed
+    /// Fails as [`open`](Self::open) and [`copy_to`](Self::copy_to) do, with
+    /// [`std::io::ErrorKind::NotFound`] if `from` doesn't exist, and with
+    /// [`std::io::ErrorKind::AlreadyExists`] if `to` exists or a crashed
     /// conversion left its `.converting` copy, which is the caller's to
     /// remove. A file at `to` appears through a hard link, as with
     /// [`backup_to`](Self::backup_to), so converting to one fails where the
@@ -115,9 +122,11 @@ impl Db {
         options: crate::Options,
     ) -> Result<()> {
         let (from, to) = (from.as_ref(), to.as_ref());
-        let mut building = to.as_os_str().to_owned();
-        building.push(".converting");
-        let building = std::path::PathBuf::from(building);
+        // Opening it would create it.
+        if !from.try_exists()? {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
+        let building = to.with_added_extension("converting");
         for path in [to, &building] {
             if path.try_exists()? {
                 return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -130,16 +139,26 @@ impl Db {
         } else {
             Self::open_dir(crate::io::Directory::open(&building)?, options)?
         };
-        source.copy_to(&target)?;
         // Durable before it's published: closing only tries.
-        target.sync()?;
+        let copied = source.copy_to(&target).and_then(|()| target.sync());
         // Closed first: it holds the files' locks.
         drop(target);
-        if to_file {
-            super::backup::publish(&building, to)?;
-        } else {
-            std::fs::rename(&building, to)?;
+        let published = copied.and_then(|()| {
+            if to_file {
+                super::backup::publish(&building, to)
+            } else {
+                Ok(std::fs::rename(&building, to)?)
+            }
+        });
+        if published.is_err() {
+            // Best effort, so that it doesn't stand in the next attempt's way.
+            drop(if to_file {
+                std::fs::remove_file(&building)
+            } else {
+                std::fs::remove_dir_all(&building)
+            });
         }
+        published?;
         #[cfg(unix)]
         crate::io::sync_parent_dir(to)?;
         Ok(())

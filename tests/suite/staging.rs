@@ -2,10 +2,12 @@
 
 use std::{io::Write, thread};
 
-use tachyon_db::{Db, Error, Options, StagedBlob, io::Memory};
+use tachyon_db::{Db, Error, Options, StagedBlob, TableDef, io::Memory};
 
 use crate::{
-    common::{Model, assert_whole, bytes, commit_random, contents, options, random_protection},
+    common::{
+        Model, assert_whole, bytes, commit_random, contents, options, random_protection, temp_path,
+    },
     faulty::Faulty,
 };
 
@@ -171,4 +173,38 @@ fn staging_survives_crashes_and_recoveries() {
         assert_eq!(staged(&db), Model::from([("kept".into(), kept)]));
         assert_whole(&db, model);
     }
+}
+
+/// Blobs staged while a value streams in take the pages it would grow into.
+/// Its reference still lists few enough extents for a leaf, beside the longest
+/// key, and the room taken to manage that is given back.
+#[test]
+fn a_value_streams_between_many_staged_blobs() {
+    const VALUES: TableDef<str, [u8]> = TableDef::new("values");
+    const CHUNK: usize = 256 << 10;
+    // A file, as its unwritten leases take no space.
+    let path = temp_path("staging");
+    let db = Db::open(&path, Options::default()).unwrap();
+    let (key, value) = ("k".repeat(1024), bytes(270 * CHUNK));
+    for finished in [false, true] {
+        let tx = db.begin_write().unwrap();
+        let mut values = tx.open(VALUES).unwrap();
+        let mut writer = values.writer(&key).unwrap();
+        let mut staged = Vec::new();
+        for chunk in value.chunks(CHUNK) {
+            writer.write_all(chunk).unwrap();
+            staged.push(stage(&db, &bytes(3000)));
+        }
+        if finished {
+            writer.finish().unwrap();
+        } else {
+            drop(writer);
+        }
+        tx.commit().unwrap();
+        drop(staged);
+        db.check_integrity().unwrap();
+    }
+    let stored = db.read(|rx| rx.open(VALUES)?.get(&key)).unwrap();
+    assert!(stored.is_some_and(|stored| stored == value));
+    std::fs::remove_file(path).unwrap();
 }

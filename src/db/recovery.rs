@@ -4,7 +4,8 @@
 //! between them, and then syncs once. A crash can therefore leave a newer meta
 //! on disk with some of its pages missing. That meta is trusted only if every
 //! page written since the last durable state matches its checksum. If one
-//! doesn't, the other slot holds the durable state, and that is what opens.
+//! doesn't, the other slot holds the durable state, and that is what opens,
+//! unchecked, as there's nothing left to fall back on.
 //!
 //! A commit that fails its checks can't be told from one damaged after it was
 //! durable, so opening never fails over it, but [`Recovery`] reports it. Every
@@ -12,9 +13,9 @@
 //! A read that fails, rather than reading something wrong, is another matter:
 //! it may pass on a retry, so it fails the open instead of costing a commit.
 //!
-//! Before anything else is written, every meta page is settled on one commit
-//! per slot: the opened one in its slot, and in the other the newest older
-//! commit it holds. Later commits reuse the pages of a newer commit, so it
+//! Before the open returns, every meta page is settled on one commit per slot:
+//! the opened one in its slot, and in the other the newest older commit it
+//! holds. Later commits reuse the pages of a newer commit, so it
 //! could otherwise pass its checks at a later open with them half replaced,
 //! or pass none at all if a clean close marked it durable. And a copy a crash
 //! left behind may hold a commit older than the fallback, whose pages commits
@@ -30,13 +31,13 @@
 //!
 //! The free list only says which pages are free, which the trees say too, so
 //! one that is damaged is rebuilt from them rather than costing the commit.
-//! The fallback slot's trees and those of `pinned` readers count too: pages
-//! only they reach stay pending until they're gone.
+//! What they don't reach stays pending, as the fallback slot or a reader may,
+//! until those are gone.
 //!
 //! Every page is read past the node cache, which after a failed sync can hold
 //! what the disk lost.
 
-use std::{cmp::Reverse, io};
+use std::{cmp::Reverse, io, iter};
 
 use super::WriterState;
 use crate::{
@@ -45,6 +46,7 @@ use crate::{
     blob::{self, BlobRef, Stored},
     btree::{self, Disk, Node},
     catalog::TableMeta,
+    io::PageWrite,
     pager::{Meta, NodePtr, Pager, meta::meta_pages},
 };
 
@@ -66,37 +68,29 @@ pub struct Recovery {
 /// later open can still report what was lost.
 pub(super) fn recover(
     pager: &Pager,
-    pinned: &[Meta],
     synced: u64,
 ) -> Result<(WriterState, Allocator, Option<Recovery>)> {
     let mut candidates = Vec::new();
-    // What each meta page holds, if it reads.
+    // What each copy of the meta pages holds, if it reads.
     let mut held = Vec::new();
     let mut unreadable = None;
     for slot in [false, true] {
         let (mut readable, mut failure, mut failed_read) = (false, None, None);
         for page in meta_pages(slot) {
-            let read = pager
-                .read_page(page)
-                .map_err(|e| match e {
-                    Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                        Error::Corruption("meta page past the end of the file")
+            for read in read_meta(pager, page) {
+                match read {
+                    Ok(meta) => {
+                        candidates.push((slot, meta));
+                        held.push((slot, page, Some(meta)));
+                        readable = true;
                     }
-                    e => e,
-                })
-                .and_then(|bytes| Meta::from_page(pager.crypt(), page, bytes));
-            match read {
-                Ok(meta) => {
-                    candidates.push((slot, meta));
-                    held.push((slot, page, Some(meta)));
-                    readable = true;
-                }
-                Err(e) => {
-                    held.push((slot, page, None));
-                    if matches!(e, Error::Io(_)) {
-                        failed_read = Some(e);
-                    } else {
-                        failure = Some(e);
+                    Err(e) => {
+                        held.push((slot, page, None));
+                        if matches!(e, Error::Io(_)) {
+                            failed_read = Some(e);
+                        } else {
+                            failure = Some(e);
+                        }
                     }
                 }
             }
@@ -117,6 +111,7 @@ pub(super) fn recover(
     // what's durable, not on what's committed.
     candidates.sort_by_key(|(_, meta)| Reverse((meta.txn, meta.durable_txn)));
     candidates.dedup_by_key(|(_, meta)| meta.txn);
+    let durable = candidates.iter().map(|(_, meta)| meta.durable_txn).max();
     let mut discarded = None;
     let mut last_error = None;
     for (slot, meta) in candidates {
@@ -126,22 +121,24 @@ pub(super) fn recover(
             ));
         }
         let fallback = fallback(meta, slot, &held);
-        let older: Vec<Meta> = pinned
-            .iter()
-            .chain([&fallback])
-            .filter(|m| m.txn < meta.txn)
-            .copied()
-            .collect();
-        match verify(pager, &meta, &older) {
+        // A crash can't have torn what a newer commit found durable. Damage to
+        // it is for reads to report, not for this to refuse the whole file.
+        let floor = durable.unwrap_or(0).min(meta.txn);
+        match verify(pager, &meta, floor) {
             Ok((alloc, freelist_pages, fresh)) => {
                 // What was read may only be in the kernel's cache, after a
                 // failed sync; make it the durable base before any commit
                 // builds on it.
-                let kept = settle_slots(pager, meta, fallback, slot, &held)?;
+                let (kept, unsettled) = settle_slots(pager, meta, fallback, slot, &held)?;
                 let kept = kept.into_iter().map(|page| (page, 1));
                 let trusted: Vec<_> = fresh.into_iter().chain(kept).collect();
                 pager.protected().rewrite(&trusted)?;
                 pager.sync()?;
+                // Not before: the disk may hold no copy but the one replaced.
+                if !unsettled.is_empty() {
+                    pager.write(unsettled)?;
+                    pager.sync()?;
+                }
                 let reason = last_error.or(unreadable).map(|e: Error| e.to_string());
                 return Ok((
                     WriterState {
@@ -172,6 +169,22 @@ pub(super) fn recover(
     Err(last_error.unwrap_or(Error::Corruption("no valid meta slot")))
 }
 
+/// What meta page `page` holds, and what its second copy in a mirror does if
+/// that's something else: a lost write leaves the first sound but behind, and
+/// no pointer's check to tell.
+fn read_meta(pager: &Pager, page: u64) -> Vec<Result<Meta>> {
+    let open = |bytes| Meta::from_page(pager.crypt(), page, bytes);
+    let first = pager.read_page(page).and_then(open).map_err(|e| match e {
+        Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Error::Corruption("meta page past the end of the file")
+        }
+        e => e,
+    });
+    let second = pager.read_second(page).and_then(open).ok();
+    let second = second.filter(|second| first.as_ref().ok() != Some(second));
+    iter::once(first).chain(second.map(Ok)).collect()
+}
+
 /// Damage a crash can cause, as opposed to a failing device.
 fn is_torn(e: &Error) -> bool {
     match e {
@@ -190,15 +203,15 @@ fn fallback(meta: Meta, slot: bool, held: &[(bool, u64, Option<Meta>)]) -> Meta 
         .unwrap_or(meta)
 }
 
-/// Puts `meta` on every page of `slot` and `fallback` on the other slot's;
-/// returns the pages that already held what they should.
+/// What it takes for every page of `slot` to hold `meta`, and the other slot's
+/// `fallback`: returns the pages that do, and the writes for the rest.
 fn settle_slots(
     pager: &Pager,
     meta: Meta,
     fallback: Meta,
     slot: bool,
     held: &[(bool, u64, Option<Meta>)],
-) -> Result<Vec<u64>> {
+) -> Result<(Vec<u64>, Vec<PageWrite>)> {
     let (mut writes, mut kept) = (Vec::new(), Vec::new());
     for &(s, page, held) in held {
         let settled = if s == slot { meta } else { fallback };
@@ -208,21 +221,16 @@ fn settle_slots(
             writes.push(pager.meta_write(settled, page)?);
         }
     }
-    if !writes.is_empty() {
-        pager.write(writes)?;
-    }
-    Ok(kept)
+    Ok((kept, writes))
 }
 
 /// `(start, pages)` runs of pages.
 type Runs = Vec<(u64, u64)>;
 
-/// Checks pages and blobs written after `meta.durable_txn` and loads the
+/// Checks pages and blobs written after transaction `floor` and loads the
 /// allocator, returning it with the pages of the free list it came from and
-/// the `(start, pages)` runs checked. `older` states still in use keep their
-/// pages should the allocator need a rebuild.
-fn verify(pager: &Pager, meta: &Meta, older: &[Meta]) -> Result<(Allocator, Vec<u64>, Runs)> {
-    let floor = meta.durable_txn;
+/// the `(start, pages)` runs checked.
+fn verify(pager: &Pager, meta: &Meta, floor: u64) -> Result<(Allocator, Vec<u64>, Runs)> {
     // Every page below `next_page` was written before this meta, and
     // bounding it bounds every walk below.
     let mut budget = meta.next_page;
@@ -234,7 +242,7 @@ fn verify(pager: &Pager, meta: &Meta, older: &[Meta]) -> Result<(Allocator, Vec<
     }
     let (alloc, chain) = match store::load(pager, meta.freelist, meta.next_page) {
         Ok(loaded) => loaded,
-        Err(e) if is_torn(&e) => match rebuild(pager, meta, older) {
+        Err(e) if is_torn(&e) => match rebuild(pager, meta) {
             Ok(alloc) => (alloc, Vec::new()),
             // With no account of free pages, none get reused.
             Err(e) if is_torn(&e) => (Allocator::new(meta.next_page), Vec::new()),
@@ -248,21 +256,11 @@ fn verify(pager: &Pager, meta: &Meta, older: &[Meta]) -> Result<(Allocator, Vec<
     Ok((alloc, chain, fresh))
 }
 
-/// The allocator of `meta` as its trees have it, with what only `older`
-/// states reach pending at `meta.txn`.
-fn rebuild(pager: &Pager, meta: &Meta, older: &[Meta]) -> Result<Allocator> {
-    let mut held = Vec::new();
-    for state in older {
-        held.extend(pages(pager, state)?);
-    }
-    Allocator::rebuild(meta.next_page, &pages(pager, meta)?, &held, meta.txn)
-}
-
-/// Every page `meta` reaches, as `(start, pages)` runs.
-fn pages(pager: &Pager, meta: &Meta) -> Result<Runs> {
+/// The allocator of `meta` as its trees have it.
+fn rebuild(pager: &Pager, meta: &Meta) -> Result<Allocator> {
     let mut budget = meta.next_page;
     let (nodes, blobs) = walk_trees(&Disk(pager), meta, &mut budget, &|_| true)?;
-    Ok(used(nodes, &blobs))
+    Allocator::rebuild(meta.next_page, used(nodes, &blobs), meta.txn)
 }
 
 /// Reads and checks every page of `meta` from the disk, which in a mirror
@@ -275,7 +273,7 @@ pub(super) fn read_all(pager: &Pager, meta: &Meta) -> Result<Allocator> {
     }
     match store::load(pager, meta.freelist, meta.next_page) {
         Ok((alloc, _)) => Ok(alloc),
-        Err(_) => Allocator::rebuild(meta.next_page, &used(nodes, &blobs), &[], meta.txn),
+        Err(_) => Allocator::rebuild(meta.next_page, used(nodes, &blobs), meta.txn),
     }
 }
 

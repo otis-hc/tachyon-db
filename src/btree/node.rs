@@ -574,18 +574,28 @@ impl Entries {
             let (k, v) = entry(&self.arena, old);
             (lens_size(k, value), lens_size(k, v))
         };
-        self.reserve(usize::from(old.klen).saturating_add(value.len()));
+        let fits = value.len() <= old_value.len();
+        if !fits {
+            self.reserve(usize::from(old.klen).saturating_add(value.len()));
+        }
         // Reserving may have compacted the arena, moving the key.
         let slot = self.slots.get_mut(at).ok_or_else(corrupt)?;
         let key_start = usize_from(slot.off);
         let key_end = key_start.saturating_add(usize::from(slot.klen));
-        if key_end > self.arena.len() {
-            return Err(corrupt());
+        if fits {
+            self.arena
+                .get_mut(key_end..key_end.saturating_add(value.len()))
+                .ok_or_else(corrupt)?
+                .copy_from_slice(value);
+        } else {
+            if key_end > self.arena.len() {
+                return Err(corrupt());
+            }
+            slot.off = u32::try_from(self.arena.len()).map_err(|_| overflow())?;
+            self.arena.extend_from_within(key_start..key_end);
+            self.arena.extend_from_slice(value);
         }
-        slot.off = u32::try_from(self.arena.len()).map_err(|_| overflow())?;
         slot.vlen = vlen;
-        self.arena.extend_from_within(key_start..key_end);
-        self.arena.extend_from_slice(value);
         self.live = self
             .live
             .saturating_sub(old_value.len())

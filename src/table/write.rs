@@ -233,10 +233,10 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
-        let (start, end) = range_bounds::<K, _>(&range);
+        let (mut start, end) = range_bounds::<K, _>(&range);
         let mut removed = 0u64;
         loop {
-            let mut range = self.scan(start.clone(), end.clone());
+            let mut range = self.scan(start, end.clone());
             let mut keys = Vec::with_capacity(BATCH);
             while keys.len() < BATCH {
                 let Some(entry) = range.next_entry()? else {
@@ -246,9 +246,12 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
             }
             // Unshared, the nodes can be changed in place.
             drop(range);
-            if keys.is_empty() {
+            let Some(last) = keys.last() else {
                 return Ok(removed);
-            }
+            };
+            // A cluster keeps the rows deleted so far, which a scan from the
+            // start would step over again.
+            start = Bound::Excluded(last.clone());
             for key in &keys {
                 self.delete_found(key)?;
                 removed = removed.saturating_add(1);
@@ -266,17 +269,18 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
         let (mut after, mut removed) = (Bound::Unbounded, 0u64);
         loop {
             let mut range = self.scan(after, Bound::Unbounded);
-            let (mut doomed, mut last) = (Vec::new(), None);
+            let (mut doomed, mut last) = (Vec::new(), None::<Vec<u8>>);
             for _ in 0..BATCH {
                 let Some(entry) = range.next_entry()? else {
                     break;
                 };
                 let (k, v) = decode_entry::<K, V>(self.src(), &entry)?;
-                let key = entry.key().to_vec();
                 if !keep(&k, &v) {
-                    doomed.push(key.clone());
+                    doomed.push(entry.key().to_vec());
                 }
-                last = Some(key);
+                let last = last.get_or_insert_default();
+                last.clear();
+                last.extend_from_slice(entry.key());
             }
             // Unshared, the nodes can be changed in place.
             drop(range);
@@ -363,7 +367,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| {
-            Ok(btree::get(self.src(), self.root()?, key)?.is_some())
+            Ok(btree::find(self.src(), self.root()?, key, |_, _| ())?.is_some())
         })
     }
 

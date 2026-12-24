@@ -253,15 +253,7 @@ impl Protected {
         let Some(block) = out.get_mut(start..) else {
             return;
         };
-        let stripes = stripes(self.page_size);
-        for stripe in 0..stripes {
-            let message = block.iter().skip(stripe).step_by(stripes).take(MESSAGE);
-            let parity = ecc::encode(message.copied());
-            let first = MESSAGE.saturating_mul(stripes).saturating_add(stripe);
-            for (byte, p) in block.iter_mut().skip(first).step_by(stripes).zip(parity) {
-                *byte = p;
-            }
-        }
+        ecc::encode_columns(block, stripes(self.page_size));
     }
 
     fn intact(&self, page: u64, block: &[u8]) -> bool {

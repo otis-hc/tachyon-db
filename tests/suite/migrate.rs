@@ -34,8 +34,9 @@ fn maybe<T>(value: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// Rows written by each version read back under the newest, with the fields
-/// they predate as `None`; reads can't add version bytes, and older
-/// declarations no longer open once a table is written by a newer one.
+/// they predate as `None`; reads can't add version bytes, an open blob writer
+/// only delays it, and older declarations no longer open once a table is
+/// written by a newer one.
 #[test]
 fn versions_add_fields_to_existing_rows() {
     let db = Db::in_memory(Options::default()).unwrap();
@@ -71,6 +72,11 @@ fn versions_add_fields_to_existing_rows() {
     assert!(matches!(read_as_v2, Err(Error::TypeMismatch { .. })));
 
     db.write(|tx| {
+        let mut blobs = tx.table::<u64, [u8]>("blobs")?;
+        let writer = blobs.writer(0)?;
+        let blocked = tx.table::<u64, UserV2>("users").map(drop);
+        assert!(matches!(blocked, Err(Error::BlobWriterOpen)));
+        drop(writer);
         let mut users = tx.table::<u64, UserV2>("users")?;
         for _ in 0..rand::random_range(1..100) {
             let id = rand::random_range(0..400);
@@ -248,7 +254,8 @@ const STEPS: &[Migration] = &[
 ];
 
 /// Steps run once each, in order, from wherever the database is; a failing
-/// step is rolled back alone, and a history that doesn't match is refused.
+/// step is rolled back alone, a history that doesn't match is refused, and one
+/// without tables still keeps another database's from being copied over it.
 #[test]
 fn migrations_run_once_in_order() {
     let db = Db::in_memory(Options::default()).unwrap();
@@ -292,4 +299,10 @@ fn migrations_run_once_in_order() {
         db.read(tachyon_db::ReadTxn::list_tables).unwrap(),
         ["counter"]
     );
+
+    let target = Db::in_memory(Options::default()).unwrap();
+    target
+        .migrate(&[Migration::new("nothing", |_| Ok(()))])
+        .unwrap();
+    assert!(matches!(db.copy_to(&target), Err(Error::InvalidOptions(_))));
 }

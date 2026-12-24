@@ -14,6 +14,11 @@ use crate::{
 pub(crate) const FILE: &str = "meta.tachyon";
 const CONTROL: &str = "control";
 const CHECKS: &str = "checks";
+/// Set beside the control record while a restore fills the database.
+const RESTORING: &str = "restoring";
+/// Set beside the control record while the log is in use, to the generation of
+/// its records: a segment of it holds, or starts at, `redo`.
+const LOG: &str = "log";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Control {
@@ -123,11 +128,37 @@ impl Meta {
 
     /// The last checkpoint's control record; `None` until creation finishes.
     pub(crate) fn control(&self) -> Result<Option<Control>> {
+        self.mark(CONTROL)?.map(|b| Control::decode(&b)).transpose()
+    }
+
+    fn mark(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.db.read(|rx| match rx.table::<str, [u8]>(CONTROL) {
-            Ok(table) => table.get(CONTROL)?.map(|b| Control::decode(&b)).transpose(),
+            Ok(table) => table.get(key),
             Err(Error::TableNotFound(_)) => Ok(None),
             Err(e) => Err(e),
         })
+    }
+
+    pub(crate) fn restoring(&self) -> Result<bool> {
+        Ok(self.mark(RESTORING)?.is_some())
+    }
+
+    pub(crate) fn set_restoring(&self, restoring: bool) -> Result<()> {
+        self.db.write(|tx| {
+            let mut table = tx.table::<str, [u8]>(CONTROL)?;
+            if restoring {
+                table.insert(RESTORING, &[][..])?;
+            } else {
+                table.remove(RESTORING)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether a segment must hold the log that starts at `control.redo`.
+    /// Not after a clean close, nor if a version that didn't note it wrote it.
+    pub(crate) fn log_in_use(&self, control: &Control) -> Result<bool> {
+        Ok(self.mark(LOG)?.as_deref() == Some(&control.log_generation.to_le_bytes()))
     }
 
     pub(crate) fn check(&self, page: u64) -> Result<Option<NodePtr>> {
@@ -139,8 +170,17 @@ impl Meta {
         })
     }
 
-    /// Records a checkpoint durably.
-    pub(crate) fn save(&self, control: &Control, checks: &[NodePtr], freed: &[u64]) -> Result<()> {
+    /// Records `control` alone, durably.
+    pub(crate) fn save_control(&self, control: &Control) -> Result<()> {
+        self.db.write(|tx| {
+            tx.table::<str, [u8]>(CONTROL)?
+                .insert(CONTROL, &control.encode()[..])
+                .map(drop)
+        })
+    }
+
+    /// Records a checkpoint durably, the last one if `closing`.
+    pub(crate) fn save(&self, control: &Control, checks: &[NodePtr], closing: bool) -> Result<()> {
         self.db.write(|tx| {
             let mut table = tx.table::<u64, [u8]>(CHECKS)?;
             for &ptr in checks {
@@ -148,11 +188,13 @@ impl Meta {
                 ptr.encode(&mut bytes);
                 table.insert(ptr.page, &bytes[..])?;
             }
-            for &page in freed {
-                table.remove(page)?;
+            let mut table = tx.table::<str, [u8]>(CONTROL)?;
+            table.insert(CONTROL, &control.encode()[..])?;
+            if closing {
+                table.remove(LOG)?;
+            } else {
+                table.insert(LOG, &control.log_generation.to_le_bytes()[..])?;
             }
-            tx.table::<str, [u8]>(CONTROL)?
-                .insert(CONTROL, &control.encode()[..])?;
             Ok(())
         })
     }

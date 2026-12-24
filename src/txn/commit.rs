@@ -1,4 +1,4 @@
-//! Commit: every dirty page and the meta go out in one batch, followed by one
+//! Commit: every dirty page and the meta go out in any order, followed by one
 //! sync. Recovery, not write ordering, is what makes that safe; see
 //! `db/recovery.rs`.
 //!
@@ -121,6 +121,7 @@ impl Drop for Unfinished<'_> {
 fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<bool>> {
     let pager = &db.pager;
     let txn = st.file_ref()?.ws.txn;
+    let sealer = pager.sealer(txn)?;
     let (mut writes, mut written) = (Vec::new(), Vec::new());
     let tail = compact::tail(st, slack_pages(pager));
     let passed = tail
@@ -133,6 +134,7 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<boo
         if let Some(root) = table.meta.root {
             table.meta.root = Some(btree::flush(
                 pager,
+                &sealer,
                 &mut st.ws,
                 root,
                 &mut writes,
@@ -150,7 +152,7 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<boo
     }
     let catalog = st
         .catalog
-        .map(|root| btree::flush(pager, &mut st.ws, root, &mut writes, &mut written))
+        .map(|root| btree::flush(pager, &sealer, &mut st.ws, root, &mut writes, &mut written))
         .transpose()?;
 
     let state = st.state.as_mut().ok_or(Error::Poisoned)?;
@@ -159,7 +161,7 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<boo
     let (freelist, freelist_pages) = store::store(
         pager,
         &mut alloc,
-        txn,
+        &sealer,
         (state.stored_freelist(), &state.freelist_pages),
         in_tail,
         &mut writes,

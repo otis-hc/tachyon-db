@@ -214,7 +214,7 @@ uploads or frequent tag edits, see [Staging large values](#staging-large-values)
 
 They're also compact. Fixed fields sit at constant offsets, offsets are only as
 wide as the record's length needs, and a `{ id: u64, name: String }` costs its
-8 bytes plus the name. [`src/record.rs`](src/record.rs) has the full encoding.
+8 bytes plus the name. [`src/record.rs`](https://tee-git.com/hacer-bark/tachyon-db/blob/main/src/record.rs) has the full encoding.
 
 A record's name and fields are stored with its tables, so opening one after
 changing them fails with `TypeMismatch` instead of misreading the data, unless
@@ -468,8 +468,11 @@ fn main() -> tachyon_db::Result<()> {
 ```
 
 A backup of a directory is a single file, which `Db::open` and `Db::restore` take as
-any other; `Db::restore_dir` restores one into a directory. `Db::compact` runs
-vacuum, which drops the row versions no reader can see and frees deleted tables.
+any other; `Db::restore_dir` restores one into a directory.
+
+Commits vacuum as they go: once no reader needs them, they free the rows that
+were deleted, a bounded number of pages at a time, so a table used as a queue
+stays fast. `Db::compact` vacuums everything at once, deleted tables included.
 
 Not there yet:
 
@@ -478,9 +481,12 @@ Not there yet:
   `Error::Corruption` rather than dropping the commits after it, but nothing
   repairs it.
 - `Db::check_integrity` and `Db::stage` are unsupported.
-- Vacuum runs only from `Db::compact`, and the files never shrink.
-- A row rewritten while a long reader still sees its old versions can fail with
-  `Error::WriteConflict` until that reader ends.
+- Only `Db::compact` frees deleted tables and what rolled-back transactions
+  wrote. The files never shrink.
+- A missing log fails the open only if the database wasn't closed cleanly. One
+  last written by 0.3.2 or older opens without the commits the log held.
+- Each open reader can keep one old version of a row. A write to a row with too
+  many for a page fails with `Error::WriteConflict` until readers end.
 - An encrypted directory backs up only as `BackupMode::Plaintext`; `Db::restore_dir`
   encrypts it again.
 

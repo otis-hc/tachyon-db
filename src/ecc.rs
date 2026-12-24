@@ -97,28 +97,48 @@ fn generator(parity: usize) -> Vec<u8> {
     poly
 }
 
+/// Moves `register` one byte along, then adds the feedback.
+fn step(table: &[Register; 256], register: &mut Register, byte: u8) {
+    let [a, b, c, d] = *register;
+    let [head, ..] = a.to_le_bytes();
+    let [ta, tb, tc, td] = table
+        .get(usize::from(byte ^ head))
+        .copied()
+        .unwrap_or_default();
+    *register = [
+        ((a >> 8) | (b << 56)) ^ ta,
+        ((b >> 8) | (c << 56)) ^ tb,
+        ((c >> 8) | (d << 56)) ^ tc,
+        (d >> 8) ^ td,
+    ];
+}
+
 /// The parity of a message of [`MESSAGE`] bytes.
 pub(crate) fn encode(message: impl Iterator<Item = u8>) -> [u8; PARITY] {
     let table = &*ENCODER;
-    let [mut a, mut b, mut c, mut d] = [0_u64; PARITY >> 3];
-    for byte in message {
-        let [head, ..] = a.to_le_bytes();
-        let [ta, tb, tc, td] = table
-            .get(usize::from(byte ^ head))
-            .copied()
-            .unwrap_or_default();
-        // One byte along the register, then the feedback.
-        a = ((a >> 8) | (b << 56)) ^ ta;
-        b = ((b >> 8) | (c << 56)) ^ tb;
-        c = ((c >> 8) | (d << 56)) ^ tc;
-        d = (d >> 8) ^ td;
+    let mut register = Register::default();
+    message.for_each(|byte| step(table, &mut register, byte));
+    let mut parity = register.into_iter().flat_map(u64::to_le_bytes);
+    std::array::from_fn(|_| parity.next().unwrap_or(0))
+}
+
+/// Fills in the parity of `block`, a matrix whose `stripes` columns are
+/// codewords. Row by row, as a column's next step waits for its last one.
+pub(crate) fn encode_columns(block: &mut [u8], stripes: usize) {
+    let table = &*ENCODER;
+    let mut registers = vec![Register::default(); stripes];
+    let (message, parity) = block.split_at_mut(MESSAGE.saturating_mul(stripes).min(block.len()));
+    for row in message.chunks(stripes.max(1)) {
+        for (register, &byte) in registers.iter_mut().zip(row) {
+            step(table, register, byte);
+        }
     }
-    let mut parity = [0; PARITY];
-    let bytes = [a, b, c, d].into_iter().flat_map(u64::to_le_bytes);
-    for (p, byte) in parity.iter_mut().zip(bytes) {
-        *p = byte;
+    for (stripe, register) in registers.into_iter().enumerate() {
+        let column = parity.iter_mut().skip(stripe).step_by(stripes.max(1));
+        for (byte, p) in column.zip(register.into_iter().flat_map(u64::to_le_bytes)) {
+            *byte = p;
+        }
     }
-    parity
 }
 
 fn syndromes(word: &[u8; CODEWORD]) -> [u8; PARITY] {

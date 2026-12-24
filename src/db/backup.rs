@@ -11,6 +11,8 @@
 //!
 //! A cluster has no such image, so its backup is a copy into a single file.
 
+#[cfg(feature = "cluster")]
+use std::sync::Arc;
 #[cfg(any(unix, windows))]
 use std::{
     fs,
@@ -24,6 +26,10 @@ use std::{
 };
 
 use super::Db;
+#[cfg(feature = "cluster")]
+use super::Engine;
+#[cfg(feature = "cluster")]
+use crate::cluster::Cluster;
 #[cfg(any(unix, windows))]
 use crate::io::Posix;
 use crate::{
@@ -223,6 +229,11 @@ impl Db {
     /// encrypted cluster makes, needs no key, and the cluster is still created
     /// under the one in `options`.
     ///
+    /// If this fails or a crash cuts it short, `dir` doesn't open as a database
+    /// with rows missing: [`open_dir`](Self::open_dir) fails with
+    /// [`Error::Corruption`], or finds it empty if no row was written yet.
+    /// Delete what's in it and restore again.
+    ///
     /// # Errors
     /// Fails as [`restore_with`](Self::restore_with) and
     /// [`open_dir`](Self::open_dir) do, and with [`Error::InvalidOptions`]
@@ -251,8 +262,12 @@ impl Db {
             crate::io::Memory::new(),
             staging,
         )?;
-        let db = Self::open_dir(dir, options)?;
+        let cluster = Arc::new(Cluster::open(dir, options, true)?);
+        let db = Self {
+            engine: Engine::Cluster(Arc::clone(&cluster)),
+        };
         restored.copy_to(&db)?;
+        cluster.restored()?;
         Ok(db)
     }
 

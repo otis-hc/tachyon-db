@@ -130,19 +130,45 @@ impl Shard {
     fn evict(&mut self) -> bool {
         // Two sweeps clear every reference bit, so this terminates.
         for _ in 0..self.slots.len().saturating_mul(2).saturating_add(1) {
-            if self.hand >= self.slots.len() {
+            // The last slot is the newest: it moves behind the hand when the
+            // slot there is evicted, so the hand never stops on it.
+            if self.hand.saturating_add(1) >= self.slots.len() {
                 self.hand = 0;
             }
             let Some(slot) = self.slots.get_mut(self.hand) else {
                 return false;
             };
-            if std::mem::take(slot.referenced.get_mut()) {
-                self.hand = self.hand.saturating_add(1);
-            } else {
-                self.remove(self.hand);
+            let at = self.hand;
+            self.hand = at.saturating_add(1);
+            if !std::mem::take(slot.referenced.get_mut()) {
+                self.remove(at);
                 return true;
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{btree::node::Entries, pager::Check};
+
+    /// A full cache keeps what was read last over what nobody read since.
+    #[test]
+    fn evicts_the_oldest_first() {
+        let node = Arc::new(Node::Leaf(Entries::default()));
+        let ptr = |page| NodePtr {
+            page,
+            check: Check::Crc(0),
+            txn: 1,
+        };
+        let room = rand::random_range(8..64);
+        let mut shard = Shard::new(node.mem_size() * room);
+        let pages = to_u64(room);
+        for page in 0..pages * 3 {
+            shard.insert(ptr(page), Arc::clone(&node));
+        }
+        assert!((pages * 2..pages * 3).all(|page| shard.get(&ptr(page)).is_some()));
     }
 }

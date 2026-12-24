@@ -158,6 +158,18 @@ impl LostOnFailedSync {
     }
 }
 
+/// `write`, cut into the sectors a disk keeps or loses whole.
+fn sectors(write: &PageWrite) -> Vec<PageWrite> {
+    let offsets = (write.offset..).step_by(512);
+    let sectors = offsets.zip(write.data.chunks(512));
+    sectors
+        .map(|(offset, data)| PageWrite {
+            offset,
+            data: data.to_vec(),
+        })
+        .collect()
+}
+
 impl IoBackend for LostOnFailedSync {
     fn size(&self) -> io::Result<u64> {
         self.cached.size()
@@ -187,8 +199,8 @@ impl IoBackend for LostOnFailedSync {
                     data: durable,
                 }])?;
                 if self.tear_lost.load(Relaxed) {
-                    let torn: Vec<PageWrite> =
-                        writes.into_iter().filter(|_| rand::random()).collect();
+                    let mut torn: Vec<PageWrite> = writes.iter().flat_map(sectors).collect();
+                    torn.retain(|_| rand::random());
                     let copies = torn.iter().map(|w| PageWrite {
                         offset: w.offset,
                         data: w.data.clone(),

@@ -13,7 +13,7 @@ use crate::{
     bytes::{Put, Reader},
     io::PageWrite,
     num::{overflow, to_u64, usize_from},
-    pager::{NodePtr, Pager},
+    pager::{NodePtr, Pager, Sealer},
 };
 
 const HEADER: usize = 1 + NodePtr::SEALED_LEN + 4;
@@ -48,7 +48,7 @@ pub(crate) fn load(
 pub(crate) fn store(
     pager: &Pager,
     alloc: &mut Allocator,
-    txn: u64,
+    sealer: &Sealer,
     (head, chain): (Option<NodePtr>, &[u64]),
     rewrite: bool,
     writes: &mut Vec<PageWrite>,
@@ -70,19 +70,26 @@ pub(crate) fn store(
         while fresh.len() < pages_for(alloc.log_len()) {
             fresh.push(alloc.alloc(1)?);
         }
-        let head = write_chain(pager, txn, head, &fresh, &alloc.encode_log(), writes)?;
+        let head = write_chain(pager, sealer, head, &fresh, &alloc.encode_log(), writes)?;
         alloc.clear_log();
         return Ok((Some(head), [chain, &fresh].concat()));
     }
     for &page in chain {
-        alloc.free_later(txn, page, 1)?;
+        alloc.free_later(sealer.txn, page, 1)?;
     }
     // Growing the file past a staged lease adds extents, which must fit too.
     let mut fresh = Vec::new();
     while fresh.len() < pages_for(alloc.snapshot_len()) {
         fresh.push(alloc.alloc(1)?);
     }
-    let head = write_chain(pager, txn, None, &fresh, &alloc.encode_snapshot(), writes)?;
+    let head = write_chain(
+        pager,
+        sealer,
+        None,
+        &fresh,
+        &alloc.encode_snapshot(),
+        writes,
+    )?;
     alloc.clear_log();
     Ok((Some(head), fresh))
 }
@@ -91,7 +98,7 @@ pub(crate) fn store(
 /// last page becomes the head, so reading from the tail keeps byte order.
 fn write_chain(
     pager: &Pager,
-    txn: u64,
+    sealer: &Sealer,
     tail: Option<NodePtr>,
     fresh: &[u64],
     bytes: &[u8],
@@ -107,7 +114,7 @@ fn write_chain(
         data.put_u32(u32::try_from(chunk.len()).map_err(|_| overflow())?);
         data.extend_from_slice(chunk);
         data.resize(page_size, 0);
-        let ptr = pager.seal(page, txn, &mut data)?;
+        let ptr = sealer.seal(page, &mut data)?;
         writes.push(PageWrite {
             offset: pager.offset(page)?,
             data,

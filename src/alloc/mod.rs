@@ -138,6 +138,8 @@ pub(crate) struct Allocator {
     free_pages: u64,
     /// Freeing transaction to the extents it freed.
     pending: BTreeMap<u64, Vec<(u64, u64)>>,
+    /// Extents in `pending`, which can be far too many to count each commit.
+    pending_len: usize,
     next_page: u64,
     /// Changes since the last [`clear_log`](Self::clear_log).
     log: Vec<Change>,
@@ -163,6 +165,7 @@ impl Allocator {
             by_len: BTreeSet::new(),
             free_pages: 0,
             pending: BTreeMap::new(),
+            pending_len: 0,
             next_page,
             log: Vec::new(),
             log_len: 0,
@@ -301,6 +304,7 @@ impl Allocator {
             return Err(outside());
         }
         self.pending.entry(txn).or_default().push((start, pages));
+        self.pending_len = self.pending_len.saturating_add(1);
         self.record(Change::Pending { txn, start, pages });
         Ok(())
     }
@@ -315,6 +319,7 @@ impl Allocator {
         if ready.is_empty() {
             return Ok(());
         }
+        self.pending_len = self.pending_len.saturating_sub(extents(&ready));
         let result = ready
             .values()
             .flatten()
@@ -359,12 +364,16 @@ impl Allocator {
                 Change::Pending { txn, .. } => {
                     if let Some(extents) = self.pending.get_mut(&txn) {
                         extents.pop();
+                        self.pending_len = self.pending_len.saturating_sub(1);
                         if extents.is_empty() {
                             self.pending.remove(&txn);
                         }
                     }
                 }
-                Change::Reclaim { taken, .. } => self.pending.extend(taken),
+                Change::Reclaim { taken, .. } => {
+                    self.pending_len = self.pending_len.saturating_add(extents(&taken));
+                    self.pending.extend(taken);
+                }
                 Change::Staged { .. } => {}
                 Change::Attach {
                     start,
@@ -413,14 +422,13 @@ impl Allocator {
 
     /// Encoded size of [`encode_snapshot`](Self::encode_snapshot).
     pub(crate) fn snapshot_len(&self) -> usize {
-        let pending: usize = self.pending.values().map(Vec::len).sum();
         let extents = self
             .free
             .len()
             .saturating_add(self.staged_on_disk().count());
         SET_LEN
             .saturating_mul(extents)
-            .saturating_add(PENDING_LEN.saturating_mul(pending))
+            .saturating_add(PENDING_LEN.saturating_mul(self.pending_len))
     }
 
     /// The log that rebuilds the current state from empty.
@@ -443,23 +451,12 @@ impl Allocator {
         out
     }
 
-    /// Frees every data page below `next_page` that `used` leaves out: at
-    /// once if `held` leaves it out too, else pending at `txn`, as older
-    /// states still reach it.
-    pub(crate) fn rebuild(
-        next_page: u64,
-        used: &[(u64, u64)],
-        held: &[(u64, u64)],
-        txn: u64,
-    ) -> Result<Self> {
-        let now = gaps(next_page, used.iter().chain(held))?;
-        let later = gaps(next_page, used.iter().chain(&now))?;
+    /// Frees every data page below `next_page` that `used` leaves out, pending
+    /// at `txn`, as older states may still reach them.
+    pub(crate) fn rebuild(next_page: u64, used: Vec<(u64, u64)>, txn: u64) -> Result<Self> {
         let mut alloc = Self::new(next_page);
-        for &(start, pages) in &later {
+        for (start, pages) in gaps(next_page, used)? {
             alloc.free_later(txn, start, pages)?;
-        }
-        for &(start, pages) in &now {
-            alloc.free_now(start, pages)?;
         }
         alloc.clear_log();
         Ok(alloc)
@@ -493,6 +490,7 @@ impl Allocator {
                 _ => return Err(Error::Corruption("bad free-list record")),
             }
         }
+        alloc.pending_len = extents(&alloc.pending);
         alloc.validate()?;
         Ok(alloc)
     }
@@ -551,10 +549,13 @@ impl Allocator {
     }
 }
 
+fn extents(pending: &BTreeMap<u64, Vec<(u64, u64)>>) -> usize {
+    pending.values().map(Vec::len).sum()
+}
+
 /// The `(start, pages)` runs of data pages below `next_page` that no extent
 /// of `used`, which may overlap, covers.
-fn gaps<'a>(next_page: u64, used: impl Iterator<Item = &'a (u64, u64)>) -> Result<Vec<(u64, u64)>> {
-    let mut used: Vec<_> = used.copied().collect();
+fn gaps(next_page: u64, mut used: Vec<(u64, u64)>) -> Result<Vec<(u64, u64)>> {
     used.sort_unstable();
     let (mut gaps, mut gap) = (Vec::new(), FIRST_DATA_PAGE);
     for (start, pages) in used.into_iter().chain([(next_page, 0)]) {
@@ -609,42 +610,25 @@ mod tests {
         }
     }
 
-    /// A rebuild frees what no state reaches at once, and what only older
-    /// states reach once `txn` is reclaimed.
+    /// A rebuild frees exactly the pages not in use, once `txn` is reclaimed.
     #[test]
-    fn rebuild_holds_what_older_states_reach() {
+    fn rebuild_frees_what_is_not_used() {
         let next = FIRST_DATA_PAGE + 200;
-        let runs = || -> Vec<(u64, u64)> {
-            (0..12)
-                .map(|_| {
-                    let start = rand::random_range(FIRST_DATA_PAGE..next);
-                    (start, rand::random_range(1..=(next - start).min(9)))
-                })
-                .collect()
-        };
-        let (used, held, txn) = (runs(), runs(), rand::random_range(1..u64::MAX));
-        let covers =
-            |runs: &[(u64, u64)], p: u64| runs.iter().any(|&(s, n)| (s..s + n).contains(&p));
-        let mut alloc = Allocator::rebuild(next, &used, &held, txn).unwrap();
-        for p in FIRST_DATA_PAGE..next {
-            let free = alloc
-                .free
-                .range(..=p)
-                .next_back()
-                .is_some_and(|(&s, &n)| p < s + n);
-            let unused = free || p >= alloc.next_page();
-            assert_eq!(unused, !covers(&used, p) && !covers(&held, p), "page {p}");
-        }
+        let used: Vec<(u64, u64)> = (0..12)
+            .map(|_| {
+                let start = rand::random_range(FIRST_DATA_PAGE..next);
+                (start, rand::random_range(1..=(next - start).min(9)))
+            })
+            .collect();
+        let txn = rand::random_range(1..u64::MAX);
+        let mut alloc = Allocator::rebuild(next, used.clone(), txn).unwrap();
+        alloc.reclaim(txn - 1).unwrap();
+        assert_eq!(alloc.free_pages(), 0);
         alloc.reclaim(txn).unwrap();
-        let mut unused = vec![false; usize::try_from(next).unwrap()];
-        for (start, len) in alloc.unused() {
-            for p in start..start + len {
-                unused[usize::try_from(p).unwrap()] = true;
-            }
-        }
         for p in FIRST_DATA_PAGE..next {
-            let gone = unused[usize::try_from(p).unwrap()] || p >= alloc.next_page();
-            assert_eq!(gone, !covers(&used, p), "page {p}");
+            let covers = |(start, len): (u64, u64)| (start..start + len).contains(&p);
+            let gone = alloc.unused().any(covers) || p >= alloc.next_page();
+            assert_eq!(gone, !used.iter().copied().any(covers), "page {p}");
         }
     }
 

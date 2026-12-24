@@ -16,8 +16,11 @@ use crate::{
     crypto::Wiped,
     io::PageWrite,
     num::lock,
-    pager::{Check, NodePtr, PageMap, Pager},
+    pager::{Check, NodePtr, PageMap, Pager, Sealer},
 };
+
+/// Encoded pages a flush holds before writing them out.
+const FLUSH_PAGES: usize = 256;
 
 const fn missing() -> Error {
     Error::Corruption("dirty node missing from the write set")
@@ -283,9 +286,10 @@ fn fix_child(
 ) -> Result<()> {
     let cap = pager.page_size();
     let ptr = branch.child(i)?;
-    let node = ws.take(ptr.page)?;
-    let size = node.encoded_size();
+    let node = ws.dirty.get(&ptr.page).ok_or_else(missing)?;
+    let (size, empty) = (node.encoded_size(), node.is_empty());
     if size > cap {
+        let node = ws.take(ptr.page)?;
         let last_child = i.saturating_add(1) == branch.children.len();
         let appended = last_child && inserted.is_some_and(|key| node.last_key_is(key));
         let parts = if appended {
@@ -301,8 +305,6 @@ fn fix_child(
         ws.put(ptr.page, Arc::new(parts.next().ok_or_else(missing)?));
         return add_after(ws, branch, i, parts, seps);
     }
-    let empty = node.is_empty();
-    ws.put(ptr.page, node);
     if empty {
         ws.free(ptr)?;
         branch.children.remove(i);
@@ -450,9 +452,11 @@ fn shrink_root(pager: &Pager, ws: &mut WriteSet, mut ptr: NodePtr) -> Result<Opt
 }
 
 /// Encodes every dirty node under `ptr`, children first so each parent
-/// records its children's checksums. Returns the root's final pointer.
+/// records its children's checksums. Returns the root's final pointer. Writes
+/// `writes` out whenever they pile up, as nothing orders a commit's writes.
 pub(crate) fn flush(
     pager: &Pager,
+    sealer: &Sealer,
     ws: &mut WriteSet,
     ptr: NodePtr,
     writes: &mut Vec<PageWrite>,
@@ -464,15 +468,18 @@ pub(crate) fn flush(
     let mut node = ws.take(ptr.page)?;
     if let Node::Branch(branch) = Arc::make_mut(&mut node) {
         for child in &mut branch.children {
-            *child = flush(pager, ws, *child, writes, written)?;
+            *child = flush(pager, sealer, ws, *child, writes, written)?;
         }
     }
     let mut data = node.encode(pager.page_size())?;
-    let flushed = pager.seal(ptr.page, ptr.txn, &mut data)?;
+    let flushed = sealer.seal(ptr.page, &mut data)?;
     writes.push(PageWrite {
         offset: pager.offset(ptr.page)?,
         data,
     });
+    if writes.len() >= FLUSH_PAGES {
+        pager.write(std::mem::take(writes))?;
+    }
     written.push((flushed, node));
     Ok(flushed)
 }

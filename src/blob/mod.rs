@@ -331,9 +331,12 @@ impl Pages {
             crypto::wipe_plaintext(&mut self.bytes);
         }
         self.bytes.resize(size, 0);
-        pager.read_verified(start, &mut self.bytes, |pages| match &self.check {
-            Check::Plain(id) => open_crc_pages(*id, page, pages, pager.page_size()),
-            Check::Sealed(key) => crypto::open_blob_pages(&**key, page, pages, pager.page_size()),
+        pager.read_verified(start, &mut self.bytes, |skip, pages| {
+            let (first, size) = (add(page, skip)?, pager.page_size());
+            match &self.check {
+                Check::Plain(id) => open_crc_pages(*id, first, pages, size),
+                Check::Sealed(key) => crypto::open_blob_pages(&**key, first, pages, size),
+            }
         })
     }
 }

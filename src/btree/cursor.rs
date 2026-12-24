@@ -298,7 +298,7 @@ mod tests {
 
     fn store(pager: &Pager, page: u64, node: &Node) -> NodePtr {
         let mut data = node.encode(pager.page_size()).unwrap();
-        let ptr = pager.seal(page, 1, &mut data).unwrap();
+        let ptr = pager.sealer(1).unwrap().seal(page, &mut data).unwrap();
         let offset = pager.offset(page).unwrap();
         pager.write(vec![PageWrite { offset, data }]).unwrap();
         ptr

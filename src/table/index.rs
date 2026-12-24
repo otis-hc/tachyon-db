@@ -515,13 +515,15 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
-        let (start, end) = range_bounds::<K, _>(&range);
+        let (mut start, end) = range_bounds::<K, _>(&range);
         let mut removed = 0u64;
         loop {
-            let keys = batch(self.table.scan(start.clone(), end.clone()), |_| Ok(true))?;
-            if keys.is_empty() {
+            let keys = batch(self.table.scan(start, end.clone()), |_| Ok(true))?;
+            let Some(last) = keys.last() else {
                 return Ok(removed);
-            }
+            };
+            // As in `TableMut::remove_range`.
+            start = Bound::Excluded(last.clone());
             for key in &keys {
                 self.remove_found(key)?;
                 removed = removed.saturating_add(1);
@@ -538,10 +540,12 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
     pub fn retain(&mut self, mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
         let (mut after, mut removed) = (Bound::Unbounded, 0u64);
         loop {
-            let mut last = None;
+            let mut last = None::<Vec<u8>>;
             let pager = self.table.txn().pager();
             let doomed = batch(self.table.scan(after, Bound::Unbounded), |entry| {
-                last = Some(entry.key().to_vec());
+                let last = last.get_or_insert_default();
+                last.clear();
+                last.extend_from_slice(entry.key());
                 let row = blob::owned::<V>(pager, entry.value())?;
                 Ok(!keep(&K::decode(entry.key())?, &row))
             })?;

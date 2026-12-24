@@ -1,6 +1,8 @@
 //! Small shared helpers: integer conversions for sizes that come from disk or
 //! cross pointer widths, cache-line padding, and lock poisoning.
 
+#[cfg(feature = "cluster")]
+use std::sync::TryLockError;
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{Error, Result};
@@ -41,6 +43,16 @@ pub(crate) fn mul(a: u64, b: u64) -> Result<u64> {
 /// critical section either completes or touches nothing.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The same as [`lock`], or `None` if it's held.
+#[cfg(feature = "cluster")]
+pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// The same as [`lock`], for a shared read lock.

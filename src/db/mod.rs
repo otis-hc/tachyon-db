@@ -287,7 +287,7 @@ impl Db {
     /// and if the storage does.
     #[cfg(feature = "cluster")]
     pub fn open_dir(dir: impl Dir + 'static, options: Options) -> Result<Self> {
-        let cluster = Cluster::open(Arc::new(dir), options)?;
+        let cluster = Cluster::open(dir, options, false)?;
         Ok(Self {
             engine: Engine::Cluster(Arc::new(cluster)),
         })
@@ -306,6 +306,14 @@ impl Db {
             Engine::File(inner) => Ok(inner),
             #[cfg(feature = "cluster")]
             Engine::Cluster(_) => Err(Error::Unsupported("a single-file operation on a cluster")),
+        }
+    }
+
+    #[cfg(all(test, feature = "cluster"))]
+    pub(crate) const fn cluster(&self) -> Option<&Arc<Cluster>> {
+        match &self.engine {
+            Engine::File(_) => None,
+            Engine::Cluster(cluster) => Some(cluster),
         }
     }
 
@@ -328,7 +336,7 @@ impl Db {
             (Protected::new(io, header, head), crypt)
         };
         let pager = Pager::new(io, options.cache_bytes, crypt);
-        let (state, alloc, recovery) = recovery::recover(&pager, &[], 0)?;
+        let (state, alloc, recovery) = recovery::recover(&pager, 0)?;
         // Best effort: what's in memory is enough to run on.
         drop(pager.protected().heal_head());
         Ok(Self {
@@ -547,7 +555,9 @@ impl Db {
     ///
     /// Under the `cluster` engine this vacuums instead: it drops the row
     /// versions no reader can see, the trees of deleted tables, and the pages
-    /// they held, which later writes reuse. Segments don't shrink.
+    /// they held, which later writes reuse. Segments don't shrink. Commits do
+    /// this on their own for the rows they delete, so it's only needed after
+    /// deleting tables or rolling back large transactions.
     ///
     /// # Errors
     /// Fails as [`begin_write`](Self::begin_write), [`commit`](WriteTxn::commit)
@@ -988,11 +998,7 @@ impl Inner {
     fn recover(&self, synced: u64) -> Result<WriterState> {
         // Held throughout, so no stager writes while recovery rewrites.
         let mut epoch = write(&self.stage_gate);
-        let pinned: Vec<Meta> = lock(&self.published)
-            .iter()
-            .filter_map(|p| Some(p.upgrade()?.meta))
-            .collect();
-        let (state, alloc, _) = recovery::recover(&self.pager, &pinned, synced)?;
+        let (state, alloc, _) = recovery::recover(&self.pager, synced)?;
         *lock(&self.alloc) = alloc;
         *epoch = epoch.wrapping_add(1);
         drop(epoch);

@@ -8,19 +8,19 @@ mod ptr;
 use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) use meta::Meta;
 pub(crate) use ptr::{Check, NodePtr};
 
 use crate::{
-    Error, Result,
+    Error, Protection, Result,
     btree::Node,
     checksum::CRC32C,
-    crypto::{Crypt, TAG_LEN, Wiped},
+    crypto::{Crypt, PageKey, TAG_LEN, Wiped},
     io::{IoBackend, PageWrite, Protected, read_retrying},
-    num::{mul, to_u64},
+    num::{add, lock, mul, overflow, to_u64, to_usize},
 };
 
 /// A map keyed by page id.
@@ -58,6 +58,34 @@ pub(crate) struct Pager {
     page_size: usize,
     cache: cache::Cache,
     crypt: Option<Crypt>,
+    /// The keys of commits read lately, by transaction: deriving one takes
+    /// longer than opening a page.
+    keys: [Mutex<Option<ReadKey>>; READ_KEYS],
+}
+
+const READ_KEYS: usize = 16;
+/// Boxed within, as moving a key would leave a copy of it behind.
+type ReadKey = (u64, Arc<Box<dyn PageKey>>);
+
+/// Seals one transaction's pages, under a key derived once.
+pub(crate) struct Sealer {
+    pub(crate) txn: u64,
+    key: Option<Box<dyn PageKey>>,
+}
+
+impl Sealer {
+    /// Checksums or encrypts a page, in place, returning its pointer.
+    pub(crate) fn seal(&self, page: u64, data: &mut [u8]) -> Result<NodePtr> {
+        let check = match &self.key {
+            None => Check::Crc(CRC32C.checksum(data)),
+            Some(key) => Check::Tag(key.seal(page, data)?),
+        };
+        Ok(NodePtr {
+            page,
+            check,
+            txn: self.txn,
+        })
+    }
 }
 
 impl Pager {
@@ -68,6 +96,7 @@ impl Pager {
             page_size,
             cache: cache::Cache::new(cache_bytes, page_size),
             crypt,
+            keys: Default::default(),
         }
     }
 
@@ -97,31 +126,51 @@ impl Pager {
         Ok(buf)
     }
 
-    /// Fills `buf` with the pages from `page` and has `check` accept them. If
-    /// it refuses, a mirror's other copies get their turn: a block can be
-    /// sound and still not the one that was committed.
+    /// A mirror's second copy of `page`.
+    pub(crate) fn read_second(&self, page: u64) -> Result<Vec<u8>> {
+        let mut buf = vec![0; self.page_size];
+        if !self.io.read_second(self.offset(page)?, &mut buf)? {
+            return Err(Error::Corruption("no sound second copy"));
+        }
+        Ok(buf)
+    }
+
+    /// Fills `buf` with the pages from `page` and has `check` accept them, given
+    /// how many of them it passed before. If it refuses, a mirror's other copy
+    /// of each page gets its turn: a block can be sound and still not the one
+    /// that was committed.
     pub(crate) fn read_verified(
         &self,
         page: u64,
         buf: &mut Vec<u8>,
-        mut check: impl FnMut(&mut Vec<u8>) -> Result<()>,
+        mut check: impl FnMut(u64, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        let (offset, len) = (self.offset(page)?, buf.len());
-        self.read_into(offset, buf)?;
-        let Err(refused) = check(buf) else {
+        let len = buf.len();
+        self.read_into(self.offset(page)?, buf)?;
+        let Err(refused) = check(0, buf) else {
             return Ok(());
         };
-        buf.resize(len, 0);
-        if !matches!(self.io.read_second(offset, buf), Ok(true)) {
+        if self.io.header().protection != Protection::Mirror {
             return Err(refused);
         }
-        check(buf).map_err(|_| refused)?;
-        Ok(self.io.promote_second(offset, len)?)
+        let mut accepted = Wiped(Vec::with_capacity(len));
+        for index in 0..to_u64(len.div_ceil(self.page_size)) {
+            let page = add(page, index)?;
+            let mut one = Wiped(self.read_page(page)?);
+            if let Err(refused) = check(index, &mut one) {
+                *one = self.read_second(page).map_err(|_| refused)?;
+                check(index, &mut one)?;
+                self.io.promote_second(self.offset(page)?, self.page_size)?;
+            }
+            accepted.extend_from_slice(&one);
+        }
+        std::mem::swap(buf, &mut accepted);
+        Ok(())
     }
 
     pub(crate) fn read_checked(&self, ptr: &NodePtr) -> Result<Wiped<u8>> {
         let mut buf = Wiped(vec![0; self.page_size]);
-        self.read_verified(ptr.page, &mut buf, |page| self.check(ptr, page))?;
+        self.read_verified(ptr.page, &mut buf, |_, page| self.check(ptr, page))?;
         Ok(buf)
     }
 
@@ -130,20 +179,33 @@ impl Pager {
             (None, Check::Crc(crc)) if CRC32C.checksum(buf) == crc => {}
             (None, Check::Crc(_)) => return Err(Error::Corruption("page checksum mismatch")),
             (Some(crypt), Check::Tag(tag)) => {
-                crypt.commit_key(ptr.txn)?.open(ptr.page, &tag, buf)?;
+                self.read_key(crypt, ptr.txn)?.open(ptr.page, &tag, buf)?;
             }
             _ => return Err(Error::Corruption("pointer of the wrong kind")),
         }
         Ok(())
     }
 
-    /// Checksums or encrypts a page, in place, returning its pointer.
-    pub(crate) fn seal(&self, page: u64, txn: u64, data: &mut [u8]) -> Result<NodePtr> {
-        let check = match &self.crypt {
-            None => Check::Crc(CRC32C.checksum(data)),
-            Some(crypt) => Check::Tag(crypt.commit_key(txn)?.seal(page, data)?),
-        };
-        Ok(NodePtr { page, check, txn })
+    fn read_key(&self, crypt: &Crypt, txn: u64) -> Result<Arc<Box<dyn PageKey>>> {
+        let slot = to_usize(txn)?.checked_rem(READ_KEYS).unwrap_or(0);
+        let mut held = lock(self.keys.get(slot).ok_or_else(overflow)?);
+        if let Some((_, key)) = held.as_ref().filter(|(of, _)| *of == txn) {
+            return Ok(Arc::clone(key));
+        }
+        let key = Arc::new(crypt.commit_key(txn)?);
+        *held = Some((txn, Arc::clone(&key)));
+        drop(held);
+        Ok(key)
+    }
+
+    /// What seals the pages `txn` writes.
+    pub(crate) fn sealer(&self, txn: u64) -> Result<Sealer> {
+        let key = self
+            .crypt
+            .as_ref()
+            .map(|crypt| crypt.commit_key(txn))
+            .transpose()?;
+        Ok(Sealer { txn, key })
     }
 
     pub(crate) const fn crypt(&self) -> Option<&Crypt> {

@@ -4,8 +4,9 @@
 use tachyon_db::{BackupMode, Db, Options, Protection, io::Memory};
 
 use crate::common::{
-    FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, assert_whole, commit_random, contents, filled,
-    is_first_copy, none_or_ecc, options, page, page_mut, pages, plain_and_each_provider, rot,
+    FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, TABLE, assert_whole, commit_random, contents,
+    filled, is_first_copy, none_or_ecc, options, page, page_mut, pages, plain_and_each_provider,
+    rot,
 };
 
 /// Every random round fills a new file, which is what takes the time.
@@ -19,11 +20,9 @@ fn committed_again(mem: &Memory, options: &Options, model: &mut Model) -> Vec<u8
     before
 }
 
-/// Pages that are first copies, past the header and metas.
+/// Pages that are first copies, past the header.
 fn first_copies(image: &[u8]) -> Vec<usize> {
-    (FIRST_DATA_PAGE..pages(image))
-        .filter(|&p| is_first_copy(p))
-        .collect()
+    (1..pages(image)).filter(|&p| is_first_copy(p)).collect()
 }
 
 /// Every page can rot at once, and the repairs reach the disk, so the same
@@ -140,7 +139,8 @@ fn a_header_repairs_itself() {
 }
 
 /// A sound block that isn't the one committed, as a misdirected write leaves at
-/// both ends, reads as damage that the second copy repairs.
+/// both ends, reads as damage that the second copy repairs, though that of a
+/// page next to it is ruined.
 #[test]
 fn a_mirror_replaces_misplaced_and_stale_blocks() {
     for _ in 0..ROUNDS {
@@ -152,10 +152,12 @@ fn a_mirror_replaces_misplaced_and_stale_blocks() {
         let pick = || first_copies[rand::random_range(0..first_copies.len())];
         let (source, target) = (pick(), pick());
         image.copy_within(source * PAGE..(source + 1) * PAGE, target * PAGE);
-        for &p in &first_copies {
+        for p in first_copies.into_iter().filter(|&p| p != target) {
             let stale = before.get(p * PAGE..(p + 1) * PAGE);
             if let Some(stale) = stale.filter(|_| rand::random()) {
                 page_mut(&mut image, p).copy_from_slice(stale);
+            } else if rand::random() && p + MIRROR_DISTANCE < pages(&image) {
+                rand::fill(page_mut(&mut image, p + MIRROR_DISTANCE));
             }
         }
         let db = Db::open_with(Memory::from_bytes(image), options).unwrap();
@@ -257,6 +259,31 @@ fn no_lost_page_makes_a_file_unopenable() {
         let cut = image.len() - PAGE * rand::random_range(1..=8);
         Db::open_with(Memory::from_bytes(image[..cut].to_vec()), options).unwrap();
     }
+}
+
+/// Losing every page the last commit doesn't read, its free list and the commit
+/// before it included, costs nothing, and leaks no space either.
+#[test]
+fn a_lost_free_list_leaks_nothing() {
+    let options = options(none_or_ecc());
+    let (mem, model) = filled(&options);
+    let mut image = mem.to_bytes();
+    let open = |image: &[u8]| {
+        let db = Db::open_with(Memory::from_bytes(image.to_vec()), options.clone()).unwrap();
+        let rows = db.read(|rx| rx.table::<str, [u8]>(TABLE)?.iter().collect());
+        (db, rows.ok() == Some(model.clone()))
+    };
+    for p in FIRST_DATA_PAGE..pages(&image) {
+        let held = page(&image, p).to_vec();
+        rand::fill(page_mut(&mut image, p));
+        if !open(&image).1 {
+            page_mut(&mut image, p).copy_from_slice(&held);
+        }
+    }
+    let (db, intact) = open(&image);
+    assert!(intact);
+    db.check_integrity().unwrap();
+    assert_whole(&db, model.clone());
 }
 
 /// A crash can land a commit's first copies without their mirrors. Opening
