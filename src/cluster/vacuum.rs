@@ -167,14 +167,15 @@ impl Cluster {
             if !exists(root) {
                 continue;
             }
+            // One that fails, as over a damaged page, holds up no other tree.
             let next = store.sweep(
                 root,
                 Some(&sweep.from),
                 Some(&sweep.to),
                 &status,
                 &no_checkpoint,
-            )?;
-            if let Some(next) = next {
+            );
+            if let Ok(Some(next)) = next {
                 sweep.from = next;
                 store.dead.put_back(root, sweep);
             }

@@ -15,6 +15,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 const SECTOR: u64 = 512;
@@ -183,7 +185,13 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        drop(quiet("umount", &[self.0.to_str().unwrap()]));
+        // Others on the machine, such as an indexer, can hold it for a moment.
+        for _ in 0..50 {
+            if quiet("umount", &[self.0.to_str().unwrap()]).is_ok_and(|s| s.success()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

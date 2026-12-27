@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 
 use tachyon_db::{
-    AsValue, Db, Error, Index, IndexedDef, Options, TableDef, Value, WriteTxn, record,
+    AsValue, Db, Error, Index, IndexedDef, Options, TableDef, Value, WriteTxn, io::Memory, record,
 };
+
+use crate::faulty::{Faulty, READ_TRIES};
 
 record! {
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,4 +282,44 @@ fn indexes_stay_whole() {
         fresh.insert(0, indexing),
         Err(Error::TableIndexed(_))
     ));
+}
+
+/// Deleting or renaming a table with its indexes is one change: cut short by
+/// the storage, it can't be committed in part.
+#[test]
+fn a_change_of_table_and_indexes_never_commits_in_part() {
+    // So long that the table and its indexes lie on several catalog pages.
+    let name: &'static str = "r".repeat(700).leak();
+    let def = IndexedDef::new(TableDef::new(name), &[&BY_AUTHOR, &BY_LABEL, &BY_NAME]);
+    let disk = Faulty::new(Memory::new());
+    let options = Options {
+        cache_bytes: 0,
+        ..Options::default()
+    };
+    let db = Db::open_with(disk.clone(), options).unwrap();
+    db.write(|tx| {
+        for i in 0..4 {
+            tx.table::<u64, u64>(&format!("{i:a<900}"))?;
+        }
+        tx.indexed(def)?.insert(1, random_row()).map(drop)
+    })
+    .unwrap();
+    for rename in [false, true] {
+        for reads in 0.. {
+            let tx = db.begin_write().unwrap();
+            disk.fail_reads(reads, READ_TRIES);
+            let result = if rename {
+                tx.rename_table(name, "zzz")
+            } else {
+                tx.delete_table(name)
+            };
+            disk.fail_reads(0, 0);
+            if result.is_ok() {
+                break;
+            }
+            // Failing before it changed anything leaves it usable.
+            drop(tx.commit());
+            db.read(|rx| rx.indexed(def)?.check()).unwrap();
+        }
+    }
 }

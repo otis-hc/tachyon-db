@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.3.3] - 2026-12-27
 
 ### Changed
 
@@ -44,6 +44,20 @@ compatible.
   commits they held. It now fails with `Error::Corruption`. After a clean close
   they still aren't needed, and clusters last written by 0.3.2 or older open as
   before.
+- Under `Protection::Mirror`, a read error could replace the good copy of a page
+  with one that a lost write had left out of date. A copy is now replaced only
+  by one that passed its check, and otherwise the read fails with `Error::Io`.
+- Under `Protection::Mirror`, opening after a crash dropped the last commit if
+  one copy of a data or meta page was damaged and the other couldn't be read
+  just then. It now fails with `Error::Io`, and opens whole once the storage
+  reads.
+- Opening a cluster tries a failed read of its log again, as it does other
+  reads.
+- One damaged page of a file could fail writes to the rows beside it, and even
+  commits to other tables, as those also move pages to shrink the file. Now
+  only what needs that page fails.
+- `WriteTxn::delete_table` and `rename_table` of a table with indexes, cut short
+  by a storage error, left a transaction that could still commit the part done.
 - Opening a block device as a database started it over each time, losing what it
   held. Only regular files open now.
 - Damage to a cluster's `meta.tachyon` could pass for an unfinished creation,
@@ -396,6 +410,7 @@ compatible.
 
 Initial release of `tachyon-db`.
 
+[0.3.3]: https://crates.io/crates/tachyon-db/0.3.3
 [0.3.2]: https://crates.io/crates/tachyon-db/0.3.2
 [0.3.1]: https://crates.io/crates/tachyon-db/0.3.1
 [0.3.0]: https://crates.io/crates/tachyon-db/0.3.0

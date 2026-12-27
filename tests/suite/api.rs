@@ -51,6 +51,8 @@ fn handles_side_by_side() {
     let mut writer = blobs.writer("a").unwrap();
     writer.write_all(&[7; 10_000]).unwrap();
     assert!(matches!(src.insert(1, 1), Err(Error::BlobWriterOpen)));
+    assert!(!tx.delete_table("missing").unwrap());
+    assert!(!tx.rename_table("missing", "other").unwrap());
     writer.finish().unwrap();
     src.insert(1, 1).unwrap();
 

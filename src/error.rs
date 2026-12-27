@@ -94,6 +94,17 @@ pub enum Error {
     Crypto(&'static str),
 }
 
+impl Error {
+    /// Damage a crash can cause, as opposed to a failing device.
+    pub(crate) fn is_torn(&self) -> bool {
+        match self {
+            Self::Corruption(_) => true,
+            Self::Io(e) => e.kind() == io::ErrorKind::UnexpectedEof,
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

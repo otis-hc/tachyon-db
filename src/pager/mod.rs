@@ -19,7 +19,7 @@ use crate::{
     btree::Node,
     checksum::CRC32C,
     crypto::{Crypt, PageKey, TAG_LEN, Wiped},
-    io::{IoBackend, PageWrite, Protected, read_retrying},
+    io::{IoBackend, PageWrite, Protected},
     num::{add, lock, mul, overflow, to_u64, to_usize},
 };
 
@@ -117,7 +117,7 @@ impl Pager {
     }
 
     pub(crate) fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        Ok(read_retrying(&self.io, offset, buf)?)
+        Ok(self.io.read_at(offset, buf)?)
     }
 
     pub(crate) fn read_page(&self, page: u64) -> Result<Vec<u8>> {
@@ -138,7 +138,8 @@ impl Pager {
     /// Fills `buf` with the pages from `page` and has `check` accept them, given
     /// how many of them it passed before. If it refuses, a mirror's other copy
     /// of each page gets its turn: a block can be sound and still not the one
-    /// that was committed.
+    /// that was committed. A copy that can't be read isn't known to be lost,
+    /// which could cost a commit, so then its error is what this returns.
     pub(crate) fn read_verified(
         &self,
         page: u64,
@@ -146,21 +147,35 @@ impl Pager {
         mut check: impl FnMut(u64, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let len = buf.len();
-        self.read_into(self.offset(page)?, buf)?;
-        let Err(refused) = check(0, buf) else {
-            return Ok(());
-        };
-        if self.io.header().protection != Protection::Mirror {
-            return Err(refused);
+        let unread = self.io.read(self.offset(page)?, buf)?;
+        let checked = check(0, buf);
+        // An unread first copy is replaced below, alone: the second copies of
+        // the pages beside it may be stale.
+        if checked.is_ok() && unread.is_none() || self.io.header().protection != Protection::Mirror
+        {
+            return checked;
         }
         let mut accepted = Wiped(Vec::with_capacity(len));
         for index in 0..to_u64(len.div_ceil(self.page_size)) {
             let page = add(page, index)?;
-            let mut one = Wiped(self.read_page(page)?);
-            if let Err(refused) = check(index, &mut one) {
-                *one = self.read_second(page).map_err(|_| refused)?;
-                check(index, &mut one)?;
-                self.io.promote_second(self.offset(page)?, self.page_size)?;
+            let offset = self.offset(page)?;
+            let mut one = Wiped(vec![0; self.page_size]);
+            let unread = self.io.read(offset, &mut one)?;
+            let second_is_right = match (check(index, &mut one), unread) {
+                (Ok(()), unread) => unread.is_some(),
+                (Err(_), Some(e)) => return Err(e.into()),
+                (Err(refused), None) => {
+                    *one = match self.read_second(page) {
+                        Ok(second) => second,
+                        Err(e) if !e.is_torn() => return Err(e),
+                        Err(_) => return Err(refused),
+                    };
+                    check(index, &mut one)?;
+                    true
+                }
+            };
+            if second_is_right {
+                self.io.promote_second(offset, self.page_size)?;
             }
             accepted.extend_from_slice(&one);
         }
@@ -187,7 +202,7 @@ impl Pager {
     }
 
     fn read_key(&self, crypt: &Crypt, txn: u64) -> Result<Arc<Box<dyn PageKey>>> {
-        let slot = to_usize(txn)?.checked_rem(READ_KEYS).unwrap_or(0);
+        let slot = to_usize(txn.checked_rem(to_u64(READ_KEYS)).unwrap_or(0))?;
         let mut held = lock(self.keys.get(slot).ok_or_else(overflow)?);
         if let Some((_, key)) = held.as_ref().filter(|(of, _)| *of == txn) {
             return Ok(Arc::clone(key));

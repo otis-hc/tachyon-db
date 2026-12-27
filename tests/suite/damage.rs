@@ -1,12 +1,15 @@
 //! A disk that rots: damage up to each mode's limit, on every page of the file,
 //! must cost nothing at all, and later commits must carry on.
 
-use tachyon_db::{BackupMode, Db, Options, Protection, io::Memory};
+use tachyon_db::{BackupMode, Db, Error, Options, Protection, io::Memory};
 
-use crate::common::{
-    FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, TABLE, assert_whole, commit_random, contents,
-    filled, is_first_copy, none_or_ecc, options, page, page_mut, pages, plain_and_each_provider,
-    rot,
+use crate::{
+    common::{
+        FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, TABLE, assert_whole, bytes, commit_random,
+        contents, filled, is_first_copy, none_or_ecc, options, page, page_mut, pages,
+        plain_and_each_provider, rot,
+    },
+    faulty::Faulty,
 };
 
 /// Every random round fills a new file, which is what takes the time.
@@ -23,6 +26,26 @@ fn committed_again(mem: &Memory, options: &Options, model: &mut Model) -> Vec<u8
 /// Pages that are first copies, past the header.
 fn first_copies(image: &[u8]) -> Vec<usize> {
     (1..pages(image)).filter(|&p| is_first_copy(p)).collect()
+}
+
+/// Puts what `history` last had there, if anything else, over each second copy
+/// in `image`, as lost writes do. Returns the pages.
+fn lose_second_writes(image: &mut [u8], history: &[Vec<u8>]) -> Vec<usize> {
+    let mut stale = first_copies(image);
+    stale.retain(|p| {
+        let copy = (p + MIRROR_DISTANCE) * PAGE..(p + MIRROR_DISTANCE + 1) * PAGE;
+        let Some(held) = image.get_mut(copy.clone()) else {
+            return false;
+        };
+        let older = history.iter().rev().filter_map(|old| old.get(copy.clone()));
+        let written = |old: &&[u8]| **old != *held && old.iter().any(|&b| b != 0);
+        older
+            .into_iter()
+            .find(written)
+            .map(|old| held.copy_from_slice(old))
+            .is_some()
+    });
+    stale
 }
 
 /// Every page can rot at once, and the repairs reach the disk, so the same
@@ -165,6 +188,143 @@ fn a_mirror_replaces_misplaced_and_stale_blocks() {
     }
 }
 
+/// A read error that passes doesn't let a second copy that a lost write left
+/// behind replace the first, the only right one.
+#[test]
+fn a_passing_read_error_never_costs_the_right_copy() {
+    let options = options(Protection::Mirror);
+    let (mem, mut model) = filled(&options);
+    let before = committed_again(&mem, &options, &mut model);
+    let mut image = mem.to_bytes();
+    lose_second_writes(&mut image, &[before]);
+    for after in 0..30 {
+        let disk = Faulty::new(Memory::from_bytes(image.clone()));
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        disk.fail_reads(after, 1);
+        assert_eq!(contents(&db), model);
+        disk.fail_reads(after, 1);
+        db.check_integrity().unwrap();
+        assert_eq!(contents(&db), model);
+    }
+}
+
+/// Nor does an error that stays: the read fails until the first copy reads.
+#[test]
+fn an_unreadable_right_copy_is_never_replaced_by_a_stale_one() {
+    let options = options(Protection::Mirror);
+    let (mem, mut model) = filled(&options);
+    let history = [(); 4].map(|()| committed_again(&mem, &options, &mut model));
+    let mut image = mem.to_bytes();
+    let mut stale = lose_second_writes(&mut image, &history);
+    stale.retain(|&p| p >= FIRST_DATA_PAGE);
+    let mut refused = 0;
+    for p in stale {
+        let disk = Faulty::new(Memory::from_bytes(image.clone()));
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        disk.bad_sectors(&[(p * PAGE) as u64]);
+        match db.check_integrity() {
+            Err(Error::Io(_)) => refused += 1,
+            // A free page, which nothing reads.
+            checked => checked.unwrap(),
+        }
+        disk.bad_sectors(&[]);
+        db.check_integrity().unwrap();
+        assert_eq!(contents(&db), model);
+        if refused == 5 {
+            break;
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// An unreadable page is replaced by its second copy alone: those of the pages
+/// read with it, as the pages of a large value are, may be stale.
+#[test]
+fn replacing_an_unreadable_copy_leaves_its_neighbours_alone() {
+    const VALUE_PAGES: usize = 40;
+    let options = options(Protection::Mirror);
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let write = |value: &[u8]| {
+        db.write(|tx| tx.table::<u8, [u8]>("blob")?.insert(0, value))
+            .unwrap();
+    };
+    let (mut value, mut history) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        history.push(mem.to_bytes());
+        value = bytes(VALUE_PAGES * PAGE);
+        write(&value);
+    }
+    drop(db);
+    let mut image = mem.to_bytes();
+    let stale = lose_second_writes(&mut image, &history);
+    assert!(stale.len() > VALUE_PAGES);
+    for p in stale {
+        let mut image = image.clone();
+        let right = page(&image, p).to_vec();
+        page_mut(&mut image, p + MIRROR_DISTANCE).copy_from_slice(&right);
+        let disk = Faulty::new(Memory::from_bytes(image));
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        disk.bad_sectors(&[(p * PAGE) as u64]);
+        for _ in 0..2 {
+            let read = db.read(|rx| rx.table::<u8, [u8]>("blob")?.get(0));
+            assert!(read.unwrap().unwrap() == value, "page {p}");
+        }
+    }
+}
+
+/// A lost leaf costs its own rows only: those around it can still be replaced
+/// and removed, though that would join their leaves with it.
+#[test]
+fn a_lost_leaf_blocks_no_write_beside_it() {
+    let options = options(none_or_ecc());
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let keys = 0..200_u64;
+    db.write(|tx| {
+        tx.table::<u64, [u8]>("rows")?
+            .extend(keys.clone().map(|key| (key, bytes(300))))
+    })
+    .unwrap();
+    drop(db);
+    let image = mem.to_bytes();
+    let mut blocked = 0;
+    for p in FIRST_DATA_PAGE..pages(&image) {
+        let mut lost = image.clone();
+        rand::fill(page_mut(&mut lost, p));
+        let db = Db::open_with(Memory::from_bytes(lost), options.clone()).unwrap();
+        let rx = db.begin_read();
+        let Ok(rows) = rx.table::<u64, [u8]>("rows") else {
+            continue;
+        };
+        let (kept, gone): (Vec<u64>, Vec<u64>) =
+            keys.clone().partition(|&key| rows.get(key).is_ok());
+        if kept.is_empty() || gone.is_empty() {
+            continue;
+        }
+        blocked += 1;
+        for len in [900, 0] {
+            let value = bytes(len);
+            db.write(|tx| {
+                let mut rows = tx.table::<u64, [u8]>("rows")?;
+                rows.extend(kept.iter().map(|&key| (key, &value[..])))
+            })
+            .unwrap();
+        }
+        db.write(|tx| {
+            let mut rows = tx.table::<u64, [u8]>("rows")?;
+            for &key in &kept {
+                assert!(rows.remove(key)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let lost = db.read(|rx| rx.table::<u64, [u8]>("rows")?.get(gone[0]));
+        assert!(matches!(lost, Err(Error::Corruption(_))), "{lost:?}");
+    }
+    assert!(blocked > 5, "{blocked}");
+}
+
 /// A backup takes what reads take: repaired pages, the second copy where a
 /// lost write left a sound but stale first one, and nothing at all from a file
 /// that's damaged past repair. A restore gets the source's protection back.
@@ -225,7 +385,7 @@ fn no_lost_page_makes_a_file_unopenable() {
         db.write(|tx| {
             let mut table = tx.table::<u64, [u8]>("holes")?;
             rows.iter()
-                .try_for_each(|&(key, len)| table.insert(key, crate::common::bytes(len)).map(drop))
+                .try_for_each(|&(key, len)| table.insert(key, bytes(len)).map(drop))
         })
         .unwrap();
     };

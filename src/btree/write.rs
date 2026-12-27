@@ -147,6 +147,15 @@ impl WriteSet {
         }
     }
 
+    /// A node beside a change, or `None` if a committed one can't be read:
+    /// damage to it is for its own reads to report, not for this change.
+    fn neighbour(&self, pager: &Pager, ptr: &NodePtr) -> Result<Option<Arc<Node>>> {
+        match self.load(pager, ptr) {
+            Err(_) if ptr.txn != self.txn => Ok(None),
+            node => node.map(Some),
+        }
+    }
+
     pub(super) fn take(&mut self, page: u64) -> Result<Arc<Node>> {
         self.dirty.remove(&page).ok_or_else(missing)
     }
@@ -289,14 +298,15 @@ fn fix_child(
     let node = ws.dirty.get(&ptr.page).ok_or_else(missing)?;
     let (size, empty) = (node.encoded_size(), node.is_empty());
     if size > cap {
-        let node = ws.take(ptr.page)?;
         let last_child = i.saturating_add(1) == branch.children.len();
         let appended = last_child && inserted.is_some_and(|key| node.last_key_is(key));
+        let shares = !appended && node.is_leaf() && branch.children.len() > 1;
+        if shares && share_with_sibling(pager, ws, branch, i)? {
+            return Ok(());
+        }
+        let node = ws.take(ptr.page)?;
         let parts = if appended {
             node.split_last()?
-        } else if node.is_leaf() && branch.children.len() > 1 {
-            ws.put(ptr.page, node);
-            return share_with_sibling(pager, ws, branch, i);
         } else {
             node.split(cap)?
         };
@@ -377,21 +387,25 @@ fn replace_pair(
 
 /// Spreads an overfull leaf over itself and a sibling, or over three leaves
 /// if two cannot hold them. Before splitting a leaf in two half-empty ones,
-/// this uses the room next door, as a B*-tree does: pages stay fuller.
+/// this uses the room next door, as a B*-tree does: pages stay fuller. Returns
+/// `false`, changing nothing, if the sibling can't be read.
 fn share_with_sibling(
     pager: &Pager,
     ws: &mut WriteSet,
     branch: &mut Branch,
     i: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let (left, right) = pair(branch, i)?;
-    let (l, r) = (
-        ws.load(pager, &branch.child(left)?)?,
-        ws.load(pager, &branch.child(right)?)?,
-    );
+    let (Some(l), Some(r)) = (
+        ws.neighbour(pager, &branch.child(left)?)?,
+        ws.neighbour(pager, &branch.child(right)?)?,
+    ) else {
+        return Ok(false);
+    };
     let joined = Node::join(&l, branch.keys.key(left), &r)?;
     drop((l, r));
-    replace_pair(pager, ws, branch, (left, right), joined)
+    replace_pair(pager, ws, branch, (left, right), joined)?;
+    Ok(true)
 }
 
 fn merge_with_sibling(
@@ -402,10 +416,12 @@ fn merge_with_sibling(
 ) -> Result<()> {
     let (left, right) = pair(branch, i)?;
     let sep = branch.keys.key(left);
-    let (l, r) = (
-        ws.load(pager, &branch.child(left)?)?,
-        ws.load(pager, &branch.child(right)?)?,
-    );
+    let (Some(l), Some(r)) = (
+        ws.neighbour(pager, &branch.child(left)?)?,
+        ws.neighbour(pager, &branch.child(right)?)?,
+    ) else {
+        return Ok(());
+    };
     if Node::joined_size(&l, sep, &r) > pager.page_size() {
         return Ok(());
     }
@@ -436,7 +452,9 @@ fn grow_root(pager: &Pager, ws: &mut WriteSet, mut ptr: NodePtr) -> Result<NodeP
 /// Drops empty roots and roots with a single child.
 fn shrink_root(pager: &Pager, ws: &mut WriteSet, mut ptr: NodePtr) -> Result<Option<NodePtr>> {
     for _ in 0..MAX_DEPTH {
-        let node = ws.load(pager, &ptr)?;
+        let Some(node) = ws.neighbour(pager, &ptr)? else {
+            return Ok(Some(ptr));
+        };
         let next = match &*node {
             Node::Leaf(leaf) if leaf.len() == 0 => None,
             Node::Branch(branch) if branch.children.len() <= 1 => branch.children.first().copied(),

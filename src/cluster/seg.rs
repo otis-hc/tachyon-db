@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    io::{Dir, IoBackend, PageWrite},
+    io::{Dir, IoBackend, PageWrite, read_retrying},
     num::{lock, to_u64},
 };
 
@@ -192,7 +192,7 @@ impl SegIo {
                 .min(max.saturating_sub(start));
             out.reserve_exact(more);
             out.resize(start.saturating_add(more), 0);
-            file.read_at(inner, out.get_mut(start..).unwrap_or_default())?;
+            read_retrying(&*file, inner, out.get_mut(start..).unwrap_or_default())?;
             if len < self.seg {
                 return Ok(out);
             }

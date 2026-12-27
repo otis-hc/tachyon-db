@@ -284,9 +284,11 @@ impl Protected {
         (self.intact(page, block), true)
     }
 
-    /// Reads one copy, repairing it on the disk if needed.
+    /// Reads one copy, repairing it on the disk if needed. An error that passes
+    /// must not have the other copy replace this one, which may be the only
+    /// right one.
     fn read_copy(&self, page: u64, offset: u64, block: &mut [u8]) -> io::Result<bool> {
-        self.backend.read_at(offset, block)?;
+        read_retrying(&*self.backend, offset, block)?;
         let (good, changed) = self.restore(page, block);
         if good && changed {
             self.write_back(offset, block);
@@ -311,27 +313,50 @@ impl Protected {
         lock(&self.stale).contains(&page)
     }
 
-    fn read_page(&self, page: u64, block: &mut [u8]) -> io::Result<()> {
+    /// Returns why the first copy couldn't be read, if `block` holds a second
+    /// one that may be stale: the caller checks it, and only then has
+    /// [`promote_second`](Self::promote_second) replace the first.
+    fn read_page(&self, page: u64, block: &mut [u8]) -> io::Result<Option<io::Error>> {
         let placed = self.place(page);
         let offset = self.offset_of(placed)?;
         if self.is_stale(page) {
             let copy = self.offset_of(placed | COPY_BIT)?;
             if matches!(self.read_copy(page, copy, block), Ok(true)) {
-                return Ok(());
+                return Ok(None);
             }
         }
         let first = self.read_copy(page, offset, block);
         if matches!(first, Ok(true)) || self.header.protection != Protection::Mirror {
-            return first.map(drop);
+            return first.map(|_| None);
         }
         let mut other = vec![0; self.page_size];
         let copy = self.offset_of(placed | COPY_BIT)?;
         if matches!(self.read_copy(page, copy, &mut other), Ok(true)) {
             block.copy_from_slice(&other);
-            self.write_back(offset, block);
-            return Ok(());
+            if first.is_ok() {
+                self.write_back(offset, block);
+            }
+            return Ok(first.err());
         }
-        first.map(drop)
+        first.map(|_| None)
+    }
+
+    /// Fills `buf` with the pages from `offset`. Returns why a first copy
+    /// couldn't be read, if that left `buf` with a second one, which may be
+    /// stale.
+    pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<Option<io::Error>> {
+        if self.header.protection == Protection::None {
+            return read_retrying(&*self.backend, offset, buf).map(|()| None);
+        }
+        let first = self.page_at(offset)?;
+        let mut block = vec![0; self.page_size];
+        let mut unread = None;
+        for (page, out) in (first..).zip(buf.chunks_mut(self.payload)) {
+            unread = self.read_page(page, &mut block)?.or(unread);
+            let held = block.get(..out.len()).ok_or_else(misaligned)?;
+            out.copy_from_slice(held);
+        }
+        Ok(unread)
     }
 
     /// Fills `buf` with the second copies of the pages from `offset`, or
@@ -502,17 +527,7 @@ impl IoBackend for Protected {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if self.header.protection == Protection::None {
-            return self.backend.read_at(offset, buf);
-        }
-        let first = self.page_at(offset)?;
-        let mut block = vec![0; self.page_size];
-        for (page, out) in (first..).zip(buf.chunks_mut(self.payload)) {
-            self.read_page(page, &mut block)?;
-            let held = block.get(..out.len()).ok_or_else(misaligned)?;
-            out.copy_from_slice(held);
-        }
-        Ok(())
+        self.read(offset, buf).map(drop)
     }
 
     fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {

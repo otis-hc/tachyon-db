@@ -15,16 +15,14 @@ use tachyon_db::{
 
 use crate::{
     common::{
-        FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, TABLE, commit_random, contents, meta_slots,
-        meta_txn, none_or_ecc, options, page, page_mut, pages, random_key, random_protection,
-        random_txn, random_value, rot,
+        FIRST_DATA_PAGE, MIRROR_DISTANCE, Model, PAGE, TABLE, assert_whole, commit_random,
+        contents, filled, is_first_copy, meta_slots, meta_txn, none_or_ecc, options, page,
+        page_mut, pages, random_key, random_protection, random_txn, random_value, rot,
     },
-    faulty::{Faulty, LostOnFailedSync},
+    faulty::{Faulty, LostOnFailedSync, READ_TRIES},
 };
 
 const ROUNDS: usize = 60;
-/// How many times the engine tries a read.
-const READ_TRIES: u64 = 4;
 
 /// Each write is lost, kept, or torn into a random subset of sectors.
 fn crash(mem: &Memory) -> Memory {
@@ -245,6 +243,68 @@ fn an_unreadable_page_never_costs_a_commit() {
             db.check_integrity().unwrap();
         }
     }
+}
+
+/// With one copy of a mirrored page torn and the other unreadable for now,
+/// the newest commit isn't known to be lost, so opening fails and drops nothing.
+#[test]
+fn an_unreadable_mirror_copy_never_costs_a_commit() {
+    let options = options(Protection::Mirror);
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    commit_random(&db, &mut model, 30);
+    let before = mem.to_bytes();
+    commit_random(&db, &mut model, 30);
+    // Killed, so opening checks the newest commit.
+    let after = mem.to_bytes();
+    drop(db);
+    let written = (FIRST_DATA_PAGE..pages(&after))
+        .filter(|&p| is_first_copy(p))
+        .filter(|&p| before.get(p * PAGE..(p + 1) * PAGE) != Some(page(&after, p)));
+    let mut refused = 0;
+    for p in written {
+        let mut image = after.clone();
+        rand::fill(page_mut(&mut image, p));
+        let disk = Faulty::new(Memory::from_bytes(image));
+        disk.bad_sectors(&[((p + MIRROR_DISTANCE) * PAGE) as u64]);
+        match Db::open_with(disk.clone(), options.clone()) {
+            Err(Error::Io(_)) => refused += 1,
+            // A value replaced within the commit, which nothing reads.
+            Ok(db) => assert_eq!(contents(&db), model),
+            Err(e) => panic!("{e}"),
+        }
+        disk.bad_sectors(&[]);
+        let db = Db::open_with(disk, options.clone()).unwrap();
+        assert_eq!(db.recovery(), None);
+        assert_eq!(contents(&db), model);
+        if refused == 5 {
+            break;
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// As above, for the pages of the newest meta slot.
+#[test]
+fn an_unreadable_mirror_copy_of_a_meta_never_costs_a_commit() {
+    // Unencrypted, to find the newest slot.
+    let options = Options {
+        protection: Protection::Mirror,
+        ..Options::default()
+    };
+    let (mem, model) = filled(&options);
+    let mut image = mem.to_bytes();
+    let newest = meta_slots(&image)[0];
+    for p in newest {
+        rand::fill(page_mut(&mut image, p));
+    }
+    let disk = Faulty::new(Memory::from_bytes(image));
+    disk.bad_sectors(&newest.map(|p| ((p + MIRROR_DISTANCE) * PAGE) as u64));
+    let refused = Db::open_with(disk.clone(), options.clone());
+    assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+    disk.bad_sectors(&[]);
+    assert_whole(&Db::open_with(disk, options).unwrap(), model);
 }
 
 /// Read errors that pass cost nothing, wherever in the open they fall. Past

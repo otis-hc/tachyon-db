@@ -10,6 +10,9 @@ use std::{
 
 use tachyon_db::io::{IoBackend, Memory, PageWrite};
 
+/// How many times the engine tries a read.
+pub(crate) const READ_TRIES: u64 = 4;
+
 /// [`Memory`] with faults to switch on. Clones share the disk and the faults,
 /// so a test keeps one to steer the copy it hands to the database.
 #[derive(Clone, Debug)]

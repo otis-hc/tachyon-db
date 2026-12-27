@@ -306,12 +306,18 @@ impl WriteTxn {
     /// backend does, or if stored data fails its checks.
     pub fn delete_table(&self, name: &str) -> Result<bool> {
         check_name(name)?;
+        if !self.exists(name)? {
+            return Ok(false);
+        }
         #[cfg(feature = "cluster")]
         self.alter_named(name)?;
-        for index in self.index_tables(name)? {
-            self.delete_one(&index)?;
-        }
-        self.delete_one(name)
+        let indexes = self.index_tables(name)?;
+        self.all_or_nothing(|| {
+            for index in &indexes {
+                self.delete_one(index)?;
+            }
+            self.delete_one(name)
+        })
     }
 
     pub(crate) fn delete_one(&self, name: &str) -> Result<bool> {
@@ -706,6 +712,7 @@ impl WriteTxn {
 
     fn exists(&self, name: &str) -> Result<bool> {
         let st = self.st()?;
+        st.check_failed()?;
         if st.position(name).is_some() {
             return Ok(true);
         }
@@ -753,6 +760,9 @@ impl WriteTxn {
         if self.exists(to)? {
             return Err(Error::TableExists(to.to_owned()));
         }
+        if !self.exists(from)? {
+            return Ok(false);
+        }
         #[cfg(feature = "cluster")]
         self.alter_named(from)?;
         let indexes = self
@@ -770,10 +780,12 @@ impl WriteTxn {
         for (_, renamed) in &indexes {
             self.check_key(renamed.as_bytes())?;
         }
-        for (index, renamed) in &indexes {
-            self.rename_one(index, renamed)?;
-        }
-        self.rename_one(from, to)
+        self.all_or_nothing(|| {
+            for (index, renamed) in &indexes {
+                self.rename_one(index, renamed)?;
+            }
+            self.rename_one(from, to)
+        })
     }
 
     /// Bytes in the file, and those that hold nothing live.

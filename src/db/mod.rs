@@ -859,7 +859,7 @@ pub(crate) fn unfinished(io: &dyn IoBackend, options: &Options, encrypted: bool)
             return Ok(false);
         }
         let mut held = vec![0; to_usize(size)?];
-        io.read_at(0, &mut held)?;
+        read_retrying(io, 0, &mut held)?;
         let image = Memory::new();
         let early = Protected::new(Box::new(image.clone()), header, Vec::new());
         early.write_batch(empty_metas(None, early.payload())?)?;

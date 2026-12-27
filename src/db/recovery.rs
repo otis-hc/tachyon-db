@@ -159,7 +159,7 @@ pub(super) fn recover(
                     }),
                 ));
             }
-            Err(e) if is_torn(&e) => {
+            Err(e) if e.is_torn() => {
                 discarded = Some(meta.txn);
                 last_error = Some(e);
             }
@@ -171,7 +171,8 @@ pub(super) fn recover(
 
 /// What meta page `page` holds, and what its second copy in a mirror does if
 /// that's something else: a lost write leaves the first sound but behind, and
-/// no pointer's check to tell.
+/// no pointer's check to tell. With the first damaged, a second that can't be
+/// read isn't known to be lost, so its error is what this returns.
 fn read_meta(pager: &Pager, page: u64) -> Vec<Result<Meta>> {
     let open = |bytes| Meta::from_page(pager.crypt(), page, bytes);
     let first = pager.read_page(page).and_then(open).map_err(|e| match e {
@@ -180,18 +181,12 @@ fn read_meta(pager: &Pager, page: u64) -> Vec<Result<Meta>> {
         }
         e => e,
     });
-    let second = pager.read_second(page).and_then(open).ok();
+    let second = match pager.read_second(page).and_then(open) {
+        Err(e) if first.is_err() && !e.is_torn() => return vec![Err(e)],
+        second => second.ok(),
+    };
     let second = second.filter(|second| first.as_ref().ok() != Some(second));
     iter::once(first).chain(second.map(Ok)).collect()
-}
-
-/// Damage a crash can cause, as opposed to a failing device.
-fn is_torn(e: &Error) -> bool {
-    match e {
-        Error::Corruption(_) => true,
-        Error::Io(e) => e.kind() == io::ErrorKind::UnexpectedEof,
-        _ => false,
-    }
 }
 
 /// The newest commit older than `meta` that a page of the other slot holds,
@@ -242,10 +237,10 @@ fn verify(pager: &Pager, meta: &Meta, floor: u64) -> Result<(Allocator, Vec<u64>
     }
     let (alloc, chain) = match store::load(pager, meta.freelist, meta.next_page) {
         Ok(loaded) => loaded,
-        Err(e) if is_torn(&e) => match rebuild(pager, meta) {
+        Err(e) if e.is_torn() => match rebuild(pager, meta) {
             Ok(alloc) => (alloc, Vec::new()),
             // With no account of free pages, none get reused.
-            Err(e) if is_torn(&e) => (Allocator::new(meta.next_page), Vec::new()),
+            Err(e) if e.is_torn() => (Allocator::new(meta.next_page), Vec::new()),
             Err(e) => return Err(e),
         },
         Err(e) => return Err(e),
