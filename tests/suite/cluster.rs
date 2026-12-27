@@ -799,6 +799,51 @@ fn failed_conversions_leave_nothing_behind() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A conversion that can't even open its copy, here as the directory can't be
+/// synced, leaves nothing of it either.
+#[cfg(unix)]
+#[test]
+fn a_conversion_that_never_starts_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let [file, dir, parent] = ["file", "dir", "parent"].map(temp_path);
+    drop(Db::open(&file, Options::default()).unwrap());
+    Db::convert(&file, &dir, Options::default()).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let mode = |mode| fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+    for from in [&file, &dir] {
+        mode(0o311);
+        // Root may read it all the same, and converts.
+        drop(Db::convert(from, parent.join("to"), Options::default()));
+        mode(0o700);
+        assert!(!parent.join("to.converting").exists());
+    }
+    fs::remove_file(file).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(parent).unwrap();
+}
+
+/// A file named almost like a segment isn't taken for one.
+#[test]
+fn a_stray_copy_of_a_segment_is_ignored() {
+    let dir = MemoryDir::new();
+    let options = options();
+    let mut model = filled(&dir, &options);
+    for stray in ["wal.7", "base.7", "wal.+0000008"] {
+        let write = PageWrite {
+            offset: 0,
+            data: bytes(PAGE),
+        };
+        dir.open(stray).unwrap().write_batch(vec![write]).unwrap();
+        let db = Db::open_dir(dir.clone(), options.clone()).unwrap();
+        assert_eq!(contents(&db), model);
+        commit_random(&db, &mut model, 40);
+    }
+    let db = Db::open_dir(dir.clone(), options).unwrap();
+    assert_eq!(contents(&db), model);
+    assert!(dir.file("wal.00000007").is_none() && dir.file("base.00000007").is_none());
+}
+
 /// Checkpoints that fail to record their checks, then one that succeeds,
 /// leave every page readable after reopening.
 #[test]

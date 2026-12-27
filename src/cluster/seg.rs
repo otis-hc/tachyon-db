@@ -73,7 +73,11 @@ impl SegIo {
             .dir
             .list()?
             .iter()
-            .filter_map(|name| name.strip_prefix(&dot)?.parse().ok())
+            .filter_map(|name| {
+                let n = name.strip_prefix(&dot)?.parse().ok()?;
+                // Not a copy someone made as `wal.1`, which isn't what opens.
+                (*name == self.name(n)).then_some(n)
+            })
             .collect();
         found.sort_unstable();
         Ok(found)
@@ -289,21 +293,6 @@ impl IoBackend for SegIo {
             lock(&self.state).failed = true;
         }
         synced
-    }
-
-    fn truncate(&self, len: u64) -> io::Result<()> {
-        let keep = len.checked_div(self.seg).unwrap_or(0);
-        for n in self.segments()? {
-            if n > keep {
-                let mut state = lock(&self.state);
-                state.open.remove(&n);
-                state.last = None;
-                drop(state);
-                self.dir.remove(&self.name(n))?;
-            }
-        }
-        let inner = len.checked_rem(self.seg).unwrap_or(0);
-        self.file(keep)?.truncate(inner)
     }
 
     fn name(&self) -> &'static str {

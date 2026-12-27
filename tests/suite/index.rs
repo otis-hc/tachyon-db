@@ -53,7 +53,12 @@ fn random_row() -> Row {
 /// returns exactly what filtering the model does, in the same order.
 #[test]
 fn queries_match_filtering_every_row() {
-    let db = Db::in_memory(Options::default()).unwrap();
+    queries_match(&Db::in_memory(Options::default()).unwrap());
+    #[cfg(feature = "cluster")]
+    queries_match(&Db::open_dir(tachyon_db::io::MemoryDir::new(), Options::default()).unwrap());
+}
+
+fn queries_match(db: &Db) {
     let mut model = BTreeMap::<u64, Row>::new();
     for _ in 0..40 {
         let tx = db.begin_write().unwrap();
@@ -141,8 +146,12 @@ fn queries_match_filtering_every_row() {
             .map(|(k, _)| *k)
             .collect();
         assert_eq!(found, expected);
+        rows.check().unwrap();
     }
-    db.check_integrity().unwrap();
+    match db.check_integrity() {
+        Ok(()) | Err(Error::Unsupported(_)) => {}
+        Err(e) => panic!("{e}"),
+    }
 }
 
 /// Indexes are built from rows already there, dropped once undeclared, and

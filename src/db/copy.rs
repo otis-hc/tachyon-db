@@ -134,15 +134,16 @@ impl Db {
         }
         let source = Self::open(from, options.clone())?;
         let to_file = from.is_dir();
-        let target = if to_file {
-            Self::open(&building, options)?
-        } else {
-            Self::open_dir(crate::io::Directory::open(&building)?, options)?
-        };
-        // Durable before it's published: closing only tries.
-        let copied = source.copy_to(&target).and_then(|()| target.sync());
-        // Closed first: it holds the files' locks.
-        drop(target);
+        let copied = (|| {
+            let target = if to_file {
+                Self::open(&building, options)?
+            } else {
+                Self::open_dir(crate::io::Directory::open(&building)?, options)?
+            };
+            // Synced by the copy, as closing `target` only tries. Closed before
+            // it's published, as it holds the files' locks.
+            source.copy_to(&target)
+        })();
         let published = copied.and_then(|()| {
             if to_file {
                 super::backup::publish(&building, to)
@@ -150,7 +151,10 @@ impl Db {
                 Ok(std::fs::rename(&building, to)?)
             }
         });
-        if published.is_err() {
+        // Then another conversion to the same path is writing it.
+        let locked =
+            matches!(&published, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock);
+        if published.is_err() && !locked {
             // Best effort, so that it doesn't stand in the next attempt's way.
             drop(if to_file {
                 std::fs::remove_file(&building)

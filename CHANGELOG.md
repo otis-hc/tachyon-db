@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.3.4] - 2026-12-27
+
+### Changed
+
+- Updated dependencies, with `glomar` now at 0.7. The file format is unchanged.
+
+### Fixed
+
+- `Db::convert` left its `.converting` copy behind when it couldn't open it, and
+  every later attempt failed with `AlreadyExists` until it was removed by hand.
+- A stray file in a cluster's directory named almost like a segment, such as
+  `wal.7`, was taken for a real one. It is now ignored.
+
 ## [0.3.3] - 2026-12-27
 
 ### Changed
@@ -410,6 +423,7 @@ compatible.
 
 Initial release of `tachyon-db`.
 
+[0.3.4]: https://crates.io/crates/tachyon-db/0.3.4
 [0.3.3]: https://crates.io/crates/tachyon-db/0.3.3
 [0.3.2]: https://crates.io/crates/tachyon-db/0.3.2
 [0.3.1]: https://crates.io/crates/tachyon-db/0.3.1

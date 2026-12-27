@@ -644,14 +644,12 @@ mod tests {
         frame.extend(seal.crc(end, 1, &unknown).to_le_bytes());
         frame.resize(FRAME, 0);
         frame.extend(unknown);
-        let write = PageWrite {
-            offset: end,
-            data: frame,
-        };
-        io().write_batch(vec![write]).unwrap();
+        let blank = vec![0; frame.len()];
+        let write = |data| io().write_batch(vec![PageWrite { offset: end, data }]);
+        write(frame).unwrap();
         assert!(matches!(scanned(&io(), &seal), Err(Error::Corruption(_))));
 
-        io().truncate(end).unwrap();
+        write(blank).unwrap();
         assert_eq!(scanned(&io(), &seal).unwrap().len(), 40);
         dir.remove("wal.00000000").unwrap();
         let found = scan(&io(), &seal, 1, &mut |_| Ok(()));
