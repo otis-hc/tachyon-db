@@ -10,22 +10,18 @@ use std::{
 };
 
 use super::{
-    Range, Table, TableDef, TableMut, Tree, VALUE_BUF, get, prefix_bounds, prefix_end,
+    Table, TableDef, TableMut, Tree, VALUE_BUF, get, prefix_bounds, prefix_end,
     query::{Indexes, Query},
     range_bounds, with_buf, with_key,
 };
 use crate::{
-    AsValue, Error, Key, KeyPart, ReadTxn, Result, Value, WriteTxn, blob,
-    btree::{Entry, Source},
+    AsValue, Error, Key, KeyPart, ReadTxn, Result, Value, WriteTxn, blob, btree::Source,
     crypto::wipe_plaintext,
 };
 
 /// Separates a table's name from an index's in the catalog, so table names
 /// can't hold it.
 pub(crate) const INDEX_SEP: char = '\0';
-
-/// Rows `remove_range` and `retain` collect per seek.
-const BATCH: usize = 256;
 
 /// Rejects a table name only an index table may have.
 pub(crate) fn check_name(name: &str) -> Result<()> {
@@ -515,20 +511,11 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
-        let (mut start, end) = range_bounds::<K, _>(&range);
-        let mut removed = 0u64;
-        loop {
-            let keys = batch(self.table.scan(start, end.clone()), |_| Ok(true))?;
-            let Some(last) = keys.last() else {
-                return Ok(removed);
-            };
-            // As in `TableMut::remove_range`.
-            start = Bound::Excluded(last.clone());
-            for key in &keys {
-                self.remove_found(key)?;
-                removed = removed.saturating_add(1);
-            }
-        }
+        self.table.remove_matching(
+            range_bounds::<K, _>(&range),
+            |_| Ok(true),
+            |key| self.remove_found(key),
+        )
     }
 
     /// Keeps only the rows for which `keep` returns true, visiting them in key
@@ -537,27 +524,9 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, if stored data fails its checks, or if a row
     /// doesn't decode as `K` and `V`.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
-        let (mut after, mut removed) = (Bound::Unbounded, 0u64);
-        loop {
-            let mut last = None::<Vec<u8>>;
-            let pager = self.table.txn().pager();
-            let doomed = batch(self.table.scan(after, Bound::Unbounded), |entry| {
-                let last = last.get_or_insert_default();
-                last.clear();
-                last.extend_from_slice(entry.key());
-                let row = blob::owned::<V>(pager, entry.value())?;
-                Ok(!keep(&K::decode(entry.key())?, &row))
-            })?;
-            let Some(last) = last else {
-                return Ok(removed);
-            };
-            for key in &doomed {
-                self.remove_found(key)?;
-                removed = removed.saturating_add(1);
-            }
-            after = Bound::Excluded(last);
-        }
+    /// Fails with [`Error::TableModified`] if `keep` changes this table.
+    pub fn retain(&mut self, keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
+        self.table.retain_with(keep, |key| self.remove_found(key))
     }
 
     /// The rows filed under `key` in `index`; see [`IndexedTable::eq`].
@@ -684,25 +653,6 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized + 'static> IndexedMut<'t, K, V> {
         }
         Ok(())
     }
-}
-
-/// The keys among the next [`BATCH`] entries of `rows` for which `pick`
-/// returns true. The range is dropped before anything changes, so its
-/// nodes can change in place.
-fn batch<K: Key + ?Sized, V: Value + ?Sized>(
-    mut rows: Range<'_, K, V>,
-    mut pick: impl FnMut(&Entry) -> Result<bool>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut keys = Vec::new();
-    for _ in 0..BATCH {
-        let Some(entry) = rows.next_entry()? else {
-            break;
-        };
-        if pick(&entry)? {
-            keys.push(entry.key().to_vec());
-        }
-    }
-    Ok(keys)
 }
 
 /// Files every row of `table` in `index`.

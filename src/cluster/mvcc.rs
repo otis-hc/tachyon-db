@@ -98,13 +98,14 @@ impl Snapshot {
         xid == self.xid && xid != 0 || self.committed(xid)
     }
 
-    /// The payload of the version this snapshot sees.
-    pub(crate) fn visible<'a>(&self, chain: &'a [u8]) -> Result<Option<&'a [u8]>> {
+    /// The bytes of the visible payload within its chain.
+    pub(crate) fn payload(&self, chain: &[u8]) -> Result<Option<std::ops::Range<usize>>> {
         let mut r = chain_reader(chain)?;
         while !r.is_empty() {
             let v = next_version(&mut r)?;
             if self.sees(v.xmin) && !self.sees(v.xmax) {
-                return Ok(Some(v.payload));
+                let end = chain.len().saturating_sub(r.remaining());
+                return Ok(Some(end.saturating_sub(v.payload.len())..end));
             }
         }
         Ok(None)
@@ -400,6 +401,10 @@ impl Xact {
 mod tests {
     use super::*;
 
+    fn visible<'a>(snap: &Snapshot, chain: &'a [u8]) -> Option<&'a [u8]> {
+        snap.payload(chain).unwrap().map(|range| &chain[range])
+    }
+
     /// Snapshot isolation on one key: a writer conflicts with a concurrent
     /// one, readers see what committed before they started, and aborted and
     /// dead versions are pruned.
@@ -416,8 +421,8 @@ mod tests {
         let before = xact.begin_read();
         xact.end(a.xid, false);
         let after = xact.begin_read();
-        assert_eq!(before.visible(&chain).unwrap(), None);
-        assert_eq!(after.visible(&chain).unwrap(), Some(&v1[..]));
+        assert_eq!(visible(&before, &chain), None);
+        assert_eq!(visible(&after, &chain), Some(&v1[..]));
 
         let b = xact.begin_write();
         let c = xact.begin_write();
@@ -430,8 +435,8 @@ mod tests {
         ));
         xact.end(c.xid, true);
         xact.end(b.xid, false);
-        assert_eq!(after.visible(&b_chain).unwrap(), Some(&v1[..]));
-        assert_eq!(xact.begin_read().visible(&b_chain).unwrap(), Some(&v2[..]));
+        assert_eq!(visible(&after, &b_chain), Some(&v1[..]));
+        assert_eq!(visible(&xact.begin_read(), &b_chain), Some(&v2[..]));
 
         drop((a, before, after, b, c));
         let d = xact.begin_write();

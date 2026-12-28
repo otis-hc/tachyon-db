@@ -63,7 +63,10 @@ impl WriteTxn {
         let db = std::sync::Arc::clone(self.db()?);
         let st = self.cell.get_mut();
         st.check_failed()?;
-        st.file_mut()?.ws.modified = true;
+        let file = st.file_mut()?;
+        file.ws.modified = true;
+        let state = file.state.as_mut().ok_or(Error::Poisoned)?;
+        state.compact_from.retry();
         let nodes = compact::NODES_PER_COMMIT.saturating_mul(compact::ROUND_COMMITS);
         let passed = Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
         let state = st.file_ref()?.state.as_ref().ok_or(Error::Poisoned)?;

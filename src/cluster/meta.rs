@@ -126,9 +126,22 @@ impl Meta {
         Ok(Self { db, sealed })
     }
 
-    /// The last checkpoint's control record; `None` until creation finishes.
-    pub(crate) fn control(&self) -> Result<Option<Control>> {
-        self.mark(CONTROL)?.map(|b| Control::decode(&b)).transpose()
+    /// Checks the restore marker under the metadata lock before touching any segment.
+    pub(crate) fn start(&self, restoring: bool) -> Result<Option<Control>> {
+        let control = self.mark(CONTROL)?;
+        let unfinished = self.mark(RESTORING)?.is_some();
+        if restoring {
+            // Another opener may have finished between listing and locking.
+            if control.is_some() || unfinished {
+                return Err(Error::InvalidOptions("restore target is not empty"));
+            }
+            self.set_restoring(true)?;
+        } else if unfinished {
+            return Err(Error::Corruption(
+                "a restore into this directory never finished; delete it and restore again",
+            ));
+        }
+        control.map(|b| Control::decode(&b)).transpose()
     }
 
     fn mark(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -137,10 +150,6 @@ impl Meta {
             Err(Error::TableNotFound(_)) => Ok(None),
             Err(e) => Err(e),
         })
-    }
-
-    pub(crate) fn restoring(&self) -> Result<bool> {
-        Ok(self.mark(RESTORING)?.is_some())
     }
 
     pub(crate) fn set_restoring(&self, restoring: bool) -> Result<()> {

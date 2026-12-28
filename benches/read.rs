@@ -42,6 +42,42 @@ fn get_parallel(group: &mut Group<'_>) {
     });
 }
 
+/// Point reads and scans from one snapshot, with one count delta per row.
+#[cfg(feature = "cluster")]
+fn cluster_reads(group: &mut Group<'_>) {
+    use tachyon_db::{Db, Durability, Options, io::MemoryDir};
+
+    const ROWS: u64 = 200;
+    let options = Options {
+        durability: Durability::Eventual,
+        ..Options::default()
+    };
+    let db = Db::open_dir(MemoryDir::new(), options).unwrap();
+    for key in 0..ROWS {
+        db.write(|tx| tx.table::<u64, u64>("rows")?.insert(key, key))
+            .unwrap();
+    }
+    let rx = db.begin_read();
+    let table = rx.table::<u64, u64>("rows").unwrap();
+    group.throughput(elements(1));
+    group.bench_function("GetRef/Cluster", |b| {
+        let mut keys = (0..ROWS).cycle();
+        b.iter(|| {
+            table
+                .get_ref(black_box(keys.next().unwrap()))
+                .unwrap()
+                .unwrap()
+                .value()
+                .unwrap()
+        });
+    });
+    group.bench_function("Len/Cluster", |b| b.iter(|| table.len().unwrap()));
+    group.throughput(elements(usize::try_from(ROWS).unwrap()));
+    group.bench_function("Scan-200/Cluster", |b| {
+        b.iter(|| table.iter().map(|row| row.unwrap().1).sum::<u64>());
+    });
+}
+
 fn bench(c: &mut Criterion) {
     let mut group = group(c, "Read");
     let scratch = Scratch::new();
@@ -51,6 +87,10 @@ fn bench(c: &mut Criterion) {
         load(engine.as_ref());
         get(&mut group, engine.as_ref());
         scan(&mut group, engine.as_ref());
+    }
+    #[cfg(feature = "cluster")]
+    if should_run("cluster") {
+        cluster_reads(&mut group);
     }
     if should_run("tachyon") {
         group.sample_size(20);

@@ -8,9 +8,8 @@ use std::{
 };
 
 use super::{
-    CATALOG, COUNTS, Cluster, blob_extents, max_chain,
+    CATALOG, COUNTS, Cluster, View, blob_extents, max_chain,
     mvcc::{self, Change, Snapshot},
-    tree::Batch,
     vacuum::Dead,
 };
 use crate::{
@@ -38,45 +37,29 @@ fn decode_count(payload: &[u8]) -> Result<i64> {
 }
 
 impl Cluster {
-    pub(crate) fn scan(
-        &self,
-        root: u64,
-        from: Bound<&[u8]>,
-        forward: bool,
-        snap: &Snapshot,
-    ) -> Result<Batch> {
-        self.store.scan(root, from, forward, snap)
-    }
-
-    /// Every visible count row of `root`, with its key.
-    pub(crate) fn counts(&self, root: u64, snap: &Snapshot) -> Result<Vec<(Vec<u8>, i64)>> {
+    /// Sum visible counts, saving their keys only when folding them.
+    fn count(&self, root: u64, snap: &Snapshot, mut visit: impl FnMut([u8; 16])) -> Result<i64> {
         let first = count_key(root, 0);
-        let mut from = Bound::Included(first.to_vec());
-        let mut out = Vec::new();
-        loop {
-            let batch = self.scan(COUNTS, from.as_ref().map(Vec::as_slice), true, snap)?;
-            let crate::btree::Node::Leaf(leaf) = &*batch.leaf else {
-                return Err(Error::Corruption("malformed row count"));
-            };
-            for (key, payload) in leaf.entries() {
-                if key.get(..8) != first.get(..8) {
-                    return Ok(out);
-                }
-                out.push((key.to_vec(), decode_count(payload)?));
+        let view = View {
+            cluster: self,
+            snap,
+        };
+        let mut rows = view.scan(COUNTS, Bound::Included(&first), true)?;
+        let mut sum = 0_i64;
+        while let Some(entry) = rows.step(view, true)? {
+            let key: [u8; 16] = entry
+                .key()
+                .try_into()
+                .map_err(|_| Error::Corruption("malformed count key"))?;
+            if key.get(..8) != first.get(..8) {
+                break;
             }
-            match batch.next {
-                Some(next) => from = next,
-                None => return Ok(out),
-            }
+            sum = sum
+                .checked_add(decode_count(entry.value())?)
+                .ok_or_else(crate::num::overflow)?;
+            visit(key);
         }
-    }
-
-    /// Rows in `root` as `snap` sees them, before its own changes.
-    fn count(&self, root: u64, snap: &Snapshot) -> Result<i64> {
-        Ok(self
-            .counts(root, snap)?
-            .into_iter()
-            .fold(0, |sum, (_, n)| sum.saturating_add(n)))
+        Ok(sum)
     }
 }
 
@@ -95,7 +78,7 @@ impl ClusterRead {
     }
 
     pub(crate) fn len(&self, root: u64) -> Result<u64> {
-        let n = self.cluster.count(root, &self.snap)?;
+        let n = self.cluster.count(root, &self.snap, |_| {})?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
 }
@@ -142,7 +125,7 @@ impl ClusterWrite {
         let n = if created {
             0
         } else {
-            self.cluster.count(root, &self.snap)?
+            self.cluster.count(root, &self.snap, |_| {})?
         };
         let own = self.deltas.borrow().get(&root).copied().unwrap_or(0);
         Ok(u64::try_from(n.saturating_add(own)).unwrap_or(0))
@@ -215,19 +198,13 @@ impl ClusterWrite {
 
     /// Folds `root`'s count rows into one, or with `gone` deletes them.
     pub(crate) fn fold_counts(&self, root: u64, gone: bool) -> Result<()> {
-        let rows = self.cluster.counts(root, &self.snap)?;
+        let mut keys = Vec::new();
+        let sum = self.cluster.count(root, &self.snap, |key| keys.push(key))?;
         let folded = count_key(root, 0);
-        if !gone
-            && rows.len() < 2
-            && rows
-                .iter()
-                .all(|(key, _)| key.as_slice() == folded.as_slice())
-        {
+        if !gone && (keys.is_empty() || keys == [folded]) {
             return Ok(());
         }
-        let mut sum = 0_i64;
-        for (key, n) in rows {
-            sum = sum.saturating_add(n);
+        for key in keys {
             self.change(COUNTS, &key, Change::Delete)?;
         }
         if !gone {

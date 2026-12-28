@@ -38,7 +38,8 @@ use std::{
 
 use crate::{
     Error, Result,
-    btree::{WriteSet, spend},
+    alloc::Allocator,
+    btree::spend,
     bytes::{Put, Reader},
     checksum::CRC32C,
     crypto::{self, TAG_LEN, Tag, Wiped},
@@ -114,6 +115,7 @@ pub(crate) fn decode(stored: &[u8]) -> Result<Stored<'_>> {
 }
 
 /// Extents a stored value refers to; none for inline values.
+#[cfg(feature = "cluster")]
 pub(crate) fn extents(stored: &[u8]) -> Result<Vec<Extent>> {
     Ok(match decode(stored)? {
         Stored::Inline(_) => Vec::new(),
@@ -121,11 +123,19 @@ pub(crate) fn extents(stored: &[u8]) -> Result<Vec<Extent>> {
     })
 }
 
-/// Frees the pages of a replaced or deleted value once no reader needs them.
-pub(crate) fn release(ws: &WriteSet, stored: &[u8]) -> Result<()> {
-    extents(stored)?
-        .iter()
-        .try_for_each(|e| ws.alloc().free_later(ws.txn, e.start, e.pages))
+/// Frees the pages of a value that transaction `txn` replaced or deleted, once
+/// no reader needs them. None ever saw a value `txn` itself wrote.
+pub(crate) fn release(alloc: &mut Allocator, txn: u64, stored: &[u8]) -> Result<()> {
+    let Stored::Blob(blob) = decode(stored)? else {
+        return Ok(());
+    };
+    blob.extents.iter().try_for_each(|e| {
+        if blob.txn == txn {
+            alloc.free_now(e.start, e.pages)
+        } else {
+            alloc.free_later(txn, e.start, e.pages)
+        }
+    })
 }
 
 /// Decodes a value, letting byte and string types take the blob buffer.

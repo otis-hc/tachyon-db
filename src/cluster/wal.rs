@@ -341,26 +341,25 @@ impl Wal {
         &self,
         f: impl FnOnce(u64) -> Result<(Vec<Record>, T)>,
     ) -> Result<(u64, T)> {
+        let mut tail = lock(&self.tail);
         self.check()?;
-        let (end, out, spill) = {
-            let mut tail = lock(&self.tail);
+        let mark = tail.buf.len();
+        let append = || -> Result<_> {
             let (records, out) = f(tail.epoch)?;
-            let mark = tail.buf.len();
-            let framed = records.iter().try_for_each(|record| {
+            for record in &records {
                 let lsn = add(tail.start, to_u64(tail.buf.len()))?;
-                self.seal.frame(lsn, record, &mut tail.buf)
-            });
-            if let Err(e) = framed {
-                // `f` changed memory past what the log holds: nothing may be
-                // logged or checkpointed after this.
-                self.failed.store(true, Ordering::Release);
-                wipe(tail.buf.get_mut(mark..).unwrap_or_default());
-                tail.buf.truncate(mark);
-                return Err(e);
+                self.seal.frame(lsn, record, &mut tail.buf)?;
             }
             let end = add(tail.start, to_u64(tail.buf.len()))?;
-            (end, out, tail.buf.len() >= SPILL)
+            Ok((end, out, tail.buf.len() >= SPILL))
         };
+        let (end, out, spill) = append().inspect_err(|_| {
+            // Even building the records can leave memory ahead of the log.
+            self.failed.store(true, Ordering::Release);
+            wipe(tail.buf.get_mut(mark..).unwrap_or_default());
+            tail.buf.truncate(mark);
+        })?;
+        drop(tail);
         if spill {
             self.write_out(end, false)?;
         }
@@ -414,15 +413,15 @@ impl Wal {
             reached.load(Ordering::Acquire) >= lsn
         };
         if done(self) {
-            return Ok(());
+            return self.check();
         }
         let _writing = lock(&self.writing);
         if done(self) {
-            return Ok(());
+            return self.check();
         }
-        self.check()?;
         let (start, buf) = {
             let mut tail = lock(&self.tail);
+            self.check()?;
             let buf = mem::take(&mut tail.buf);
             let start = tail.start;
             tail.start = start.saturating_add(to_u64(buf.len()));
@@ -602,6 +601,18 @@ mod tests {
             Ok(())
         })?;
         Ok(found)
+    }
+
+    #[test]
+    fn a_failed_change_cannot_be_followed_by_a_commit() {
+        let io = SegIo::new(Arc::new(MemoryDir::new()), "wal", 512);
+        let wal = Wal::new(io, Seal::new(7, None), 0, 1);
+        assert!(wal.append::<()>(|_| Err(corrupt())).is_err());
+        assert!(wal.sync(wal.end()).is_err());
+        assert!(
+            wal.append(|_| Ok((vec![Record::Commit { xid: 1 }], ())))
+                .is_err()
+        );
     }
 
     /// Records survive a crash up to the last sync, and those after it come

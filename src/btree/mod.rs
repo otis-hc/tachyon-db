@@ -101,11 +101,29 @@ pub(crate) fn get<S: Source + ?Sized>(
     root: Option<NodePtr>,
     key: &[u8],
 ) -> Result<Option<Entry>> {
-    find(src, root, key, Entry::new)
+    #[cfg(feature = "cluster")]
+    if let Some(view) = src.cluster() {
+        return root.map_or(Ok(None), |ptr| view.get(ptr.page, key));
+    }
+    find_in_file(src, root, key, Entry::new)
 }
 
-/// Runs `found` on the leaf holding `key` and its position there.
+/// Runs `found` on the stored value of `key`.
 pub(crate) fn find<S: Source + ?Sized, T>(
+    src: &S,
+    root: Option<NodePtr>,
+    key: &[u8],
+    found: impl FnOnce(&[u8]) -> T,
+) -> Result<Option<T>> {
+    #[cfg(feature = "cluster")]
+    if let Some(view) = src.cluster() {
+        let entry = root.map_or(Ok(None), |ptr| view.get(ptr.page, key))?;
+        return Ok(entry.map(|entry| found(entry.value())));
+    }
+    find_in_file(src, root, key, |leaf, i| found(leaf.value(i)))
+}
+
+fn find_in_file<S: Source + ?Sized, T>(
     src: &S,
     root: Option<NodePtr>,
     key: &[u8],
@@ -114,10 +132,6 @@ pub(crate) fn find<S: Source + ?Sized, T>(
     let Some(mut ptr) = root else {
         return Ok(None);
     };
-    #[cfg(feature = "cluster")]
-    if let Some(view) = src.cluster() {
-        return Ok(view.get(ptr.page, key)?.map(|leaf| found(&leaf, 0)));
-    }
     for _ in 0..MAX_DEPTH {
         let loaded;
         let node = if let Some(node) = src.pinned(&ptr) {

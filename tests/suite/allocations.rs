@@ -93,3 +93,37 @@ fn reads_in_place_do_not_allocate() {
     scan(1);
     assert_eq!(allocations(|| scan(10)), allocations(|| scan(ENTRIES)));
 }
+
+#[cfg(feature = "cluster")]
+#[test]
+fn cluster_point_reads_borrow_the_visible_version() {
+    let db = Db::open_dir(tachyon_db::io::MemoryDir::new(), Options::default()).unwrap();
+    let key = rand::random::<u64>();
+    let put = |value: u64| {
+        db.write(|tx| tx.table::<u64, u64>("t")?.insert(key, value))
+            .unwrap()
+    };
+    put(1);
+    let rx = db.begin_read();
+    put(2);
+    let lookup = || {
+        let t = rx.table::<u64, u64>("t").unwrap();
+        assert!(t.contains_key(key).unwrap());
+        assert_eq!(t.get(key).unwrap(), Some(1));
+        assert_eq!(t.get_ref(key).unwrap().unwrap().value().unwrap(), 1);
+    };
+    lookup();
+    assert_eq!(allocations(lookup), 0);
+
+    let held = rx
+        .table::<u64, u64>("t")
+        .unwrap()
+        .get_ref(key)
+        .unwrap()
+        .unwrap();
+    drop(rx);
+    db.compact().unwrap();
+    put(3);
+    assert_eq!(held.key().unwrap(), key);
+    assert_eq!(held.value().unwrap(), 1);
+}

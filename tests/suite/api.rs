@@ -155,3 +155,22 @@ fn bad_options_leave_no_file() {
     ));
     assert!(!path.exists());
 }
+
+#[test]
+fn retain_does_not_delete_a_replacement_at_the_batch_boundary() {
+    let db = Db::in_memory(Options::default()).unwrap();
+    let tx = db.begin_write().unwrap();
+    let mut rows = tx.table::<u64, u64>("rows").unwrap();
+    let mut other = tx.table::<u64, u64>("rows").unwrap();
+    rows.extend((0..256u64).map(|k| (k, k))).unwrap();
+    let replacement = rand::random::<u64>();
+    let result = rows.retain(|&key, _| {
+        if key == 255 {
+            other.insert(key, replacement).unwrap();
+            return false;
+        }
+        true
+    });
+    assert!(matches!(result, Err(Error::TableModified)));
+    assert_eq!(rows.get(255).unwrap(), Some(replacement));
+}

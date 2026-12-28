@@ -145,12 +145,25 @@ impl Space {
 
     pub(crate) fn give(&mut self, start: u64, pages: u64) -> Result<()> {
         let (mut start, mut end) = (start, add(start, pages)?);
+        if pages == 0 || start <= super::COUNTS || end > self.next {
+            return Err(bad_space());
+        }
+        // The last free run starting before `end` must end before this one.
+        let before = self.free.range(..end).next_back();
+        let mut adjacent = None;
+        if let Some((&at, &len)) = before {
+            let past = add(at, len)?;
+            if past > start {
+                return Err(bad_space());
+            }
+            if past == start {
+                adjacent = Some(at);
+            }
+        }
         for extents in self.owned.values_mut() {
             cut(extents, start, end);
         }
-        if let Some((&at, &len)) = self.free.range(..start).next_back()
-            && add(at, len)? == start
-        {
+        if let Some(at) = adjacent {
             self.free.remove(&at);
             start = at;
         }
@@ -728,12 +741,26 @@ pub(crate) fn from_image(bytes: &[u8], page_size: usize) -> Result<Node> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_overlapping_and_out_of_bounds_frees() {
+        let mut space = Space {
+            next: 20,
+            ..Space::default()
+        };
+        space.give(10, 3).unwrap();
+        for (start, pages) in [(8, 3), (11, 2), (10, 3), (13, 0), (19, 2), (0, 2)] {
+            assert!(space.give(start, pages).is_err());
+        }
+        assert_eq!(space.next, 20);
+        assert_eq!(space.free, BTreeMap::from([(10, 3)]));
+    }
+
     /// Taking and giving back pages in random order leaves no overlap and
     /// ends with every page free.
     #[test]
     fn space_hands_out_disjoint_pages() {
         let mut space = Space {
-            next: 5,
+            next: 7,
             ..Space::default()
         };
         let mut taken: Vec<(u64, u64)> = Vec::new();
@@ -755,7 +782,7 @@ mod tests {
         for (start, pages) in taken {
             space.give(start, pages).unwrap();
         }
-        assert_eq!(space.next, 5);
+        assert_eq!(space.next, 7);
         assert!(space.free.is_empty());
     }
 }

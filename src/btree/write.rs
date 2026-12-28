@@ -31,7 +31,8 @@ const fn missing() -> Error {
 pub(crate) struct WriteSet {
     pub(crate) txn: u64,
     alloc: Shared,
-    dirty: PageMap<Arc<Node>>,
+    /// `None` while a change to the node has [taken](Self::take) it.
+    dirty: PageMap<Option<Arc<Node>>>,
     pub(crate) modified: bool,
     /// The check of pointers to dirty nodes, until flushed.
     pending: Check,
@@ -103,7 +104,7 @@ impl WriteSet {
 
     fn add(&mut self, node: Node) -> Result<NodePtr> {
         let page = self.alloc().alloc(1)?;
-        self.dirty.insert(page, Arc::new(node));
+        self.dirty.insert(page, Some(Arc::new(node)));
         self.modified = true;
         Ok(NodePtr {
             page,
@@ -128,7 +129,7 @@ impl WriteSet {
         }
         self.alloc().free_later(self.txn, ptr.page, 1)?;
         let page = self.alloc().alloc(1)?;
-        self.dirty.insert(page, node);
+        self.dirty.insert(page, Some(node));
         self.modified = true;
         Ok(NodePtr {
             page,
@@ -157,18 +158,19 @@ impl WriteSet {
     }
 
     pub(super) fn take(&mut self, page: u64) -> Result<Arc<Node>> {
-        self.dirty.remove(&page).ok_or_else(missing)
+        let held = self.dirty.get_mut(&page).and_then(Option::take);
+        held.ok_or_else(missing)
     }
 
     pub(super) fn put(&mut self, page: u64, node: Arc<Node>) {
-        self.dirty.insert(page, node);
+        self.dirty.insert(page, Some(node));
     }
 }
 
 pub(crate) struct View<'a> {
     pager: &'a Pager,
     txn: u64,
-    dirty: &'a PageMap<Arc<Node>>,
+    dirty: &'a PageMap<Option<Arc<Node>>>,
 }
 
 impl Source for View<'_> {
@@ -178,10 +180,15 @@ impl Source for View<'_> {
 
     fn node(&self, ptr: &NodePtr) -> Result<Arc<Node>> {
         if ptr.txn == self.txn {
-            self.dirty.get(&ptr.page).cloned().ok_or_else(missing)
+            self.pinned(ptr).cloned().ok_or_else(missing)
         } else {
             self.pager.node(ptr)
         }
+    }
+
+    fn pinned(&self, ptr: &NodePtr) -> Option<&Arc<Node>> {
+        let held = self.dirty.get(&ptr.page).filter(|_| ptr.txn == self.txn);
+        held.and_then(Option::as_ref)
     }
 }
 
@@ -242,7 +249,7 @@ pub(crate) fn remove(
     root: &mut Option<NodePtr>,
     key: &[u8],
 ) -> Result<Option<Wiped<u8>>> {
-    if super::get(&ws.view(pager), *root, key)?.is_none() {
+    if super::find(&ws.view(pager), *root, key, |_| ())?.is_none() {
         return Ok(None);
     }
     let Some(ptr) = *root else {
@@ -295,7 +302,8 @@ fn fix_child(
 ) -> Result<()> {
     let cap = pager.page_size();
     let ptr = branch.child(i)?;
-    let node = ws.dirty.get(&ptr.page).ok_or_else(missing)?;
+    let node = ws.dirty.get(&ptr.page).and_then(Option::as_ref);
+    let node = node.ok_or_else(missing)?;
     let (size, empty) = (node.encoded_size(), node.is_empty());
     if size > cap {
         let last_child = i.saturating_add(1) == branch.children.len();

@@ -34,7 +34,7 @@ pub(crate) const PROTECTIONS: [Protection; 3] =
     [Protection::None, Protection::Ecc, Protection::Mirror];
 
 /// Whether `BENCH_TARGET` (comma-separated, default `tachyon`) selects
-/// `engine`: `tachyon`, `sqlite`, `redb` or `all`.
+/// `engine`: `tachyon`, `sqlite`, `redb`, `cluster` (reads) or `all`.
 pub(crate) fn should_run(engine: &str) -> bool {
     let var = std::env::var("BENCH_TARGET").unwrap_or_else(|_| "tachyon".to_owned());
     var.split(',')

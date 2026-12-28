@@ -70,8 +70,9 @@ impl IoBackend for Posix {
         read_exact_at(&self.file, buf, offset)
     }
 
-    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+    fn write_batch(&self, mut writes: Vec<PageWrite>) -> io::Result<()> {
         // Neighbours go in one call, each of which costs about what a page does.
+        writes.sort_unstable_by_key(|write| write.offset);
         let mut run = Vec::new();
         for near in writes.chunk_by(|a, b| end(a) == Some(b.offset)) {
             for some in near.chunks(MAX_RUN) {

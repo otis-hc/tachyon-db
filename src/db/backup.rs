@@ -353,9 +353,8 @@ fn write_zeros(out: &mut impl Write, pager: &Pager, count: u64) -> Result<()> {
     Ok(())
 }
 
-/// Has `fill` build a new file beside `path`, which gets that file only if
-/// `fill` succeeds. The file is locked until `fill` drops it, which tells a
-/// later attempt that it's in use rather than left by a crash.
+/// Keeps the file locked through publication so another attempt's cleanup
+/// can't mistake it for a leftover once `fill` returns.
 #[cfg(any(unix, windows))]
 fn write_new_file(path: &Path, fill: impl FnOnce(fs::File) -> Result<()>) -> Result<()> {
     if path.try_exists()? {
@@ -363,7 +362,10 @@ fn write_new_file(path: &Path, fill: impl FnOnce(fs::File) -> Result<()>) -> Res
     }
     remove_leftovers(path);
     let (tmp, locked) = create_tmp(path)?;
-    let result = fill(locked).and_then(|()| publish(&tmp, path));
+    let result = (|| {
+        fill(locked.try_clone()?)?;
+        publish(&tmp, path)
+    })();
     if result.is_err() {
         drop(fs::remove_file(&tmp));
     }
@@ -443,7 +445,7 @@ fn create_tmp(path: &Path) -> Result<(PathBuf, fs::File)> {
 }
 
 #[cfg(any(unix, windows))]
-fn create_private(path: &Path) -> io::Result<fs::File> {
+pub(super) fn create_private(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.create_new(true).read(true).write(true);
     #[cfg(unix)]

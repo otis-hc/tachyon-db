@@ -116,17 +116,20 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Range<'t, K, V> {
         if self.done {
             return Ok(None);
         }
-        if let Some((index, generation)) = self.watched
-            && self.src.table_generation(index) != Some(generation)
-        {
-            self.done = true;
-            return Err(Error::TableModified);
-        }
-        let result = self.advance(forward);
+        let result = self.check_unchanged().and_then(|()| self.advance(forward));
         if !matches!(result, Ok(Some(_))) {
             self.done = true;
         }
         result
+    }
+
+    pub(super) fn check_unchanged(&self) -> Result<()> {
+        if let Some((index, generation)) = self.watched
+            && self.src.table_generation(index) != Some(generation)
+        {
+            return Err(Error::TableModified);
+        }
+        Ok(())
     }
 
     fn advance(&mut self, forward: bool) -> Result<Option<Entry>> {

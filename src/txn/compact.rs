@@ -4,7 +4,11 @@
 //!
 //! Each commit goes on from where the last stopped, table by table in name
 //! order and by key within a table, and starts over once it reaches the end.
-//! The catalog, small and touched by every table, is done whole each time.
+//! The catalog's leaves are done along with the tables they list.
+//!
+//! Blobs may not fit the free pages below, or only in more pieces than a
+//! reference holds. Once a pass finds nothing it can move, commits leave
+//! compaction alone until the free space changes.
 
 use super::write::TxState;
 use crate::{
@@ -23,6 +27,8 @@ pub(super) const NODES_PER_COMMIT: usize = 64;
 const BLOB_PAGES_PER_NODE: u64 = 4;
 /// Commits' worth of compaction in a round of [`Db::compact`](crate::Db::compact).
 pub(super) const ROUND_COMMITS: usize = 64;
+/// Nodes visited per node of the catalog, whose leaves each list many tables.
+const CATALOG_SHARE_SHIFT: u32 = 4;
 /// Compaction runs while free pages are at least this share of the file.
 const FREE_SHARE_SHIFT: u32 = 3;
 
@@ -32,6 +38,19 @@ const FREE_SHARE_SHIFT: u32 = 3;
 pub(crate) struct Resume {
     table: Box<[u8]>,
     key: Box<[u8]>,
+    /// Whether the pass so far has moved anything.
+    moved: bool,
+    /// The tail's start and the free pages when this pass began.
+    began: Option<(u64, u64)>,
+    /// The same for the last pass, if it moved nothing.
+    stuck: Option<(u64, u64)>,
+}
+
+impl Resume {
+    /// Tries again even if the last pass moved nothing.
+    pub(super) const fn retry(&mut self) {
+        self.stuck = None;
+    }
 }
 
 /// The first page of the tail compaction empties, past which there are as
@@ -48,8 +67,15 @@ pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
         let alloc = file.ws.alloc();
         (alloc.next_page(), alloc.free_pages())
     };
-    let due = free >= min_free && free >= next >> FREE_SHARE_SHIFT;
-    (due && state.durable_txn == state.meta.txn).then(|| next.saturating_sub(free))
+    let above = next.saturating_sub(free);
+    // The tail can shift a lot during a pass, past what the pass has visited.
+    let shifted = |(old_above, old_free): (u64, u64)| {
+        above.abs_diff(old_above) >= min_free || free.abs_diff(old_free) >= min_free
+    };
+    let due = free >= min_free
+        && free >= next >> FREE_SHARE_SHIFT
+        && state.compact_from.stuck.is_none_or(shifted);
+    (due && state.durable_txn == state.meta.txn).then_some(above)
 }
 
 /// Moves up to `nodes` nodes, and some blobs, from page `above` on to lower
@@ -58,53 +84,71 @@ pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
 pub(super) fn step(pager: &Pager, st: &mut TxState, above: u64, nodes: usize) -> Result<bool> {
     let mut names = Vec::new();
     let file = st.file_mut()?;
-    if let Some(root) = file.catalog {
-        let mut unbounded = usize::MAX;
+    let resume = std::mem::take(&mut file.state.as_mut().ok_or(Error::Poisoned)?.compact_from);
+    let began = resume
+        .began
+        .unwrap_or_else(|| (above, file.ws.alloc().free_pages()));
+    let mut progress = resume.moved;
+    let unlisted = if let Some(root) = file.catalog {
         let moved = btree::relocate(
             pager,
             &mut file.ws,
             root,
-            &[],
+            &resume.table,
             above,
-            &mut unbounded,
+            &mut (nodes >> CATALOG_SHARE_SHIFT),
             &mut |name, _| names.push(name.to_vec()),
         )?;
+        progress |= moved.root != root;
         file.catalog = Some(moved.root);
-    }
-    let resume = std::mem::take(&mut file.state.as_mut().ok_or(Error::Poisoned)?.compact_from);
+        moved.resume
+    } else {
+        None
+    };
     let mut budget = nodes;
     let mut blob_pages = Budget(to_u64(nodes).saturating_mul(BLOB_PAGES_PER_NODE));
-    let mut next = None;
+    let mut next = unlisted.map(|table| (table, Box::default()));
     for name in names.into_iter().filter(|name| **name >= *resume.table) {
         let from = if *name == *resume.table {
             &*resume.key
         } else {
             &[]
         };
-        let key = if budget == 0 {
-            Some(from.into())
+        let (moved, key) = if budget == 0 {
+            (false, Some(from.into()))
         } else {
             table(pager, st, &name, from, above, &mut budget, &mut blob_pages)?
         };
+        progress |= moved;
         if let Some(key) = key {
-            next = Some(Resume {
-                table: name.into(),
-                key,
-            });
+            next = Some((name.into(), key));
             break;
         }
     }
     let finished = next.is_none();
+    let resume = match next {
+        Some((table, key)) => Resume {
+            table,
+            key,
+            moved: progress,
+            began: Some(began),
+            stuck: None,
+        },
+        None => Resume {
+            stuck: (!progress).then_some(began),
+            ..Resume::default()
+        },
+    };
     st.file_mut()?
         .state
         .as_mut()
         .ok_or(Error::Poisoned)?
-        .compact_from = next.unwrap_or_default();
+        .compact_from = resume;
     Ok(finished)
 }
 
-/// One table's share of a step; returns where to go on from in it, if the
-/// budgets ran out before its end.
+/// One table's share of a step; returns whether it moved anything, and where to
+/// go on from in the table, if the budgets ran out before its end.
 fn table(
     pager: &Pager,
     st: &mut TxState,
@@ -113,10 +157,10 @@ fn table(
     above: u64,
     budget: &mut usize,
     blob_pages: &mut Budget,
-) -> Result<Option<Box<[u8]>>> {
+) -> Result<(bool, Option<Box<[u8]>>)> {
     // Names are written as `str`; damage here is for opening it to report.
     let Ok(name) = std::str::from_utf8(name) else {
-        return Ok(None);
+        return Ok((false, None));
     };
     let open = st.position(name);
     let meta = if let Some(i) = open {
@@ -129,10 +173,10 @@ fn table(
             .and_then(|entry| TableMeta::decode(entry.value()).ok())
     };
     let Some(mut meta) = meta else {
-        return Ok(None);
+        return Ok((false, None));
     };
     let Some(root) = meta.root else {
-        return Ok(None);
+        return Ok((false, None));
     };
     let mut blobs = Vec::new();
     let moved = btree::relocate(
@@ -168,13 +212,14 @@ fn table(
         blob_pages.0 = blob_pages.0.saturating_sub(spent);
     }
     // Changed tables are what a commit flushes and enters in the catalog.
-    if meta.root != Some(root) {
+    let changed = meta.root != Some(root);
+    if changed {
         match open {
             Some(i) => st.change(i)?.meta.root = meta.root,
             None => st.adopt(name, meta),
         }
     }
-    Ok(resume)
+    Ok((changed, resume))
 }
 
 /// Blob pages a step may still copy.
@@ -203,7 +248,7 @@ fn move_blob(
         .extents
         .iter()
         .fold(0u64, |sum, e| sum.saturating_add(e.pages));
-    if ws.alloc().free_below(above) < size {
+    if !Below(&mut *ws, above).fits(pager, size) {
         return Ok(0);
     }
     let mut writer = ExtentWriter::new();
@@ -236,7 +281,7 @@ fn move_blob(
     }
     let copy = copy.stored(ws.txn)?;
     if let Some(replaced) = btree::insert(pager, ws, root, key, &copy)? {
-        blob::release(ws, &replaced)?;
+        blob::release(&mut ws.alloc(), ws.txn, &replaced)?;
     }
     Ok(size)
 }

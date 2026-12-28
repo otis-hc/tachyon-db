@@ -133,8 +133,8 @@ impl ReadTxn {
         key_type: &str,
         value_type: &str,
     ) -> Result<(Option<NodePtr>, u64)> {
-        btree::find(self, self.catalog(), name.as_bytes(), |leaf, i| {
-            TableMeta::open(leaf.value(i), name, key_type, value_type)
+        btree::find(self, self.catalog(), name.as_bytes(), |value| {
+            TableMeta::open(value, name, key_type, value_type)
         })?
         .ok_or_else(|| Error::TableNotFound(name.to_owned()))?
     }

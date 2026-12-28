@@ -156,7 +156,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> Table<'t, K, V> {
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| {
-            Ok(btree::find(self.txn, self.root, key, |_, _| ())?.is_some())
+            Ok(btree::find(self.txn, self.root, key, |_| ())?.is_some())
         })
     }
 
@@ -407,10 +407,7 @@ fn get<V: Value + ?Sized>(
     root: Option<NodePtr>,
     key: &[u8],
 ) -> Result<Option<V::Owned>> {
-    btree::find(src, root, key, |leaf, i| {
-        blob::owned::<V>(src.pager(), leaf.value(i))
-    })?
-    .transpose()
+    btree::find(src, root, key, |value| blob::owned::<V>(src.pager(), value))?.transpose()
 }
 
 fn get_ref<K: Key + ?Sized, V: Value + ?Sized>(

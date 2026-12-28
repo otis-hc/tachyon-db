@@ -648,6 +648,31 @@ fn converts_between_engines() {
     assert_eq!(contents(&back), model);
 }
 
+#[test]
+fn restore_refuses_a_directory_filled_while_reading_the_backup() {
+    struct Fill(MemoryDir);
+    impl io::Read for Fill {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let db = Db::open_dir(self.0.clone(), Options::default())?;
+            db.write(|tx| tx.table::<u8, u8>("live")?.insert(1, 2))?;
+            Ok(0)
+        }
+    }
+
+    let dir = MemoryDir::new();
+    let source = Db::in_memory(Options::default()).unwrap();
+    let mut backup = Vec::new();
+    source.backup(&mut backup, BackupMode::AsStored).unwrap();
+    let read = io::Read::chain(Fill(dir.clone()), backup.as_slice());
+    let result = Db::restore_dir(read, dir.clone(), Options::default());
+    assert!(matches!(result, Err(Error::InvalidOptions(_))));
+    let db = Db::open_dir(dir, Options::default()).unwrap();
+    assert_eq!(
+        db.read(|rx| rx.table::<u8, u8>("live")?.get(1)).unwrap(),
+        Some(2)
+    );
+}
+
 /// A restore that a crash cuts short never opens as a database without some of
 /// the rows.
 #[test]
@@ -811,16 +836,46 @@ fn a_conversion_that_never_starts_leaves_nothing_behind() {
     Db::convert(&file, &dir, Options::default()).unwrap();
     fs::create_dir(&parent).unwrap();
     let mode = |mode| fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
-    for from in [&file, &dir] {
+    for (from, name) in [(&file, "to-dir"), (&dir, "to-file")] {
+        let to = parent.join(name);
         mode(0o311);
         // Root may read it all the same, and converts.
-        drop(Db::convert(from, parent.join("to"), Options::default()));
+        let result = Db::convert(from, &to, Options::default());
         mode(0o700);
-        assert!(!parent.join("to.converting").exists());
+        assert!(!to.with_added_extension("converting").exists());
+        assert_eq!(to.exists(), result.is_ok());
     }
     fs::remove_file(file).unwrap();
     fs::remove_dir_all(dir).unwrap();
     fs::remove_dir_all(parent).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn conversion_never_follows_a_dangling_temporary_link() {
+    let [dir, file, other] = ["dir", "file", "other"].map(temp_path);
+    fs::create_dir(&dir).unwrap();
+    let building = file.with_added_extension("converting");
+    std::os::unix::fs::symlink(&other, &building).unwrap();
+    let result = Db::convert(&dir, &file, Options::default());
+    let untouched = building.is_symlink() && !other.exists() && !file.exists();
+    for path in [building, file, other] {
+        drop(fs::remove_file(path));
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(untouched);
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+}
+
+#[test]
+fn resuming_creation_preserves_unrelated_files() {
+    let dir = MemoryDir::new();
+    dir.open(META).unwrap();
+    drop(Db::open_with(dir.file(META).unwrap(), Options::default()).unwrap());
+    dir.open("base.notes").unwrap();
+    dir.open("wal.7").unwrap();
+    drop(Db::open_dir(dir.clone(), Options::default()).unwrap());
+    assert!(dir.file("base.notes").is_some() && dir.file("wal.7").is_some());
 }
 
 /// A file named almost like a segment isn't taken for one.

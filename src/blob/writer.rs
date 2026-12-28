@@ -59,6 +59,15 @@ impl Place for WriteSet {
 /// to move a blob toward the front of the file.
 pub(crate) struct Below<'a>(pub(crate) &'a mut WriteSet, pub(crate) u64);
 
+impl Below<'_> {
+    /// Whether a blob of `size` pages fits below the page, in as many extents
+    /// as a reference holds.
+    pub(crate) fn fits(&self, pager: &Pager, size: u64) -> bool {
+        let extents = max_extents(pager.page_size()).saturating_sub(1);
+        self.0.alloc().free_below(self.1, extents) >= size
+    }
+}
+
 impl Place for Below<'_> {
     fn place(&mut self, pager: &Pager, extents: &[Extent], run: u64) -> Result<(u64, u64)> {
         if extents.len().saturating_add(1) < max_extents(pager.page_size()) {

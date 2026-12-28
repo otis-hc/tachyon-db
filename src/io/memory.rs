@@ -94,11 +94,16 @@ impl Memory {
 }
 
 fn write_into(data: &mut Vec<u8>, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let start = usize::try_from(offset).map_err(io::Error::other)?;
     let end = start
         .checked_add(bytes.len())
         .ok_or_else(|| io::Error::other("write past addressable memory"))?;
     if data.len() < end {
+        data.try_reserve(end.saturating_sub(data.len()))
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         data.resize(end, 0);
     }
     if let Some(target) = data.get_mut(start..end) {
@@ -124,11 +129,11 @@ impl IoBackend for Memory {
 
     fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
         let mut state = lock(&self.state);
-        for w in &writes {
+        for w in writes {
             write_into(&mut state.data, w.offset, &w.data)?;
-        }
-        if state.durable.is_some() {
-            state.unsynced.extend(writes);
+            if state.durable.is_some() && !w.data.is_empty() {
+                state.unsynced.push(w);
+            }
         }
         drop(state);
         Ok(())
@@ -136,9 +141,14 @@ impl IoBackend for Memory {
 
     fn sync(&self) -> io::Result<()> {
         let mut state = lock(&self.state);
-        if state.durable.is_some() {
-            state.durable = Some(state.data.clone());
-            state.unsynced.clear();
+        let State {
+            data,
+            durable,
+            unsynced,
+        } = &mut *state;
+        if let Some(image) = durable {
+            image.clone_from(data);
+            unsynced.clear();
         }
         drop(state);
         Ok(())
@@ -151,6 +161,11 @@ impl IoBackend for Memory {
         state.data.truncate(len);
         if let Some(durable) = &mut state.durable {
             durable.truncate(len);
+            state.unsynced.retain_mut(|write| {
+                let start = usize::try_from(write.offset).unwrap_or(usize::MAX);
+                write.data.truncate(len.saturating_sub(start));
+                !write.data.is_empty()
+            });
         }
         drop(state);
         Ok(())

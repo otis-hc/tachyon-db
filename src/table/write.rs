@@ -233,30 +233,11 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn remove_range<KR: Borrow<K>, R: RangeBounds<KR>>(&mut self, range: R) -> Result<u64> {
-        let (mut start, end) = range_bounds::<K, _>(&range);
-        let mut removed = 0u64;
-        loop {
-            let mut range = self.scan(start, end.clone());
-            let mut keys = Vec::with_capacity(BATCH);
-            while keys.len() < BATCH {
-                let Some(entry) = range.next_entry()? else {
-                    break;
-                };
-                keys.push(entry.key().to_vec());
-            }
-            // Unshared, the nodes can be changed in place.
-            drop(range);
-            let Some(last) = keys.last() else {
-                return Ok(removed);
-            };
-            // A cluster keeps the rows deleted so far, which a scan from the
-            // start would step over again.
-            start = Bound::Excluded(last.clone());
-            for key in &keys {
-                self.delete_found(key)?;
-                removed = removed.saturating_add(1);
-            }
-        }
+        self.remove_matching(
+            range_bounds::<K, _>(&range),
+            |_| Ok(true),
+            |key| self.delete_found(key),
+        )
     }
 
     /// Keeps only the entries for which `keep` returns true, visiting them in
@@ -265,33 +246,60 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// # Errors
     /// Fails if the backend does, if stored data fails its checks, or if the
     /// entry doesn't decode as `K` and `V`.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
-        let (mut after, mut removed) = (Bound::Unbounded, 0u64);
+    /// Fails with [`Error::TableModified`] if `keep` changes this table.
+    pub fn retain(&mut self, keep: impl FnMut(&K::Owned, &V::Owned) -> bool) -> Result<u64> {
+        self.retain_with(keep, |key| self.delete_found(key))
+    }
+
+    pub(super) fn retain_with(
+        &self,
+        mut keep: impl FnMut(&K::Owned, &V::Owned) -> bool,
+        delete: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        self.remove_matching(
+            (Bound::Unbounded, Bound::Unbounded),
+            |entry| {
+                let (k, v) = decode_entry::<K, V>(self.src(), entry)?;
+                Ok(!keep(&k, &v))
+            },
+            delete,
+        )
+    }
+
+    pub(super) fn remove_matching(
+        &self,
+        (mut start, end): super::Bounds,
+        mut pick: impl FnMut(&btree::Entry) -> Result<bool>,
+        mut delete: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        let mut removed = 0u64;
+        let mut keys = Vec::new();
         loop {
-            let mut range = self.scan(after, Bound::Unbounded);
-            let (mut doomed, mut last) = (Vec::new(), None::<Vec<u8>>);
-            for _ in 0..BATCH {
-                let Some(entry) = range.next_entry()? else {
+            let mut rows = self.scan(start, end.clone());
+            let mut resume = None;
+            for n in 1..=BATCH {
+                let Some(entry) = rows.next_entry()? else {
                     break;
                 };
-                let (k, v) = decode_entry::<K, V>(self.src(), &entry)?;
-                if !keep(&k, &v) {
-                    doomed.push(entry.key().to_vec());
+                if pick(&entry)? {
+                    keys.push(entry.key().to_vec());
                 }
-                let last = last.get_or_insert_default();
-                last.clear();
-                last.extend_from_slice(entry.key());
+                if n == BATCH {
+                    resume = Some(entry.key().to_vec());
+                }
             }
-            // Unshared, the nodes can be changed in place.
-            drop(range);
-            let Some(last) = last else {
-                return Ok(removed);
-            };
-            for key in &doomed {
-                self.delete_found(key)?;
+            // The last callback in a full batch has no next step to check it.
+            rows.check_unchanged()?;
+            drop(rows);
+            for key in &keys {
+                delete(key)?;
                 removed = removed.saturating_add(1);
             }
-            after = Bound::Excluded(last);
+            let Some(last) = resume else {
+                return Ok(removed);
+            };
+            keys.clear();
+            start = Bound::Excluded(last);
         }
     }
 
@@ -324,6 +332,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
             return Ok(None);
         };
         let item = decode_entry::<K, V>(self.src(), &entry)?;
+        entries.check_unchanged()?;
         let key = entry.key().to_vec();
         // Unshared, the nodes can be changed in place.
         drop((entry, entries));
@@ -367,7 +376,7 @@ impl<'t, K: Key + ?Sized, V: Value + ?Sized> TableMut<'t, K, V> {
     /// Fails if the backend does, or if stored data fails its checks.
     pub fn contains_key(&self, key: impl AsValue<K>) -> Result<bool> {
         with_key(key, |key| {
-            Ok(btree::find(self.src(), self.root()?, key, |_, _| ())?.is_some())
+            Ok(btree::find(self.src(), self.root()?, key, |_| ())?.is_some())
         })
     }
 

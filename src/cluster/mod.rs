@@ -31,7 +31,7 @@ use self::{
 };
 use crate::{
     Durability, Error, Options, Result,
-    btree::{Node, max_inline, node::Entries},
+    btree::{Entry, Node, max_inline, node::Entries},
     db::{create, read_header},
     io::{Dir, IoBackend, Protected},
     num::add,
@@ -86,17 +86,12 @@ pub(crate) struct View<'a> {
 }
 
 impl View<'_> {
-    /// The visible entry of `key`, alone on a leaf.
-    pub(crate) fn get(&self, root: u64, key: &[u8]) -> Result<Option<Arc<Node>>> {
-        self.cluster.store.get(root, key, self.snap, |payload| {
-            let mut leaf = Entries::default();
-            leaf.insert(0, key, payload)?;
-            Ok(Arc::new(Node::Leaf(leaf)))
-        })
+    pub(crate) fn get(&self, root: u64, key: &[u8]) -> Result<Option<Entry>> {
+        self.cluster.store.get(root, key, self.snap)
     }
 
     pub(crate) fn scan(&self, root: u64, from: Bound<&[u8]>, forward: bool) -> Result<Batch> {
-        self.cluster.scan(root, from, forward, self.snap)
+        self.cluster.store.scan(root, from, forward)
     }
 }
 
@@ -140,6 +135,9 @@ impl Cluster {
         options.check()?;
         let dir: Arc<dyn Dir> = Arc::new(dir);
         let names = dir.list()?;
+        if restoring && !names.is_empty() {
+            return Err(Error::InvalidOptions("restore target is not empty"));
+        }
         if !names.iter().all(|name| ours(name)) {
             return Err(Error::InvalidOptions(
                 "the directory holds files of no database",
@@ -150,16 +148,9 @@ impl Cluster {
         // Durable before any segment exists, so a lost one is never taken
         // for an unfinished creation.
         dir.sync()?;
-        if restoring {
-            meta.set_restoring(true)?;
-        } else if meta.restoring()? {
-            return Err(Error::Corruption(
-                "a restore into this directory never finished; delete it and restore again",
-            ));
-        }
+        let found = meta.start(restoring)?;
         let encryption = options.encryption.take();
         let base = SegIo::new(Arc::clone(&dir), BASE, BASE_SEGMENT);
-        let found = meta.control()?;
         let fresh = found.is_none();
         let wal_io = SegIo::new(Arc::clone(&dir), WAL, WAL_SEGMENT);
         // Records are logged only once creation is done.
@@ -174,9 +165,9 @@ impl Cluster {
             )
         } else {
             // An unfinished creation: start over.
-            for name in dir.list()? {
-                if name != meta::FILE {
-                    dir.remove(&name)?;
+            for name in &names {
+                if seg::number(name, BASE).is_some() || seg::number(name, WAL).is_some() {
+                    dir.remove(name)?;
                 }
             }
             dir.sync()?;

@@ -344,9 +344,7 @@ impl WriteTxn {
                 let ws = &mut st.file_mut()?.ws;
                 let (txn, mut budget) = (ws.txn, ws.alloc().next_page());
                 ws.free_tree(&db.pager, root, &mut budget, &mut |alloc, value| {
-                    blob::extents(value)?
-                        .iter()
-                        .try_for_each(|e| alloc.free_later(txn, e.start, e.pages))
+                    blob::release(alloc, txn, value)
                 })?;
             }
             Ok(true)
@@ -851,7 +849,7 @@ impl WriteTxn {
                 .ok_or(Error::Corruption("unknown table handle"))?;
             let old = btree::insert(self.pager(), ws, &mut table.meta.root, key, stored)?;
             if let Some(old) = &old {
-                blob::release(ws, old)?;
+                blob::release(&mut ws.alloc(), ws.txn, old)?;
             } else {
                 table.meta.len = table.meta.len.saturating_add(1);
             }
@@ -879,7 +877,7 @@ impl WriteTxn {
             let Some(old) = btree::remove(self.pager(), ws, &mut table.meta.root, key)? else {
                 return Ok(false);
             };
-            blob::release(ws, &old)?;
+            blob::release(&mut ws.alloc(), ws.txn, &old)?;
             table.meta.len = table.meta.len.saturating_sub(1);
             st.change(index)?;
             Ok(true)

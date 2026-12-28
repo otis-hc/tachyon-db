@@ -5,7 +5,7 @@ use std::{ops::Bound, sync::Arc};
 
 use super::{MAX_DEPTH, Node, Source, spend, too_deep};
 #[cfg(feature = "cluster")]
-use crate::{Error, cluster};
+use crate::cluster;
 use crate::{Result, pager::NodePtr};
 
 /// One entry of a leaf, kept alive by its node.
@@ -13,6 +13,8 @@ use crate::{Result, pager::NodePtr};
 pub(crate) struct Entry {
     node: Arc<Node>,
     index: usize,
+    #[cfg(feature = "cluster")]
+    payload: Option<std::ops::Range<usize>>,
 }
 
 impl Entry {
@@ -20,7 +22,22 @@ impl Entry {
         Self {
             node: Arc::clone(node),
             index,
+            #[cfg(feature = "cluster")]
+            payload: None,
         }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn visible(
+        node: &Arc<Node>,
+        index: usize,
+        snap: &cluster::Snapshot,
+    ) -> Result<Option<Self>> {
+        Ok(snap.payload(node.value(index))?.map(|payload| Self {
+            node: Arc::clone(node),
+            index,
+            payload: Some(payload),
+        }))
     }
 
     pub(crate) fn key(&self) -> &[u8] {
@@ -28,7 +45,12 @@ impl Entry {
     }
 
     pub(crate) fn value(&self) -> &[u8] {
-        self.node.value(self.index)
+        let value = self.node.value(self.index);
+        #[cfg(feature = "cluster")]
+        if let Some(range) = &self.payload {
+            return value.get(range.clone()).unwrap_or_default();
+        }
+        value
     }
 }
 
@@ -39,17 +61,8 @@ pub(crate) struct Cursor {
     /// Pages this cursor may still load (see [`spend`]): a scan meets each
     /// once, but a corrupt tree sharing subtrees would repeat them endlessly.
     budget: u64,
-    /// Under the cluster engine, the stack holds one batch of a scan.
     #[cfg(feature = "cluster")]
-    scan: Option<Scan>,
-}
-
-/// Where a cluster scan goes on from, once its batch runs out.
-#[cfg(feature = "cluster")]
-struct Scan {
-    root: u64,
-    forward: bool,
-    next: Option<Bound<Vec<u8>>>,
+    scan: Option<cluster::Batch>,
 }
 
 impl Cursor {
@@ -59,61 +72,6 @@ impl Cursor {
             budget: src.page_limit(),
             #[cfg(feature = "cluster")]
             scan: None,
-        }
-    }
-
-    /// A cluster cursor at the batch a scan from `from` meets first.
-    #[cfg(feature = "cluster")]
-    fn batched(
-        &mut self,
-        view: cluster::View<'_>,
-        root: u64,
-        from: Bound<&[u8]>,
-        forward: bool,
-    ) -> Result<()> {
-        let batch = view.scan(root, from, forward)?;
-        let index = if forward {
-            0
-        } else {
-            last_position(&batch.leaf)
-        };
-        self.stack = vec![(batch.leaf, index)];
-        self.scan = Some(Scan {
-            root,
-            forward,
-            next: batch.next,
-        });
-        Ok(())
-    }
-
-    /// `next` or `prev` of a cluster cursor, which reads batch after batch
-    /// in the direction it was opened in.
-    #[cfg(feature = "cluster")]
-    fn step_batch(&mut self, view: cluster::View<'_>, forward: bool) -> Result<Option<Entry>> {
-        loop {
-            let Some((node, index)) = self.stack.last_mut() else {
-                return Ok(None);
-            };
-            if forward && *index < last_position(node) {
-                let entry = Entry::new(node, *index);
-                *index = index.saturating_add(1);
-                return Ok(Some(entry));
-            }
-            if !forward && let Some(before) = index.checked_sub(1) {
-                *index = before;
-                return Ok(Some(Entry::new(node, before)));
-            }
-            let Some(scan) = &mut self.scan else {
-                return Ok(None);
-            };
-            if scan.forward != forward {
-                return Err(Error::Corruption("a cluster scan turned around"));
-            }
-            let Some(from) = scan.next.take() else {
-                return Ok(None);
-            };
-            let root = scan.root;
-            self.batched(view, root, from.as_ref().map(Vec::as_slice), forward)?;
         }
     }
 
@@ -127,7 +85,7 @@ impl Cursor {
         #[cfg(feature = "cluster")]
         if let Some(view) = src.cluster() {
             if let Some(root) = root {
-                cursor.batched(view, root.page, start, true)?;
+                cursor.scan = Some(view.scan(root.page, start, true)?);
             }
             return Ok(cursor);
         }
@@ -154,7 +112,7 @@ impl Cursor {
         #[cfg(feature = "cluster")]
         if let Some(view) = src.cluster() {
             if let Some(root) = root {
-                cursor.batched(view, root.page, end, false)?;
+                cursor.scan = Some(view.scan(root.page, end, false)?);
             }
             return Ok(cursor);
         }
@@ -173,12 +131,20 @@ impl Cursor {
 
     /// The key `next` last yielded, on a cursor that has yielded one.
     pub(crate) fn last_next(&self) -> Option<&[u8]> {
+        #[cfg(feature = "cluster")]
+        if let Some(scan) = &self.scan {
+            return scan.last_key();
+        }
         let (node, index) = self.stack.last()?;
         Some(node.key(index.checked_sub(1)?))
     }
 
     /// The key `prev` last yielded, on a cursor that has yielded one.
     pub(crate) fn last_prev(&self) -> Option<&[u8]> {
+        #[cfg(feature = "cluster")]
+        if let Some(scan) = &self.scan {
+            return scan.last_key();
+        }
         let (node, index) = self.stack.last()?;
         Some(node.key(*index))
     }
@@ -186,7 +152,10 @@ impl Cursor {
     pub(crate) fn next<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
         #[cfg(feature = "cluster")]
         if let Some(view) = src.cluster() {
-            return self.step_batch(view, true);
+            return self
+                .scan
+                .as_mut()
+                .map_or(Ok(None), |batch| batch.step(view, true));
         }
         loop {
             let Some((node, index)) = self.stack.last_mut() else {
@@ -214,7 +183,10 @@ impl Cursor {
     pub(crate) fn prev<S: Source + ?Sized>(&mut self, src: &S) -> Result<Option<Entry>> {
         #[cfg(feature = "cluster")]
         if let Some(view) = src.cluster() {
-            return self.step_batch(view, false);
+            return self
+                .scan
+                .as_mut()
+                .map_or(Ok(None), |batch| batch.step(view, false));
         }
         loop {
             let Some((node, index)) = self.stack.last_mut() else {

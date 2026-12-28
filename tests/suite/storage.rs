@@ -1,14 +1,56 @@
 //! How much file a database takes: ascending loads, copies, compaction, and
 //! space accounting.
 
-use std::{collections::BTreeMap, io::Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use tachyon_db::{
-    Db, Durability, Error, Options, TableDef,
+    Db, Durability, Error, Options, TableDef, WriteTxn,
     io::{IoBackend, Memory, PageWrite},
 };
 
 use crate::common::{bytes, none_or_ecc, plain_and_each_provider, random_encryption, temp_path};
+
+/// Memory that counts the bytes written to it.
+#[derive(Clone, Debug, Default)]
+struct Disk {
+    memory: Memory,
+    written: Arc<AtomicUsize>,
+}
+
+impl IoBackend for Disk {
+    fn size(&self) -> io::Result<u64> {
+        self.memory.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.memory.read_at(offset, buf)
+    }
+
+    fn write_batch(&self, writes: Vec<PageWrite>) -> io::Result<()> {
+        let bytes = writes.iter().map(|w| w.data.len()).sum();
+        self.written.fetch_add(bytes, Ordering::Relaxed);
+        self.memory.write_batch(writes)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.memory.sync()
+    }
+
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.memory.truncate(len)
+    }
+
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+}
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 const BLOBS: TableDef<u64, [u8]> = TableDef::new("blobs");
@@ -119,7 +161,7 @@ fn open_leaves_foreign_files_alone() {
     #[cfg(unix)]
     {
         let device = tachyon_db::io::Posix::open("/dev/null".as_ref()).unwrap_err();
-        assert_eq!(device.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(device.kind(), io::ErrorKind::InvalidInput);
     }
 }
 
@@ -303,4 +345,102 @@ fn compact_shrinks_what_no_commit_will() {
     assert_eq!(db.recovery(), None);
     assert_eq!(rows(&db), kept);
     assert_eq!(blobs(&db), kept_blobs);
+}
+
+/// A blob replaced or deleted by the transaction that wrote it gives its pages
+/// back at once, also when that then rolls back.
+#[test]
+fn a_transaction_reuses_the_blobs_it_replaces() {
+    let options = random_options();
+    let len = rand::random_range(20_000..200_000);
+    let db = Db::in_memory(options).unwrap();
+    let kept = bytes(len);
+    db.write(|tx| tx.open(BLOBS)?.insert(0, &kept)).unwrap();
+    let rewrite = |tx: &WriteTxn| {
+        let mut blobs = tx.open(BLOBS)?;
+        for _ in 0..50 {
+            blobs.insert(1, bytes(len))?;
+            blobs.insert(2, bytes(len))?;
+            blobs.remove(2)?;
+        }
+        blobs.insert(1, &kept)
+    };
+    let tx = db.begin_write().unwrap();
+    rewrite(&tx).unwrap();
+    drop(tx);
+    db.check_integrity().unwrap();
+    db.write(rewrite).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(blobs(&db), Rows::from([(0, kept.clone()), (1, kept)]));
+    // The two kept, and room for the two being replaced.
+    let file = db.stats().unwrap().file_bytes;
+    assert!(
+        file < 12 * len as u64 + (1 << 20),
+        "{file} bytes, {len} each"
+    );
+}
+
+/// Commits don't keep copying a blob that fits the free pages below it only in
+/// more pieces than a reference holds.
+#[test]
+fn compaction_leaves_a_blob_that_cannot_move() {
+    let disk = Disk::default();
+    let db = Db::open_with(disk.clone(), Options::default()).unwrap();
+    let large = bytes(4 << 20);
+    db.write(|tx| {
+        tx.open(BLOBS)?
+            .extend((0..1000).map(|key| (key, bytes(9000))))
+    })
+    .unwrap();
+    db.write(|tx| tx.open(BLOBS)?.insert(1000, &large)).unwrap();
+    db.write(|tx| {
+        tx.open(BLOBS)?
+            .retain(|key, _| !key.is_multiple_of(2) || *key == 1000)
+    })
+    .unwrap();
+    let commit = || {
+        let (key, value) = (rand::random_range(0..10), value());
+        db.write(|tx| tx.open(ROWS)?.insert(key, &value)).unwrap();
+    };
+    // What can move does so first.
+    (0..100).for_each(|_| commit());
+    let before = disk.written.load(Ordering::Relaxed);
+    (0..20).for_each(|_| commit());
+    let written = disk.written.load(Ordering::Relaxed) - before;
+    assert!(written < large.len(), "{written} bytes for 20 rows");
+    assert_eq!(blobs(&db)[&1000], large);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn memory_rejects_unaddressable_writes_without_extending() {
+    let memory = Memory::new();
+    let write = |data| {
+        memory.write_batch(vec![PageWrite {
+            offset: u64::MAX - 1,
+            data,
+        }])
+    };
+    assert!(write(vec![1]).is_err());
+    write(Vec::new()).unwrap();
+    assert_eq!(memory.size().unwrap(), 0);
+}
+
+#[test]
+fn crash_cannot_replay_truncated_bytes() {
+    let memory = Memory::with_crash_simulation();
+    let data = bytes(2048);
+    let write = |offset, data| {
+        memory
+            .write_batch(vec![PageWrite { offset, data }])
+            .unwrap();
+    };
+    write(0, data.clone());
+    write(4096, bytes(512));
+    let cut = rand::random_range(1..data.len());
+    memory.truncate(cut as u64).unwrap();
+    assert!(
+        memory.crash(|_| true).to_bytes() == data[..cut],
+        "cut at {cut}"
+    );
 }

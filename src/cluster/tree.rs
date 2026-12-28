@@ -2,7 +2,7 @@
 //!
 //! A tree's latch is shared by readers and by writers changing one leaf, who
 //! take that leaf's frame lock; a split takes it exclusively. Leaves hold
-//! version chains, and reads copy out the versions their snapshot sees.
+//! version chains. Readers pin a leaf and borrow the visible payloads.
 //! There are no merges, but vacuum unlinks emptied leaves.
 
 use std::{
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    btree::{MAX_DEPTH, Node, node::Branch, node::Entries, too_deep},
+    btree::{Entry, MAX_DEPTH, Node, node::Branch, node::Entries, too_deep},
     num::{lock, read, write},
     pager::NodePtr,
 };
@@ -28,22 +28,65 @@ const fn corrupt() -> Error {
     Error::Corruption("malformed cluster tree")
 }
 
-/// Visible entries of one leaf, in key order, as a reader copies them out.
+/// A scan pins one leaf at a time. After a split or vacuum the next leaf
+/// may have moved, so resume at its separator.
 pub(crate) struct Batch {
-    pub(crate) leaf: Arc<Node>,
-    /// Where the next batch in the same direction starts, if anywhere.
-    pub(crate) next: Option<Bound<Vec<u8>>>,
+    root: u64,
+    forward: bool,
+    leaf: Arc<Node>,
+    indices: std::ops::Range<usize>,
+    last: Option<usize>,
+    whole: bool,
+    next: Option<Vec<u8>>,
+}
+
+impl Batch {
+    pub(crate) fn last_key(&self) -> Option<&[u8]> {
+        self.last.map(|i| self.leaf.key(i))
+    }
+
+    pub(crate) fn step(&mut self, view: super::View<'_>, forward: bool) -> Result<Option<Entry>> {
+        if self.forward != forward {
+            return Err(corrupt());
+        }
+        loop {
+            while let Some(i) = if forward {
+                self.indices.next()
+            } else {
+                self.indices.next_back()
+            } {
+                if let Some(entry) = Entry::visible(&self.leaf, i, view.snap)? {
+                    self.last = Some(i);
+                    return Ok(Some(entry));
+                }
+            }
+            if self.whole
+                && self.last.is_none()
+                && let Node::Leaf(leaf) = &*self.leaf
+            {
+                view.cluster.store.dead.passed(self.root, leaf);
+            }
+            let Some(next) = self.next.take() else {
+                return Ok(None);
+            };
+            let from = if forward {
+                Bound::Included(next.as_slice())
+            } else {
+                Bound::Excluded(next.as_slice())
+            };
+            *self = view.scan(self.root, from, forward)?;
+        }
+    }
 }
 
 /// The first key and the last, if bounded.
 type Range<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
-/// A leaf, with the separators before and after it.
+/// A leaf and the separator in the scan direction.
 struct Reached {
     page: u64,
     frame: Arc<Frame>,
-    low: Option<Vec<u8>>,
-    high: Option<Vec<u8>>,
+    next: Option<Vec<u8>>,
 }
 
 /// Which child of `branch` holds the first key a scan meets.
@@ -55,16 +98,6 @@ fn pick(branch: &Branch, from: Bound<&[u8]>, forward: bool) -> usize {
             Ok(i) | Err(i) => i,
         },
         (Bound::Included(k) | Bound::Excluded(k), _) => branch.child_index(k),
-    }
-}
-
-fn within(key: &[u8], from: Bound<&[u8]>, forward: bool) -> bool {
-    match (from, forward) {
-        (Bound::Unbounded, _) => true,
-        (Bound::Included(k), true) => key >= k,
-        (Bound::Excluded(k), true) => key > k,
-        (Bound::Included(k), false) => key <= k,
-        (Bound::Excluded(k), false) => key < k,
     }
 }
 
@@ -103,61 +136,55 @@ impl Store {
         Err(too_deep())
     }
 
-    /// Runs `found` on the payload of `key` that `snap` sees, if any.
-    pub(crate) fn get<T>(
-        &self,
-        root: u64,
-        key: &[u8],
-        snap: &Snapshot,
-        found: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
+    pub(crate) fn get(&self, root: u64, key: &[u8], snap: &Snapshot) -> Result<Option<Entry>> {
         let latch = self.latch(root);
         let _shared = read(&latch);
         let (_, frame) = self.leaf_for(root, key)?;
-        let node = Arc::clone(&read(&frame.data).node);
-        let Node::Leaf(leaf) = &*node else {
+        let data = read(&frame.data);
+        let Node::Leaf(leaf) = &*data.node else {
             return Err(corrupt());
         };
         let Ok(i) = leaf.search(key) else {
             return Ok(None);
         };
-        snap.visible(leaf.value(i))?.map(found).transpose()
+        Entry::visible(&data.node, i, snap)
     }
 
     /// The leaf a scan from `from` meets first, under a held latch.
     fn reach(&self, root: u64, from: Bound<&[u8]>, forward: bool) -> Result<Reached> {
-        let (mut page, mut low, mut high) = (root, None, None);
+        let (mut page, mut next) = (root, None);
         for _ in 0..MAX_DEPTH {
             let frame = self.frame(page)?;
             let node = Arc::clone(&read(&frame.data).node);
             let Node::Branch(b) = &*node else {
-                return Ok(Reached {
-                    page,
-                    frame,
-                    low,
-                    high,
-                });
+                return Ok(Reached { page, frame, next });
             };
             let i = pick(b, from, forward);
-            if let Some(prev) = i.checked_sub(1) {
-                low = Some(b.keys.key(prev).to_vec());
-            }
-            if i < b.keys.len() {
-                high = Some(b.keys.key(i).to_vec());
+            let separator = if forward {
+                (i < b.keys.len()).then_some(i)
+            } else {
+                i.checked_sub(1)
+            };
+            if let Some(slot) = separator {
+                let key = b.keys.key(slot);
+                // A bad separator must not send the scan back to this leaf.
+                let advances = match (from, forward) {
+                    (Bound::Unbounded, _) => true,
+                    (Bound::Included(k) | Bound::Excluded(k), true) => key > k,
+                    (Bound::Included(k), false) => key <= k,
+                    (Bound::Excluded(k), false) => key < k,
+                };
+                if !advances {
+                    return Err(corrupt());
+                }
+                key.clone_into(next.get_or_insert_default());
             }
             page = b.child(i)?.page;
         }
         Err(too_deep())
     }
 
-    /// The leaf a scan from `from` meets first, as `snap` sees it.
-    pub(crate) fn scan(
-        &self,
-        root: u64,
-        from: Bound<&[u8]>,
-        forward: bool,
-        snap: &Snapshot,
-    ) -> Result<Batch> {
+    pub(crate) fn scan(&self, root: u64, from: Bound<&[u8]>, forward: bool) -> Result<Batch> {
         let latch = self.latch(root);
         let _shared = read(&latch);
         let reached = self.reach(root, from, forward)?;
@@ -165,30 +192,28 @@ impl Store {
         let Node::Leaf(leaf) = &*node else {
             return Err(corrupt());
         };
-        let mut out = Entries::default();
-        let mut unseen = 0_usize;
-        for (key, chain) in leaf.entries() {
-            if !within(key, from, forward) {
-                continue;
+        let indices = match from {
+            Bound::Unbounded => 0..leaf.len(),
+            Bound::Included(key) | Bound::Excluded(key) => {
+                let after = matches!(
+                    (from, forward),
+                    (Bound::Excluded(_), true) | (Bound::Included(_), false)
+                );
+                let pos = match leaf.search(key) {
+                    Ok(i) if after => i.saturating_add(1),
+                    Ok(i) | Err(i) => i,
+                };
+                if forward { pos..leaf.len() } else { 0..pos }
             }
-            if let Some(payload) = snap.visible(chain)? {
-                out.insert(out.len(), key, payload)?;
-            } else {
-                unseen = unseen.saturating_add(1);
-            }
-        }
-        // Every scan to come would pass over it again.
-        if unseen > 0 && unseen == leaf.len() {
-            self.dead.passed(root, leaf);
-        }
-        let next = if forward {
-            reached.high.map(Bound::Included)
-        } else {
-            reached.low.map(Bound::Excluded)
         };
         Ok(Batch {
-            leaf: Arc::new(Node::Leaf(out)),
-            next,
+            root,
+            forward,
+            whole: indices.len() == leaf.len(),
+            leaf: node,
+            indices,
+            last: None,
+            next: reached.next,
         })
     }
 
@@ -389,7 +414,7 @@ impl Store {
                 empty.insert(leaf.page);
             }
             next = leaf
-                .high
+                .next
                 .filter(|high| to.is_none_or(|to| high.as_slice() <= to));
             if next.is_none() {
                 break;

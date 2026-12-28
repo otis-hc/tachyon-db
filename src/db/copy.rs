@@ -70,17 +70,15 @@ impl Db {
                 let tx = target.begin_write()?;
                 let table = tx.open_table(name, meta.key_type(), meta.value_type())?;
                 let mut left = COMMIT_BYTES;
-                let mut more = false;
                 while left > 0 {
                     let Some(entry) = cursor.next(&rx)? else {
                         break;
                     };
                     let size = copy_entry(rx.pin(), &tx, table, &entry)?;
                     left = left.saturating_sub(size);
-                    more = true;
                 }
                 tx.commit()?;
-                if !more {
+                if left > 0 {
                     break;
                 }
             }
@@ -121,22 +119,42 @@ impl Db {
         to: impl AsRef<std::path::Path>,
         options: crate::Options,
     ) -> Result<()> {
+        use std::{fs, io};
+
         let (from, to) = (from.as_ref(), to.as_ref());
         // Opening it would create it.
         if !from.try_exists()? {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
         }
         let building = to.with_added_extension("converting");
-        for path in [to, &building] {
-            if path.try_exists()? {
-                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
-            }
-        }
+        let vacant = |path: &std::path::Path| match path.symlink_metadata() {
+            Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        vacant(to)?;
+        vacant(&building)?;
         let source = Self::open(from, options.clone())?;
-        let to_file = from.is_dir();
+        // Only the conversion that created the temporary path may clean it up.
+        let file = if matches!(source.engine, super::Engine::Cluster(_)) {
+            Some(super::backup::create_private(&building)?)
+        } else {
+            if let Some(parent) = building.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                crate::io::Directory::open(parent)?;
+            }
+            fs::create_dir(&building)?;
+            None
+        };
+        let to_file = file.is_some();
         let copied = (|| {
-            let target = if to_file {
-                Self::open(&building, options)?
+            #[cfg(unix)]
+            crate::io::sync_parent_dir(&building)?;
+            let target = if let Some(file) = file {
+                file.try_lock().map_err(io::Error::from)?;
+                Self::open_with(crate::io::Posix::locked(file), options)?
             } else {
                 Self::open_dir(crate::io::Directory::open(&building)?, options)?
             };
@@ -148,18 +166,16 @@ impl Db {
             if to_file {
                 super::backup::publish(&building, to)
             } else {
-                Ok(std::fs::rename(&building, to)?)
+                vacant(to)?;
+                Ok(fs::rename(&building, to)?)
             }
         });
-        // Then another conversion to the same path is writing it.
-        let locked =
-            matches!(&published, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock);
-        if published.is_err() && !locked {
+        if published.is_err() {
             // Best effort, so that it doesn't stand in the next attempt's way.
             drop(if to_file {
-                std::fs::remove_file(&building)
+                fs::remove_file(&building)
             } else {
-                std::fs::remove_dir_all(&building)
+                fs::remove_dir_all(&building)
             });
         }
         published?;

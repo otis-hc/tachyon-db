@@ -51,6 +51,12 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, what)
 }
 
+pub(super) fn number(name: &str, prefix: &str) -> Option<u64> {
+    let digits = name.strip_prefix(prefix)?.strip_prefix('.')?;
+    let n = digits.parse().ok()?;
+    (digits == format!("{n:08}")).then_some(n)
+}
+
 impl SegIo {
     pub(crate) fn new(dir: Arc<dyn Dir>, prefix: &'static str, seg: u64) -> Self {
         Self {
@@ -68,16 +74,11 @@ impl SegIo {
 
     /// The segments on disk, by number.
     pub(crate) fn segments(&self) -> io::Result<Vec<u64>> {
-        let dot = format!("{}.", self.prefix);
         let mut found: Vec<u64> = self
             .dir
             .list()?
             .iter()
-            .filter_map(|name| {
-                let n = name.strip_prefix(&dot)?.parse().ok()?;
-                // Not a copy someone made as `wal.1`, which isn't what opens.
-                (*name == self.name(n)).then_some(n)
-            })
+            .filter_map(|name| number(name, self.prefix))
             .collect();
         found.sort_unstable();
         Ok(found)

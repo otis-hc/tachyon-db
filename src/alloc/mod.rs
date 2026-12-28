@@ -219,10 +219,11 @@ impl Allocator {
         Ok(Some((start, taken)))
     }
 
-    /// Free pages below page `below`.
-    pub(crate) fn free_below(&self, below: u64) -> u64 {
+    /// Pages [`alloc_below`](Self::alloc_below) could take in `extents` calls.
+    pub(crate) fn free_below(&self, below: u64, extents: usize) -> u64 {
         self.free
             .range(..below)
+            .take(extents)
             .map(|(&start, &len)| len.min(below.saturating_sub(start)))
             .fold(0, u64::saturating_add)
     }

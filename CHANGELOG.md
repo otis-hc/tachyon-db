@@ -8,6 +8,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.3.5] - 2026-12-28
+
+### Changed
+
+- Cluster lookups and scans borrow visible rows from cached pages. On an
+  i7-8750H with 200 integer rows in memory, a million `Table::get_ref` calls
+  took about 215 ms instead of 305 ms. Scanning the table 20,000 times took
+  about 190 ms instead of 335 ms.
+- Single files read and write faster, most of all with keys that share a long
+  prefix, such as paths, tuples and index entries. On an i7-8750H with 100,000
+  rows in memory, `Table::get_ref` on such keys took 530 to 660 ns instead of
+  850 to 1150 ns, and inserting 20-byte values in random order 0.94 µs a row
+  instead of 1.58 µs. With `u64` keys and 100-byte values, reads took 350 ns
+  instead of 370 ns, and random inserts 0.92 µs instead of 1.11 µs.
+- Commits to a file write neighbouring pages together, which took about a sixth
+  fewer writes.
+
+### Fixed
+
+- Every commit to a file could copy a large value and throw the copy away, for
+  as long as the file's free space was in too many pieces to hold it. With a
+  16 MiB value, each one-row commit wrote 16 MiB. It now writes 21 KiB.
+- Commits to a file kept searching it for pages to move after finding that none
+  could be, and listed every table each time while there were some. With 10,000
+  tables, such a commit took 65 µs instead of 405 µs on an i7-8750H.
+- Replacing or deleting a large value in the transaction that wrote it kept its
+  pages until later commits, so replacing a 200 KB value 200 times in one grew
+  the file to 39 MB. It now stays at 420 KB.
+- `TableMut::retain` and `IndexedMut::retain` could delete a replacement made
+  through another handle in the last callback of a batch. They now return
+  `Error::TableModified` before applying that batch.
+- `Db::restore_dir` could mark an existing cluster as an unfinished restore
+  if the directory filled up while the backup was being read.
+- Restarting cluster creation could delete unrelated files named like
+  `base.notes` or `wal.7`.
+- `Db::convert` now creates its temporary path exclusively. A concurrent
+  conversion or a dangling symbolic link could redirect the copy.
+- Backup and restore keep the temporary file locked until publication so
+  another attempt cannot remove it as a leftover.
+- Clusters reject overlapping and out-of-bounds page frees. A failure while
+  building a log record now stops further writes until the cluster reopens.
+- `io::Memory` returns an error for writes beyond addressable memory, and
+  empty writes no longer extend the file.
+- `io::Memory::crash` could bring back bytes cut off by a truncate.
+
 ## [0.3.4] - 2026-12-27
 
 ### Changed
@@ -423,6 +468,7 @@ compatible.
 
 Initial release of `tachyon-db`.
 
+[0.3.5]: https://crates.io/crates/tachyon-db/0.3.5
 [0.3.4]: https://crates.io/crates/tachyon-db/0.3.4
 [0.3.3]: https://crates.io/crates/tachyon-db/0.3.3
 [0.3.2]: https://crates.io/crates/tachyon-db/0.3.2
