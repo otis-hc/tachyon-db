@@ -1,7 +1,7 @@
 [package]
 name = "tachyon-db"
 description = "Embedded key-value store: one copy-on-write file, or a directory for many writers"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.95"
 license = "0BSD OR Apache-2.0"

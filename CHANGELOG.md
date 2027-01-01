@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.3.6] - 2027-01-01
 
 ### Changed
 
@@ -30,6 +30,16 @@ compatible.
 - Storing a large value no longer compares every free extent that could hold it.
   In a file with 80,000 of them, finding room for a two-page value took 8 µs
   instead of 608 µs on an i7-8750H.
+- Single files write faster and allocate less. On an i7-8750H with 100,000 rows
+  in memory, inserting 100-byte values in random order took 1.53 µs a row
+  instead of 1.71 µs, and 51-byte keys that share a long prefix 0.63 µs instead
+  of 0.78 µs. Replacing every row in one transaction took 0.58 µs a row instead
+  of 0.66 µs, and no longer allocates for each.
+- Reading a page that isn't cached decodes it faster. With a 1 MiB cache over
+  those rows, `Table::get_ref` took 1.68 µs instead of 1.91 µs.
+- Storing a value just too large for a leaf no longer takes a 256 KiB buffer,
+  which an encrypted database also wiped each time. With `Provider::Glomar`, a
+  3,000-byte value took 4.7 µs instead of 9.7 µs.
 
 ### Fixed
 
@@ -507,6 +517,7 @@ compatible.
 
 Initial release of `tachyon-db`.
 
+[0.3.6]: https://crates.io/crates/tachyon-db/0.3.6
 [0.3.5]: https://crates.io/crates/tachyon-db/0.3.5
 [0.3.4]: https://crates.io/crates/tachyon-db/0.3.4
 [0.3.3]: https://crates.io/crates/tachyon-db/0.3.3
