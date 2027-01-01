@@ -48,7 +48,7 @@
 
 use std::{cmp::Reverse, io, iter};
 
-use super::WriterState;
+use super::{Slots, WriterState};
 use crate::{
     Error, Result,
     alloc::{Allocator, store},
@@ -75,6 +75,7 @@ pub struct Recovery {
 /// What [`recover`] opened.
 pub(super) struct Opened {
     pub(super) state: WriterState,
+    pub(super) slots: Slots,
     pub(super) alloc: Allocator,
     pub(super) recovery: Option<Recovery>,
     /// Why this can only be read until another recovery succeeds: the storage
@@ -170,14 +171,11 @@ pub(super) fn recover(pager: &Pager, synced: u64) -> Result<Opened> {
         return Ok(Opened {
             state: WriterState {
                 meta,
-                latest_slot: slot,
-                durable_txn: meta.txn,
-                durable_slot: slot,
-                durable_pages: meta.next_page,
-                oldest_slot_txn: fallback.txn,
+                epoch: 0,
                 compact_from: crate::txn::Resume::default(),
                 freelist_pages,
             },
+            slots: Slots::new(meta, slot, fallback),
             alloc,
             recovery: reason.map(|reason| Recovery {
                 restored_txn: meta.txn,

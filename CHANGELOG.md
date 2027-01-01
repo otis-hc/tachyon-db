@@ -12,6 +12,16 @@ compatible.
 
 ### Changed
 
+- Commits to a file from many threads share fsyncs under
+  `Durability::Immediate`, as a commit no longer holds up the next transaction
+  while it waits for the disk. On an i7-8750H, 64 threads that each commit one
+  row at a time make about 6,300 durable commits a second instead of 340, and 16
+  threads 2,800 instead of 260. One thread alone is as fast as before. A write
+  transaction can now start on a commit whose fsync then fails, and its own
+  commit fails too.
+- `Db::backup_to` leaves free pages as holes, so a backup takes up little more
+  disk space than the live data. After a bulk load in random order, one of a
+  33 MiB file took 12 MiB. Its contents and length are unchanged.
 - `Db::open` succeeds for reading when the storage can't be written, as on a
   full disk or a read-only file system, or can't read a page of the last commit.
   It used to fail. `Db::begin_write` returns `Error::Io` until the storage

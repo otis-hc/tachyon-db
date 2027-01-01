@@ -1,9 +1,9 @@
 //! Small shared helpers: integer conversions for sizes that come from disk or
 //! cross pointer widths, cache-line padding, and lock poisoning.
 
-#[cfg(feature = "cluster")]
-use std::sync::TryLockError;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 
 use crate::{Error, Result};
 
@@ -46,7 +46,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The same as [`lock`], or `None` if it's held.
-#[cfg(feature = "cluster")]
 pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {
         Ok(guard) => Some(guard),

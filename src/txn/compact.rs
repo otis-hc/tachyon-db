@@ -57,9 +57,6 @@ impl Resume {
 /// many pages in use as there are free ones before it. `None` while too few
 /// pages are free to be worth it: under `min_free`, or under an eighth of the
 /// file. Pages freed lately don't count until they can be reused.
-///
-/// Also `None` while the last commit isn't durable: what a commit moves off
-/// stays reserved until then, so moving more only grows the file.
 pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
     let file = st.file.as_ref()?;
     let state = file.state.as_ref()?;
@@ -75,7 +72,7 @@ pub(super) fn tail(st: &TxState, min_free: u64) -> Option<u64> {
     let due = free >= min_free
         && free >= next >> FREE_SHARE_SHIFT
         && state.compact_from.stuck.is_none_or(shifted);
-    (due && state.durable_txn == state.meta.txn).then_some(above)
+    due.then_some(above)
 }
 
 /// Moves up to `nodes` nodes, and some blobs, from page `above` on to lower

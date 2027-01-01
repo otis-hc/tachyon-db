@@ -3,7 +3,7 @@
 
 use super::WriteTxn;
 use crate::{
-    Error, Result,
+    Durability, Error, Result,
     alloc::store,
     blob::{self, Stored},
     btree::{Disk, MAX_DEPTH, Node, Source, spend, too_deep},
@@ -18,6 +18,12 @@ impl WriteTxn {
         let db = self.db()?;
         let st = self.st()?;
         let st = st.file_ref()?;
+        // Repairing a meta page while a sync writes it could undo that. With
+        // the writer held and every commit durable, no sync can start.
+        if db.options.durability == Durability::Immediate {
+            let (epoch, last) = st.base()?;
+            db.make_durable(epoch, last)?;
+        }
         let state = st.state.as_ref().ok_or(Error::Poisoned)?;
         let disk = Disk(&db.pager);
         store::load(disk.0, state.stored_freelist(), state.meta.next_page)?;

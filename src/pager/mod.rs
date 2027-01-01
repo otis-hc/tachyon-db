@@ -276,6 +276,12 @@ impl Pager {
         })
     }
 
+    /// The writes that put `meta` in `slot`.
+    pub(crate) fn meta_writes(&self, meta: Meta, slot: bool) -> Result<Vec<PageWrite>> {
+        let pages = meta::meta_pages(slot).into_iter();
+        pages.map(|page| self.meta_write(meta, page)).collect()
+    }
+
     /// Best effort: a file that stays longer loses nothing. `keep` must cover
     /// `next_page` in both meta slots, or falling back on the older one finds
     /// its pages gone, and nothing above it may be needed by a reader, which

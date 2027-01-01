@@ -7,7 +7,6 @@ use std::{
     sync::Arc,
 };
 
-use super::commit::Unfinished;
 #[cfg(feature = "cluster")]
 use crate::cluster::{self, Cluster, ClusterWrite, View};
 use crate::{
@@ -16,6 +15,7 @@ use crate::{
     btree::{self, Node, Source, WriteSet, max_entry, max_inline},
     catalog::{TableMeta, Upgrade},
     db::{Inner, WriterState},
+    num::lock,
     pager::{NodePtr, Pager},
     table::{INDEX_SEP, check_name},
 };
@@ -94,6 +94,14 @@ pub(super) struct FileTx {
     pub(super) state: Option<WriterState>,
     pub(super) ws: WriteSet,
     pub(super) catalog: Option<NodePtr>,
+}
+
+impl FileTx {
+    /// The last commit, as [`Inner::make_durable`] takes it.
+    pub(super) fn base(&self) -> Result<(usize, u64)> {
+        let state = self.state.as_ref().ok_or(Error::Poisoned)?;
+        Ok((state.epoch, state.meta.txn))
+    }
 }
 
 pub(super) struct TxState {
@@ -212,9 +220,10 @@ impl WriteTxn {
         // Pages freed by transaction N are unreachable from snapshot N on,
         // but stay needed while a meta slot may hold an older commit: open
         // falls back to it if the newer one fails its checks.
+        let oldest_slot = lock(&db.slots).oldest_txn();
         let reusable = db
             .oldest_reader()
-            .map_or(state.oldest_slot_txn, |r| r.min(state.oldest_slot_txn));
+            .map_or(oldest_slot, |reader| reader.min(oldest_slot));
         let ws = WriteSet::new(
             &db.pager,
             state.meta.txn.saturating_add(1),
@@ -1014,14 +1023,11 @@ impl WriteTxn {
         writer.finish(self.pager(), ws)?.stored(ws.txn)
     }
 
-    pub(crate) fn sync(mut self) -> Result<()> {
-        let db = Arc::clone(self.db()?);
-        // After a failed fsync the kernel may have dropped dirty pages.
-        Unfinished::new(&db).finish(db.pager.sync())?;
-        if let Some(state) = &mut self.cell.get_mut().file_mut()?.state {
-            let keep = state.mark_durable();
-            db.trim(keep, super::commit::TRIM_SLACK);
-        }
+    pub(crate) fn sync(self) -> Result<()> {
+        let db = self.db()?;
+        let (epoch, txn) = self.st()?.file_ref()?.base()?;
+        db.make_durable(epoch, txn)?;
+        db.trim();
         Ok(())
     }
 }

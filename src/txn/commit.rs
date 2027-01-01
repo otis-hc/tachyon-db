@@ -1,6 +1,6 @@
 //! Commit: every dirty page and the meta go out in any order, followed by one
-//! sync. Recovery, not write ordering, is what makes that safe; see
-//! `db/recovery.rs`.
+//! sync, which commits on other threads may share; see `db/durable.rs`.
+//! Recovery, not write ordering, is what makes that safe; see `db/recovery.rs`.
 //!
 //! Once a commit is durable the file gives back what lies past its last page
 //! in use, as far as the meta slot it didn't write allows. While much of the
@@ -15,18 +15,17 @@ use crate::{
     Durability, Error, Result,
     alloc::store,
     btree,
-    db::Inner,
-    num::to_u64,
-    pager::{Meta, Pager, meta::meta_pages},
+    db::{Inner, TRIM_SLACK},
+    num::{lock, to_u64},
+    pager::{Meta, Pager},
 };
-
-/// Tail a commit leaves alone: the next ones would likely regrow it, and on
-/// most file systems an fsync that sees the size change costs a journal commit.
-pub(super) const TRIM_SLACK: u64 = 1 << 20;
 
 impl WriteTxn {
     /// Makes the transaction's changes visible to new readers and, with
     /// [`Durability::Immediate`], durable.
+    ///
+    /// The next write transaction can start, and builds on this one, while this
+    /// waits for the disk. Commits that wait at the same time share one fsync.
     ///
     /// # Errors
     /// Fails with [`Error::BlobWriterOpen`] if a [`BlobWriter`](crate::BlobWriter)
@@ -48,12 +47,23 @@ impl WriteTxn {
             #[cfg(feature = "cluster")]
             Engine::Cluster(tx) => return tx.commit(),
         };
-        if !st.file_ref()?.ws.modified {
-            return Ok(());
+        if st.file_ref()?.ws.modified {
+            Unfinished::new(&db).finish(write_commit(&db, st, compact::NODES_PER_COMMIT))?;
         }
-        Unfinished::new(&db)
-            .finish(write_commit(&db, st, compact::NODES_PER_COMMIT))
-            .map(drop)
+        self.finish(&db)
+    }
+
+    /// Hands the writer on, then waits until the last commit is durable if it
+    /// has to be. Without changes of its own this transaction may still have
+    /// read one that isn't.
+    fn finish(self, db: &Inner) -> Result<()> {
+        let (epoch, txn) = self.st()?.file_ref()?.base()?;
+        drop(self);
+        if db.options.durability == Durability::Immediate {
+            db.make_durable(epoch, txn)?;
+            db.trim_if_idle();
+        }
+        Ok(())
     }
 
     /// Commits a round of compaction many commits' worth in size, and commits
@@ -70,10 +80,9 @@ impl WriteTxn {
         let nodes = compact::NODES_PER_COMMIT.saturating_mul(compact::ROUND_COMMITS);
         let passed = Unfinished::new(&db).finish(write_commit(&db, st, nodes))?;
         let state = st.file_ref()?.state.as_ref().ok_or(Error::Poisoned)?;
-        Ok(Round {
-            pages: state.meta.next_page,
-            passed,
-        })
+        let pages = state.meta.next_page;
+        self.finish(&db)?;
+        Ok(Round { pages, passed })
     }
 }
 
@@ -96,14 +105,14 @@ fn slack_pages(pager: &Pager) -> u64 {
 /// Poisons the database if dropped before [`finish`](Self::finish) sees
 /// success: what's cut short, by an error or a panic, leaves memory out of step
 /// with the disk.
-pub(super) struct Unfinished<'a>(Option<&'a Inner>);
+struct Unfinished<'a>(Option<&'a Inner>);
 
 impl<'a> Unfinished<'a> {
-    pub(super) const fn new(db: &'a Inner) -> Self {
+    const fn new(db: &'a Inner) -> Self {
         Self(Some(db))
     }
 
-    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
         if result.is_ok() {
             self.0 = None;
         }
@@ -121,12 +130,26 @@ impl Drop for Unfinished<'_> {
 
 /// Writes the commit, compacting up to `nodes` nodes first if it's due.
 /// Returns whether compaction finished a pass, or `None` if it wasn't due.
+///
+/// It isn't while the last commit isn't durable: what's moved off stays
+/// reserved until then, so moving more only grows the file. Commits that share
+/// syncs rarely find it durable, so this sees to that first.
 fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<bool>> {
     let pager = &db.pager;
     let txn = st.file_ref()?.ws.txn;
     let sealer = pager.sealer(txn)?;
     let (mut writes, mut written) = (Vec::new(), Vec::new());
-    let tail = compact::tail(st, slack_pages(pager));
+    let immediate = db.options.durability == Durability::Immediate;
+    let mut tail = compact::tail(st, slack_pages(pager));
+    if tail.is_some() && !lock(&db.slots).settled() {
+        if immediate {
+            let (epoch, last) = st.file_ref()?.base()?;
+            db.make_durable(epoch, last)?;
+            db.trim();
+        } else {
+            tail = None;
+        }
+    }
     let passed = tail
         .map(|above| compact::step(pager, st, above, nodes))
         .transpose()?;
@@ -172,33 +195,27 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<boo
     let next_page = alloc.next_page();
     drop(alloc);
 
+    let (durable_txn, slot) = lock(&db.slots).next();
     let meta = Meta {
         txn,
-        durable_txn: state.durable_txn,
+        durable_txn,
         next_page,
         catalog,
         freelist,
     };
-    let slot = !state.durable_slot;
-    for page in meta_pages(slot) {
-        writes.push(pager.meta_write(meta, page)?);
+    if !immediate {
+        writes.extend(pager.meta_writes(meta, slot)?);
     }
     pager.write(writes)?;
-    let durable = db.options.durability == Durability::Immediate;
-    if durable {
-        pager.sync()?;
-    }
 
     for (ptr, node) in written {
         pager.cache(&ptr, node);
     }
     state.meta = meta;
-    state.latest_slot = slot;
     state.freelist_pages = freelist_pages;
-    let keep = durable.then(|| state.mark_durable());
-    db.publish(meta);
-    if let Some(keep) = keep {
-        db.trim(keep, TRIM_SLACK);
+    lock(&db.slots).wrote(meta);
+    if !immediate {
+        db.publish(meta);
     }
     Ok(passed)
 }

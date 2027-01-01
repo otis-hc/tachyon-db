@@ -3,9 +3,11 @@
 
 mod backup;
 mod copy;
+mod durable;
 mod recovery;
 
 pub use backup::BackupMode;
+pub(crate) use durable::{Slots, TRIM_SLACK};
 pub use recovery::Recovery;
 
 use std::{
@@ -89,6 +91,10 @@ pub(crate) struct Inner {
     /// Taken by the active write transaction.
     writer: Mutex<Option<WriterState>>,
     writer_free: Condvar,
+    /// Locked only briefly, never across I/O.
+    pub(crate) slots: Mutex<Slots>,
+    /// Signalled when a sync ends.
+    synced: Condvar,
     /// The latest committed state. Readers clone it, so starting one takes
     /// no lock shared with ending one.
     latest: Padded<RwLock<Arc<Published>>>,
@@ -129,17 +135,10 @@ const HEADER_SECTOR: usize = 512;
 
 /// State owned by whichever transaction is writing.
 pub(crate) struct WriterState {
+    /// The last commit, which may still be waiting for its sync.
     pub(crate) meta: Meta,
-    /// Slot holding `meta`.
-    pub(crate) latest_slot: bool,
-    pub(crate) durable_txn: u64,
-    /// Slot holding the durable meta; commits write the other one.
-    pub(crate) durable_slot: bool,
-    /// `next_page` of the durable meta.
-    pub(crate) durable_pages: u64,
-    /// Oldest commit either slot may still hold on disk. Pages freed after it
-    /// stay reserved, or a fallback to that slot would find them overwritten.
-    pub(crate) oldest_slot_txn: u64,
+    /// That of the [`Slots`] this state goes with.
+    pub(crate) epoch: usize,
     /// Where compaction goes on from.
     pub(crate) compact_from: crate::txn::Resume,
     /// Pages holding the persisted allocator of `meta`.
@@ -153,41 +152,6 @@ impl WriterState {
         self.meta
             .freelist
             .filter(|_| !self.freelist_pages.is_empty())
-    }
-
-    /// Records that everything up to `meta` has reached the disk. Returns the
-    /// pages a trim must keep: as many as either meta slot reaches.
-    pub(crate) fn mark_durable(&mut self) -> u64 {
-        let keep = self.meta.next_page.max(self.durable_pages);
-        // The old durable slot becomes the fallback, now as synced as the other.
-        if self.latest_slot != self.durable_slot {
-            self.oldest_slot_txn = self.durable_txn;
-        }
-        self.durable_txn = self.meta.txn;
-        self.durable_slot = self.latest_slot;
-        self.durable_pages = self.meta.next_page;
-        keep
-    }
-
-    /// Tells the next open that the last commit is whole, so it has nothing to
-    /// check. The commit's own slot takes this, one copy per sync, so a crash
-    /// always leaves a copy to open from and the older slot stays a fallback.
-    fn close(&self, pager: &Pager) -> Result<()> {
-        let meta = Meta {
-            durable_txn: self.meta.txn,
-            ..self.meta
-        };
-        if meta == self.meta {
-            return Ok(());
-        }
-        if self.durable_txn != self.meta.txn {
-            pager.sync()?;
-        }
-        for page in meta_pages(self.latest_slot) {
-            pager.write(vec![pager.meta_write(meta, page)?])?;
-            pager.sync()?;
-        }
-        Ok(())
     }
 }
 
@@ -416,8 +380,10 @@ impl Db {
         Ok(BlobStager::new(self.file()?))
     }
 
-    /// Starts the write transaction, waiting while another one is active.
-    /// Under the `cluster` engine, starts one of many and never waits.
+    /// Starts the write transaction, waiting while another one is active, but
+    /// not for its commit to reach the disk. If that then fails, so does this
+    /// one's [`commit`](WriteTxn::commit), even without changes. Under the
+    /// `cluster` engine, starts one of many and never waits.
     ///
     /// A thread holding a write transaction deadlocks if it calls this, or
     /// anything else that waits for the writer, such as
@@ -654,8 +620,9 @@ impl Db {
     /// is reported.
     ///
     /// # Errors
-    /// Fails with [`Error::Corruption`] describing the first problem found,
-    /// and with [`Error::Unsupported`] under the `cluster` engine.
+    /// Fails with [`Error::Corruption`] describing the first problem found, as
+    /// [`begin_write`](Self::begin_write) and [`sync`](Self::sync) do, and with
+    /// [`Error::Unsupported`] under the `cluster` engine.
     pub fn check_integrity(&self) -> Result<()> {
         self.file()?;
         self.begin_write()?.check_integrity()
@@ -952,12 +919,8 @@ impl Drop for Inner {
         if *self.poisoned.get_mut() {
             return;
         }
-        let writer = self.writer.get_mut();
-        let writer = writer.unwrap_or_else(PoisonError::into_inner);
-        if let Some(state) = writer {
-            // Best effort: without it the next open checks the last commit.
-            drop(state.close(&self.pager));
-        }
+        // Best effort: without it the next open checks the last commit.
+        drop(lock(&self.slots).close(&self.pager));
     }
 }
 
@@ -965,6 +928,7 @@ impl Inner {
     fn new(pager: Pager, options: Options, opened: recovery::Opened) -> Self {
         let recovery::Opened {
             state,
+            slots,
             alloc,
             recovery,
             unsettled,
@@ -977,6 +941,8 @@ impl Inner {
             latest: Padded(RwLock::new(latest)),
             writer: Mutex::new(Some(state)),
             writer_free: Condvar::new(),
+            slots: Mutex::new(slots),
+            synced: Condvar::new(),
             poisoned: AtomicBool::new(unsettled.is_some()),
             recovery,
             alloc: Arc::new(Mutex::new(alloc)),
@@ -1018,8 +984,7 @@ impl Inner {
                 if self.poisoned.load(Ordering::Acquire) {
                     // Before trying, so an error or a panic still hands on.
                     self.writer_free.notify_one();
-                    let synced = slot.as_ref().map_or(0, |state| state.durable_txn);
-                    *slot = Some(self.recover(synced)?);
+                    *slot = Some(self.recover()?);
                     self.poisoned.store(false, Ordering::Release);
                 }
                 return Ok(slot.take());
@@ -1051,21 +1016,19 @@ impl Inner {
         self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Cuts the file back to `keep` pages, sparing leases past it.
-    pub(crate) fn trim(&self, keep: u64, slack: u64) {
-        let alloc = lock(&self.alloc);
-        self.pager.trim(keep.max(alloc.staged_end()), slack);
-    }
-
     /// The writer state as reopening would find it, which it also publishes.
     /// Blobs staged before it are lost, as their leases were never persisted.
-    /// Fails, writing nothing, if that is older than `synced`, the last commit
-    /// a sync made durable: the storage lost it, which only a reopen reports.
-    fn recover(&self, synced: u64) -> Result<WriterState> {
+    /// Fails, writing nothing, if that is older than the last commit a sync
+    /// made durable: the storage lost it, which only a reopen reports.
+    fn recover(&self) -> Result<WriterState> {
+        // Leaves no sync running, nor any to start until this is done.
+        self.rescue_waiting();
+        let synced = lock(&self.slots).synced_txn();
         // Held throughout, so no stager writes while recovery rewrites.
         let mut epoch = write(&self.stage_gate);
         let recovery::Opened {
-            state,
+            mut state,
+            slots,
             alloc,
             unsettled,
             ..
@@ -1074,6 +1037,7 @@ impl Inner {
             return Err(e);
         }
         *lock(&self.alloc) = alloc;
+        state.epoch = lock(&self.slots).replace(slots);
         *epoch = epoch.wrapping_add(1);
         drop(epoch);
         let txn = state.meta.txn;

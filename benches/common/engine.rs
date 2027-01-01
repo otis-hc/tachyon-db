@@ -4,6 +4,7 @@
 
 use std::hint::black_box;
 use std::io::{self, Write};
+use std::thread;
 
 use criterion::{BatchSize, BenchmarkId};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -86,6 +87,22 @@ pub(crate) fn commit(group: &mut Group<'_>, engine: &dyn Engine) {
     group.throughput(elements(1));
     group.bench_function(BenchmarkId::new("Commit", engine.name()), |b| {
         b.iter_batched(|| rows(1), |r| engine.write(&r), BatchSize::SmallInput);
+    });
+}
+
+/// Single-row durable commits from `threads` threads at once.
+pub(crate) fn commit_parallel(group: &mut Group<'_>, engine: &Tachyon, threads: usize) {
+    const COMMITS: usize = 20;
+    group.throughput(elements(threads * COMMITS));
+    let id = BenchmarkId::new("Commit-Parallel", threads);
+    group.bench_function(id, |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| rows(COMMITS).iter().for_each(|row| engine.write(&[*row])));
+                }
+            });
+        });
     });
 }
 

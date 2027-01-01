@@ -10,7 +10,8 @@
 
 An embedded key-value store in pure Rust. A database is one file holding typed
 tables in a copy-on-write B+tree, with one writer, any number of readers that
-never wait, and one fsync per commit.
+never wait, and at most one fsync per commit, which threads committing at once
+share.
 
 ```rust,no_run
 use std::fs::File;
@@ -211,6 +212,8 @@ fn preview(db: &Db, id: u64, offset: u64, out: &mut impl std::io::Write) -> Resu
 
 Inserting or replacing a struct still encodes the whole row. For streaming
 uploads or frequent tag edits, see [Staging large values](#staging-large-values).
+Changing or removing a row of an [indexed](#indexes) table also reads the old row
+whole, so keep values of many megabytes in a table of their own, under the same key.
 
 They're also compact. Fixed fields sit at constant offsets, offsets are only as
 wide as the record's length needs, and a `{ id: u64, name: String }` costs its
@@ -433,7 +436,8 @@ fn main() -> tachyon_db::Result<()> {
 
 `BackupMode::AsStored` copies pages as stored, so an encrypted database stays
 encrypted under the same key and is never decrypted on the way out. Restoring needs
-that key. Free pages are zeroed, so deleted rows don't travel with the backup.
+that key. Free pages are zeroed, so deleted rows don't travel with the backup, and
+`backup_to` leaves them as holes, which take no disk space.
 `BackupMode::Plaintext` is the opt-in for a decrypted copy that opens without a key.
 
 Changing the key of a database doesn't touch earlier backups: they still open under
@@ -494,7 +498,9 @@ Not there yet:
 
 `Options` sets the page size for new files (4 KiB by default, up to 64 KiB), the
 page cache (16 MiB) and when commits reach the disk. `Durability::Immediate`, the
-default, fsyncs every commit. `Durability::Eventual` skips that until you call
+default, returns from a commit once an fsync covers it. Commits from many threads
+share fsyncs, so threads that each commit one row don't wait in line for the
+disk. `Durability::Eventual` skips that until you call
 `Db::sync`, so a crash can lose recent commits but can't corrupt the file.
 
 No feature is on by default:
@@ -558,6 +564,10 @@ What can't be repaired costs as little as possible:
   authentication tag in an encrypted file, and the transaction that wrote it. A
   commit writes all its pages and the meta slot in one unordered batch, then
   syncs once.
+- A commit lets the next transaction start before it syncs. One sync then covers
+  every commit written by the time it starts, under the newest one's meta. No meta
+  is written during a sync, so a crash can't undo a commit that returned. If the
+  sync fails, so does every commit that waited for it or built on one that did.
 - Blobs carry a random id and the transaction that wrote them, so they share the
   commit's single sync. Each blob page ends in a CRC32C of itself and its place,
   seeded by the id, or a tag, so a read of any part of a blob is checked, and a

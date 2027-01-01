@@ -9,7 +9,9 @@ use std::{
 
 use tachyon_db::{BackupMode, Db, Encryption, EncryptionKey, Error, Options, TableDef, io::Memory};
 
-use crate::common::{bytes, contains, every_cipher, random_encryption, temp_path};
+use crate::common::{
+    FIRST_DATA_PAGE, PAGE, bytes, contains, every_cipher, random_encryption, temp_path,
+};
 
 const ROWS: TableDef<u64, [u8]> = TableDef::new("rows");
 
@@ -207,8 +209,17 @@ fn files_appear_whole_and_never_replace_anything() {
     let running = &crashed[rand::random_range(0..crashed.len())];
     let held = fs::File::open(running).unwrap();
     held.try_lock().unwrap();
+    // Leaves free pages, which are holes in one and zeros in the other.
+    put(&db, 2, &bytes(1 << 20));
+    db.write(|tx| tx.open(ROWS)?.remove(2)).unwrap();
     db.backup_to(&backup, BackupMode::AsStored).unwrap();
     assert_eq!(leftovers(&backup), std::slice::from_ref(running));
+    let mut streamed = Vec::new();
+    db.backup(&mut streamed, BackupMode::AsStored).unwrap();
+    let written = fs::read(&backup).unwrap();
+    assert!(streamed.len() > 1 << 20 && written.len() == streamed.len());
+    // The metas before are sealed with a fresh salt each time.
+    assert!(written[FIRST_DATA_PAGE * PAGE..] == streamed[FIRST_DATA_PAGE * PAGE..]);
     drop(held);
     fs::remove_file(running).unwrap();
 

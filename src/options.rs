@@ -28,6 +28,10 @@ pub enum Durability {
     /// [`commit`](crate::WriteTxn::commit) returns after an fsync, so no crash
     /// can lose a commit that has returned. Storage that damages it later can,
     /// which [`Db::recovery`](crate::Db::recovery) reports.
+    ///
+    /// Commits that wait at the same time share one fsync, so many threads
+    /// commit much faster than one. A write transaction can see the commit
+    /// before it while that still waits; readers only see durable ones.
     #[default]
     Immediate,
     /// [`commit`](crate::WriteTxn::commit) skips the fsync. A crash can lose

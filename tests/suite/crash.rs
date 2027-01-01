@@ -687,7 +687,8 @@ fn a_failed_commit_recovers_in_place() {
         let tx = random_txn(&db, &mut next, 30);
         let waiter = {
             let db = db.clone();
-            std::thread::spawn(move || db.begin_write().map(drop))
+            // It may start before the sync fails, but then can't commit.
+            std::thread::spawn(move || db.begin_write()?.commit())
         };
         match fault {
             Fault::Full => {

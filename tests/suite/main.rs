@@ -32,5 +32,6 @@ mod model;
 #[cfg(target_os = "linux")]
 mod real_disk;
 mod record;
+mod shared_sync;
 mod staging;
 mod storage;

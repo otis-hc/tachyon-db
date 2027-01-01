@@ -1,5 +1,6 @@
 //! Durable writes against SQLite and redb: 1000-row transactions over a
-//! loaded table, and single-row commits.
+//! loaded table, and single-row commits. For tachyon-db, also single-row
+//! commits from many threads at once.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,9 +12,9 @@ mod common;
 #[path = "common/engine.rs"]
 mod engine;
 
-use common::{Scratch, group};
+use common::{Scratch, group, should_run};
 use criterion::{Criterion, criterion_group, criterion_main};
-use engine::{commit, engines, load, write_batch};
+use engine::{Tachyon, commit, commit_parallel, engines, load, write_batch};
 
 fn bench(c: &mut Criterion) {
     let mut group = group(c, "Write");
@@ -26,6 +27,15 @@ fn bench(c: &mut Criterion) {
         load(engine.as_ref());
         write_batch(&mut group, engine.as_ref());
         commit(&mut group, engine.as_ref());
+    }
+    drop(engines);
+    if should_run("tachyon") {
+        let scratch = Scratch::new();
+        let engine = Tachyon::open(&scratch);
+        load(&engine);
+        for threads in [1, 4, 16, 64] {
+            commit_parallel(&mut group, &engine, threads);
+        }
     }
 
     group.finish();

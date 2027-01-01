@@ -16,6 +16,7 @@ use std::sync::Arc;
 #[cfg(any(unix, windows))]
 use std::{
     fs,
+    io::Seek,
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
@@ -104,14 +105,17 @@ impl Db {
         if self.backs_up_by_copy(mode)? {
             let plain = Self::in_memory(self.plain_options())?;
             self.copy_to(&plain)?;
-            plain.write_image(out)
+            plain.write_image(out, write_zeros)
         } else {
-            self.write_image(out)
+            self.write_image(out, write_zeros)
         }
     }
 
     /// Writes a consistent backup to a new file at `path`, which appears only
     /// once it's complete and durable. See [`backup`](Self::backup).
+    ///
+    /// Free pages are holes in the file, where the file system has those, so it
+    /// takes up little more than the live data.
     ///
     /// The file is built beside `path`, under its name with a `.tmp` suffix
     /// that no other attempt uses. With [`BackupMode::Plaintext`], that holds
@@ -132,7 +136,12 @@ impl Db {
             if self.backs_up_by_copy(mode)? {
                 self.copy_to(&Self::open_with(Posix::locked(file), self.plain_options())?)
             } else {
-                self.write_image(&mut file)?;
+                // Holes read as zeros, and take no space.
+                self.write_image(&mut file, |file, len| {
+                    file.seek_relative(i64::try_from(len).map_err(io::Error::other)?)
+                })?;
+                let end = file.stream_position()?;
+                file.set_len(end)?;
                 Ok(file.sync_all()?)
             }
         })
@@ -295,7 +304,12 @@ impl Db {
         }
     }
 
-    fn write_image(&self, mut out: impl Write) -> Result<()> {
+    /// Writes the image to `out`, and the bytes of free pages through `zeros`.
+    fn write_image<W: Write>(
+        &self,
+        mut out: W,
+        zeros: impl Fn(&mut W, u64) -> io::Result<()>,
+    ) -> Result<()> {
         let rx = self.begin_read();
         let pager = &self.file()?.pager;
         let meta = rx.snapshot()?.published.meta;
@@ -309,7 +323,7 @@ impl Db {
         out.write_all(pager.protected().head())?;
         let page_size = u64::from(pager.protected().header().page_size);
         let tail = page_size.saturating_sub(to_u64(HEAD_BYTES));
-        io::copy(&mut io::repeat(0).take(tail), &mut out)?;
+        write_zeros(&mut out, tail)?;
         // In both slots, as a blank one means damage.
         for page in 1..FIRST_DATA_PAGE {
             out.write_all(&meta.to_page(pager.crypt(), page, pager.page_size())?)?;
@@ -322,7 +336,7 @@ impl Db {
                 return Err(Error::Corruption("page used twice"));
             }
             copy_pages(&mut out, pager, &mut buf, page..start)?;
-            write_zeros(&mut out, pager, pages)?;
+            zeros(&mut out, pager.offset(pages)?)?;
             page = add(start, pages)?;
         }
         copy_pages(&mut out, pager, &mut buf, page..meta.next_page)
@@ -348,9 +362,8 @@ fn copy_pages(
     Ok(())
 }
 
-fn write_zeros(out: &mut impl Write, pager: &Pager, count: u64) -> Result<()> {
-    io::copy(&mut io::repeat(0).take(pager.offset(count)?), out)?;
-    Ok(())
+fn write_zeros(out: &mut impl Write, len: u64) -> io::Result<()> {
+    io::copy(&mut io::repeat(0).take(len), out).map(drop)
 }
 
 /// Keeps the file locked through publication so another attempt's cleanup
