@@ -39,12 +39,11 @@ impl Allocator {
                 return Ok(at);
             }
         }
-        if self.at_base() {
-            let fits = self.by_len.range((pages, 0)..).copied();
-            if let Some((len, s)) = fits.min_by_key(|&(_, start)| start) {
-                self.carve(s, len, s, pages)?;
-                return Ok(s);
-            }
+        if self.at_base()
+            && let Some((len, s)) = self.fit(pages)
+        {
+            self.carve(s, len, s, pages)?;
+            return Ok(s);
         }
         let start = floor.max(self.staged_end());
         self.staged.insert(start, pages);

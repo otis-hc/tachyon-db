@@ -21,14 +21,17 @@ use std::{
 
 use crate::{
     BlobStager, Durability, Encryption, Error, Options, Protection, ReadTxn, Result, WriteTxn,
-    alloc::{Allocator, Shared},
+    alloc::Shared,
     crypto::Crypt,
     ecc::{self, CODEWORD},
-    io::{IoBackend, Memory, PageWrite, Protected, read_retrying, spare_offset, stored_pages},
+    io::{
+        IoBackend, Memory, PageWrite, Protected, is_protected, read_retrying, spare_offset,
+        stored_pages,
+    },
     num::{Padded, lock, mul, read, to_u64, to_usize, usize_from, write},
     pager::{
         Meta, NodePtr, Pager,
-        meta::{self, HEAD_BYTES, HEADER_COPIES, Header, meta_pages},
+        meta::{self, FIRST_DATA_PAGE, HEAD_BYTES, HEADER_COPIES, Header, meta_pages},
     },
     txn::Published,
 };
@@ -200,6 +203,13 @@ impl Db {
     /// [`Durability::Eventual`] hasn't, and the next open starts without
     /// checking the last commit.
     ///
+    /// Storage that's failing still opens as long as the last commit can be
+    /// found: if part of it can't be read, or the storage can't be written, as
+    /// on a full disk or a read-only file system, reads work wherever they
+    /// don't touch what's unreadable, and [`begin_write`](Self::begin_write)
+    /// fails until the storage recovers. A file opened on a read-only file
+    /// system has to be opened again to write.
+    ///
     /// ```no_run
     /// use tachyon_db::{Db, Options};
     ///
@@ -211,8 +221,8 @@ impl Db {
     ///
     /// # Errors
     /// Fails with [`Error::Io`] if the file can't be read or another handle
-    /// has it locked. That includes a read of the last commit failing, rather
-    /// than finding damage: opening again once the storage reads keeps a
+    /// has it locked. That includes both copies of a meta slot failing to read,
+    /// rather than being damaged: opening again once the storage reads keeps a
     /// commit that falling back would lose. Fails with
     /// [`Error::InvalidOptions`] for options it can't use, with
     /// [`Error::Corruption`] for a file that isn't a tachyon-db database or has
@@ -229,13 +239,15 @@ impl Db {
         if path.as_ref().is_dir() {
             return Self::open_dir(crate::io::Directory::open(path.as_ref())?, options);
         }
+        #[cfg(unix)]
+        let existed = path.as_ref().exists();
         let io = Box::new(crate::io::Posix::open(path.as_ref())?);
         // Without this a power loss can drop a new file's directory entry. On
         // every open, as one that crashed after creating the file but before
         // this leaves one the next open takes for existing. NTFS journals
         // directory entries itself.
         #[cfg(unix)]
-        crate::io::sync_parent_dir(path.as_ref())?;
+        crate::io::sync_parent_dir(path.as_ref(), existed)?;
         Self::with_backend(io, options)
     }
 
@@ -332,15 +344,20 @@ impl Db {
         let (io, crypt) = if unfinished(&*io, &options, encryption.is_some()) {
             create(io, &options, encryption.as_ref())?
         } else {
-            let (header, crypt, head) = read_header(&*io, encryption.as_ref())?;
+            let found = read_header(&*io, encryption.as_ref()).or_else(|e| {
+                let plain = encryption.is_none();
+                let deduced = plain.then(|| deduce_header(&*io)).flatten().ok_or(e)?;
+                Ok::<_, Error>((deduced.0, None, deduced.1))
+            });
+            let (header, crypt, head) = found?;
             (Protected::new(io, header, head), crypt)
         };
         let pager = Pager::new(io, options.cache_bytes, crypt);
-        let (state, alloc, recovery) = recovery::recover(&pager, 0)?;
+        let opened = recovery::recover(&pager, 0)?;
         // Best effort: what's in memory is enough to run on.
         drop(pager.protected().heal_head());
         Ok(Self {
-            engine: Engine::File(Arc::new(Inner::new(pager, options, state, alloc, recovery))),
+            engine: Engine::File(Arc::new(Inner::new(pager, options, opened))),
         })
     }
 
@@ -407,9 +424,10 @@ impl Db {
     /// [`stats`](Self::stats), [`check_integrity`](Self::check_integrity), or
     /// [`sync`](Self::sync) under [`Durability::Eventual`].
     ///
-    /// After a failed commit or [`sync`](Self::sync), this first recovers the
-    /// last committed state from the disk, as reopening would, so an error
-    /// such as a full disk lasts only while the storage keeps failing.
+    /// After a failed commit or [`sync`](Self::sync), or an [`open`](Self::open)
+    /// of storage that was failing, this first recovers the last committed state
+    /// from the disk, as reopening would, so an error such as a full disk lasts
+    /// only while the storage keeps failing.
     ///
     /// # Errors
     /// Fails if that recovery does: with [`Error::Io`] while the storage still
@@ -650,7 +668,8 @@ impl Db {
     /// way the database opens at the previous commit, and it passes
     /// [`check_integrity`](Self::check_integrity), so this is the only sign
     /// that a commit is gone. Opening overwrites the meta that held it, so it
-    /// can't come back half overwritten by later commits.
+    /// can't come back half overwritten by later commits. If the other slot is
+    /// lost too, the commit opens damaged, and reads that reach the damage fail.
     ///
     /// After a crash under [`Durability::Immediate`], this can mean a commit
     /// that never returned. If the program knows its last commit returned, a
@@ -777,6 +796,53 @@ fn read_spare(
     })
 }
 
+/// The header of a plain file that lost every copy of it, and the head it
+/// belongs in. Its metas tell: the page size by where they are, and the
+/// protection by what surrounds them.
+fn deduce_header(io: &dyn IoBackend) -> Option<(Header, Vec<u8>)> {
+    let mut head = vec![0; HEAD_BYTES];
+    // One that still names itself may be of another format.
+    if read_retrying(io, 0, &mut head).is_ok()
+        && HEADER_COPIES
+            .iter()
+            .any(|&at| head.get(at..).is_some_and(meta::is_plain_header))
+    {
+        return None;
+    }
+    let header = meta::PAGE_SIZES.into_iter().find_map(|page_size| {
+        let meta_at = |page: u64| {
+            let mut block = vec![0; usize_from(page_size)];
+            read_retrying(io, page.checked_mul(page_size.into())?, &mut block).ok()?;
+            Meta::decode(&block).ok().map(|_| block)
+        };
+        let metas: Vec<_> = (1..FIRST_DATA_PAGE)
+            .filter_map(|page| Some((page, meta_at(page)?)))
+            .collect();
+        // Those of another page size can pass for two.
+        let [.., (page, block), _, _] = &*metas else {
+            return None;
+        };
+        let protection = if !is_protected(*page, block) {
+            Protection::None
+        } else if stored_pages(Protection::Mirror, &[*page])
+            .into_iter()
+            .all(|copy| meta_at(copy).is_some())
+        {
+            Protection::Mirror
+        } else {
+            Protection::Ecc
+        };
+        Some(Header {
+            page_size,
+            protection,
+        })
+    })?;
+    head = meta::encode_header(header);
+    head.resize(HEAD_BYTES, 0);
+    meta::spread_header(&mut head);
+    Some((header, head))
+}
+
 fn parse_copy(copy: &[u8], encryption: Option<&Encryption>) -> Result<(Header, Option<Crypt>)> {
     let Some(encryption) = encryption else {
         return meta::decode_header(copy).map(|header| (header, None));
@@ -896,13 +962,13 @@ impl Drop for Inner {
 }
 
 impl Inner {
-    fn new(
-        pager: Pager,
-        options: Options,
-        state: WriterState,
-        alloc: Allocator,
-        recovery: Option<Recovery>,
-    ) -> Self {
+    fn new(pager: Pager, options: Options, opened: recovery::Opened) -> Self {
+        let recovery::Opened {
+            state,
+            alloc,
+            recovery,
+            unsettled,
+        } = opened;
         let latest = Arc::new(Published::new(state.meta));
         Self {
             pager,
@@ -911,7 +977,7 @@ impl Inner {
             latest: Padded(RwLock::new(latest)),
             writer: Mutex::new(Some(state)),
             writer_free: Condvar::new(),
-            poisoned: AtomicBool::new(false),
+            poisoned: AtomicBool::new(unsettled.is_some()),
             recovery,
             alloc: Arc::new(Mutex::new(alloc)),
             stage_gate: RwLock::new(0),
@@ -998,7 +1064,15 @@ impl Inner {
     fn recover(&self, synced: u64) -> Result<WriterState> {
         // Held throughout, so no stager writes while recovery rewrites.
         let mut epoch = write(&self.stage_gate);
-        let (state, alloc, _) = recovery::recover(&self.pager, synced)?;
+        let recovery::Opened {
+            state,
+            alloc,
+            unsettled,
+            ..
+        } = recovery::recover(&self.pager, synced)?;
+        if let Some(e) = unsettled {
+            return Err(e);
+        }
         *lock(&self.alloc) = alloc;
         *epoch = epoch.wrapping_add(1);
         drop(epoch);

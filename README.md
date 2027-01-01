@@ -530,15 +530,24 @@ A repaired page is rewritten in place. `Db::stats` counts these in
 `repaired_pages`, and a count that rises means the disk is failing. Damage is only
 found when a page is read, so run `Db::check_integrity` regularly: it reads, and so
 repairs, everything live, both copies of it under `Mirror`. It also rewrites a page
-whose parity alone is damaged, which reads don't notice while the data is intact. `Ecc` can't repair a
-page that can't be read at all, which then fails its reads. If it's part of the
-last commit, or both copies of a meta slot are, the open fails with `Error::Io`
-until the read succeeds, rather than give up a commit over what may pass. Pages
-lost from the end of the file fail their reads too. A lost free-list page costs
-nothing, as open rebuilds the list. Page 0 is the exception that costs more: only
-`Mirror` has a copy of it elsewhere, so under `None` and `Ecc` losing all of its
-first 4 KiB makes the file unopenable, and for an encrypted file the data is gone
-with its salt.
+whose parity alone is damaged, which reads don't notice while the data is intact.
+
+What can't be repaired costs as little as possible:
+
+- **A page that can't be read:** fails what reaches it, and nothing else.
+- **One in the last commit, after a kill:** the file opens for reading, and
+  `begin_write` fails with `Error::Io` until the page reads, rather than give up
+  a commit over what may pass.
+- **Storage that can't be written**, as when it's full: the file opens for
+  reading, and the same handle writes once the storage does. After a read-only
+  mount, open the file again.
+- **The free list:** costs nothing, as it's rebuilt from the trees.
+- **Both copies of a meta slot:** if they can't be read, the open fails with
+  `Error::Io` until one can. If they're damaged, the other slot is used.
+- **The first 4 KiB:** a plain file's header is worked out from its metas and
+  written back. An encrypted file's data is gone with its salt, except under
+  `Mirror`, which has a copy elsewhere.
+
 `Mirror` keeps both copies on one disk, so it's no substitute for a backup.
 
 ## How it stays consistent
@@ -558,12 +567,15 @@ with its salt.
   is durable, is used, and `Db::recovery` says so: a commit cut short by a crash
   and one damaged later look the same, and the older state passes
   `check_integrity`, so check it if your data can't afford to lose a commit
-  silently. A slot that reads damaged or blank is reported the same way. A read
-  that fails outright fails the open with `Error::Io` instead, as a retry may
-  succeed. Open then settles all four meta copies before anything else is
-  written: the opened commit in its slot, the newest older one in the other.
-  The lost commit can't return once later commits reuse its pages, and no copy
-  a crash left behind can be older than the fallback.
+  silently. A slot that reads damaged or blank is reported the same way. With
+  neither slot whole, the older commit that's left opens damaged, and reads that
+  reach the damage fail.
+- Open then settles all four meta copies before anything else is written: the
+  opened commit in its slot, the newest older one in the other. Each slot has
+  one copy rewritten and synced before the other is touched, so a power cut that
+  garbles every write in flight still leaves a file that opens. The lost commit
+  can't return once later commits reuse its pages, and no copy a crash left
+  behind can be older than the fallback.
 - A new file gets its header only after its metas are durable. A crash before that
   starts over, and a file with a header but no meta is damaged, so it's refused
   rather than taken for a new one.

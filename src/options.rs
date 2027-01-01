@@ -60,8 +60,7 @@ pub enum Protection {
     /// About 13% of each page is Reed-Solomon parity. That repairs up to 16 bad
     /// bytes in each of a page's 16 columns (at 4 KiB) and any burst of 240
     /// bytes, but not a page that can't be read at all. Losing the first 4 KiB
-    /// of the file whole makes it unopenable, along with all of its data if
-    /// it's encrypted.
+    /// of an encrypted file whole loses all of its data.
     Ecc,
     /// [`Ecc`](Self::Ecc), and a second copy of every page 1 MiB away (at
     /// 4 KiB), which also survives losing a whole page, the first one included,

@@ -34,6 +34,8 @@ struct Faults {
     panic_on_write: AtomicBool,
     /// Writes fail as on a full disk.
     full: AtomicBool,
+    /// Where the writes since the last good sync went, and their lengths.
+    in_flight: Mutex<Vec<(u64, usize)>>,
     bytes_read: AtomicU64,
 }
 
@@ -46,6 +48,7 @@ impl Faulty {
             bad_sectors: Mutex::default(),
             panic_on_write: AtomicBool::new(false),
             full: AtomicBool::new(false),
+            in_flight: Mutex::default(),
             bytes_read: AtomicU64::new(0),
         };
         Self {
@@ -75,6 +78,16 @@ impl Faulty {
         self.faults.full.store(on, Relaxed);
     }
 
+    /// What a power cut leaves if it ruins every write it catches.
+    pub(crate) fn ruined(&self) -> Vec<u8> {
+        let mut image = self.disk.to_bytes();
+        for &(at, len) in &*self.in_flight() {
+            let at = usize::try_from(at).unwrap();
+            rand::fill(&mut image[at..at + len]);
+        }
+        image
+    }
+
     /// Bytes read since the last call.
     pub(crate) fn take_bytes_read(&self) -> u64 {
         self.faults.bytes_read.swap(0, Relaxed)
@@ -82,6 +95,10 @@ impl Faulty {
 
     fn sectors(&self) -> MutexGuard<'_, Vec<u64>> {
         self.faults.bad_sectors.lock().unwrap()
+    }
+
+    fn in_flight(&self) -> MutexGuard<'_, Vec<(u64, usize)>> {
+        self.faults.in_flight.lock().unwrap()
     }
 }
 
@@ -121,6 +138,7 @@ impl IoBackend for Faulty {
         for w in &writes {
             let range = w.offset..w.offset + w.data.len() as u64;
             self.sectors().retain(|o| !range.contains(o));
+            self.in_flight().push((w.offset, w.data.len()));
         }
         self.disk.write_batch(writes)
     }
@@ -129,6 +147,7 @@ impl IoBackend for Faulty {
         if !take_one(&self.faults.syncs_left) {
             return Err(io::Error::other("power cut"));
         }
+        self.in_flight().clear();
         self.disk.sync()
     }
 

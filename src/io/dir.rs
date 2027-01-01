@@ -67,12 +67,7 @@ impl Directory {
         std::fs::create_dir_all(path)?;
         #[cfg(unix)]
         for created in path.ancestors().take(missing.saturating_add(1)) {
-            match super::sync_parent_dir(created) {
-                // Only matters if a crash cut its creation short, and can't be
-                // done where the parent may be entered but not read.
-                Err(e) if existed && e.kind() == io::ErrorKind::PermissionDenied => {}
-                done => done?,
-            }
+            super::sync_parent_dir(created, existed)?;
         }
         Ok(Self {
             path: path.to_owned(),

@@ -124,6 +124,35 @@ fn a_mirror_survives_losing_its_head() {
     }
 }
 
+/// A plain file's metas tell what its header said, so it can lose page 0 whole,
+/// at any page size, even with the spare a mirror has, and opening restores it.
+#[test]
+fn a_plain_file_survives_losing_its_head() {
+    for protection in [Protection::None, Protection::Ecc, Protection::Mirror] {
+        let options = Options {
+            protection,
+            page_size: 4096 << rand::random_range(0..5),
+            ..Options::default()
+        };
+        let (mem, model) = filled(&options);
+        let healthy = mem.to_bytes();
+        let mut image = healthy.clone();
+        rand::fill(&mut image[..PAGE]);
+        if protection == Protection::Mirror {
+            let spare = MIRROR_DISTANCE * options.page_size as usize;
+            rand::fill(&mut image[spare..spare + PAGE]);
+        }
+        let disk = Memory::from_bytes(image);
+        // Whatever the options say, the file decides.
+        let db = Db::open_with(disk.clone(), Options::default()).unwrap();
+        assert_eq!(contents(&db), model);
+        db.check_integrity().unwrap();
+        drop(db);
+        assert!(disk.to_bytes() == healthy);
+        assert_whole(&Db::open_with(disk, options).unwrap(), model);
+    }
+}
+
 /// Flips in every copy of the header cost nothing, encrypted or not, as does
 /// losing all but one copy, and the open puts the head back. Without parity
 /// the flips would read as a wrong key.
@@ -444,6 +473,24 @@ fn a_lost_free_list_leaks_nothing() {
     assert!(intact);
     db.check_integrity().unwrap();
     assert_whole(&db, model.clone());
+}
+
+/// After a clean close, no page that can't be read keeps writers waiting: the
+/// free list is rebuilt, and the rest is for reads to report.
+#[test]
+fn an_unreadable_page_blocks_no_writer_after_a_clean_close() {
+    let options = options(none_or_ecc());
+    let (mem, model) = filled(&options);
+    let image = mem.to_bytes();
+    for p in FIRST_DATA_PAGE..pages(&image) {
+        let disk = Faulty::new(Memory::from_bytes(image.clone()));
+        disk.bad_sectors(&[(p * PAGE) as u64]);
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        drop(db.begin_write().unwrap());
+        disk.bad_sectors(&[]);
+        assert_eq!(contents(&db), model);
+        db.check_integrity().unwrap();
+    }
 }
 
 /// A crash can land a commit's first copies without their mirrors. Opening

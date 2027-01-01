@@ -112,6 +112,40 @@ fn a_failing_device_is_survived() {
     }
 }
 
+/// A file system the kernel made read-only, as it does after an error, still
+/// opens for reading.
+#[test]
+#[ignore = "needs root and device-mapper"]
+fn a_read_only_file_system_opens_for_reading() {
+    for fs in Fs::ALL {
+        let scratch = Scratch::new("erofs");
+        let disk = Loop::new(scratch.path("disk"), fs.bytes());
+        fs.make(&disk.dev);
+        let mount = Mount::new(&disk.dev, fs, scratch.path("mnt"));
+        let db = Db::open(mount.path("db"), Options::default()).unwrap();
+        let mut model = Model::new();
+        commit_random(&db, &mut model, 40);
+        drop(db);
+
+        let at = scratch.path("mnt");
+        let remount = |how| super::run("mount", &["-o", how, at.to_str().unwrap()]);
+        remount("remount,ro");
+        let db = Db::open(mount.path("db"), Options::default()).unwrap();
+        assert_eq!(contents(&db), model, "{fs:?}");
+        let refused = db.begin_write().unwrap_err();
+        assert!(
+            matches!(&refused, Error::Io(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem),
+            "{refused}"
+        );
+        assert!(Db::open(mount.path("new"), Options::default()).is_err());
+        drop(db);
+        remount("remount,rw");
+        let db = Db::open(mount.path("db"), Options::default()).unwrap();
+        commit_random(&db, &mut model, 40);
+        assert_eq!(contents(&db), model, "{fs:?}");
+    }
+}
+
 /// A full disk fails the commit, not the handle: it still reads, writes what
 /// fits, and takes everything once there's room again.
 #[test]

@@ -42,6 +42,9 @@ const DEL_LEN: usize = 9;
 const PENDING_LEN: usize = 25;
 const RECLAIM_LEN: usize = 9;
 
+/// Free extents compared for an allocation, as there can be many thousands.
+const FITS: usize = 64;
+
 const fn double_free() -> Error {
     Error::Corruption("page freed twice")
 }
@@ -181,15 +184,14 @@ impl Allocator {
         self.next_page
     }
 
-    /// The lowest-addressed extent that fits, else extends the file. Taking
-    /// the lowest moves live pages to the front as they're rewritten, so the
-    /// end of the file empties and can be cut off.
+    /// The lowest-addressed extent that fits, of the [`FITS`] tightest, else
+    /// extends the file. Taking the lowest moves live pages to the front as
+    /// they're rewritten, so the end of the file empties and can be cut off.
     pub(crate) fn alloc(&mut self, pages: u64) -> Result<u64> {
         let lowest = if pages == 1 {
             self.free.iter().next().map(|(&start, &len)| (len, start))
         } else {
-            let fits = self.by_len.range((pages, 0)..).copied();
-            fits.min_by_key(|&(_, start)| start)
+            self.fit(pages)
         };
         let Some((len, start)) = lowest else {
             return self.alloc_tail(pages);
@@ -199,6 +201,12 @@ impl Allocator {
             self.set_free(add(start, pages)?, Some(len.saturating_sub(pages)));
         }
         Ok(start)
+    }
+
+    /// The `(length, start)` of the free extent to take `pages` from.
+    fn fit(&self, pages: u64) -> Option<(u64, u64)> {
+        let fits = self.by_len.range((pages, 0)..).take(FITS).copied();
+        fits.min_by_key(|&(_, start)| start)
     }
 
     /// Takes up to `pages` from the lowest free extent, if it starts below

@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [Unreleased]
+
+### Changed
+
+- `Db::open` succeeds for reading when the storage can't be written, as on a
+  full disk or a read-only file system, or can't read a page of the last commit.
+  It used to fail. `Db::begin_write` returns `Error::Io` until the storage
+  works again, and then the same handle writes, except after a read-only mount,
+  which takes a reopen.
+- Storing a large value no longer compares every free extent that could hold it.
+  In a file with 80,000 of them, finding room for a two-page value took 8 µs
+  instead of 608 µs on an i7-8750H.
+
+### Fixed
+
+- A power cut while a file was being opened could leave it unopenable, even
+  after a clean close, if the disk garbled the writes it was making. Opening
+  rewrote all four copies of the meta pages at once. It now syncs one copy of
+  each before touching the other.
+- After a kill, one damaged page in the last commit made the whole file
+  unopenable if the other meta slot was damaged too. The file now opens, reports
+  it in `Db::recovery`, and only reads that reach the damage fail.
+- An unreadable page of the free list failed every open, even after a clean
+  close. The list is now rebuilt.
+- Losing the first 4 KiB made an unencrypted file unopenable. The header is now
+  worked out from the meta pages and written back.
+- `Db::open` failed with `PermissionDenied` for an existing file in a directory
+  that can be entered but not listed.
+
 ## [0.3.5] - 2026-12-28
 
 ### Changed

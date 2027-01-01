@@ -371,7 +371,7 @@ fn write_new_file(path: &Path, fill: impl FnOnce(fs::File) -> Result<()>) -> Res
     }
     result?;
     #[cfg(unix)]
-    crate::io::sync_parent_dir(path)?;
+    crate::io::sync_parent_dir(path, false)?;
     Ok(())
 }
 

@@ -151,7 +151,7 @@ impl Db {
         let to_file = file.is_some();
         let copied = (|| {
             #[cfg(unix)]
-            crate::io::sync_parent_dir(&building)?;
+            crate::io::sync_parent_dir(&building, false)?;
             let target = if let Some(file) = file {
                 file.try_lock().map_err(io::Error::from)?;
                 Self::open_with(crate::io::Posix::locked(file), options)?
@@ -180,7 +180,7 @@ impl Db {
         }
         published?;
         #[cfg(unix)]
-        crate::io::sync_parent_dir(to)?;
+        crate::io::sync_parent_dir(to, false)?;
         Ok(())
     }
 }

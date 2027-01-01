@@ -91,6 +91,19 @@ fn block_crc(page: u64, payload: &[u8]) -> u32 {
     crc.finalize()
 }
 
+/// Whether `block` is page `page` of a file with parity, whole.
+pub(crate) fn is_protected(page: u64, block: &[u8]) -> bool {
+    let payload_len = stripes(block.len())
+        .saturating_mul(MESSAGE)
+        .saturating_sub(CRC_LEN);
+    is_intact(page, payload_len, block)
+}
+
+fn is_intact(page: u64, payload_len: usize, block: &[u8]) -> bool {
+    let (payload, rest) = block.split_at(payload_len.min(block.len()));
+    rest.first_chunk() == Some(&block_crc(page, payload).to_le_bytes())
+}
+
 /// A backend, with [`Protection`] applied to everything but page 0, which the
 /// caller writes in full through [`raw`](Self::raw).
 pub(crate) struct Protected {
@@ -257,8 +270,7 @@ impl Protected {
     }
 
     fn intact(&self, page: u64, block: &[u8]) -> bool {
-        let (payload, rest) = block.split_at(self.payload.min(block.len()));
-        rest.first_chunk() == Some(&block_crc(page, payload).to_le_bytes())
+        is_intact(page, self.payload, block)
     }
 
     /// Repairs `block` in place if it's damaged, returning whether it holds
@@ -465,45 +477,35 @@ impl Protected {
         out
     }
 
-    /// Writes every copy of the `(start, pages)` runs back as it's stored, a
-    /// copy that can't be read taking the other's bytes.
+    /// Writes the `second` or the first copy of the `(start, pages)` runs back
+    /// as it's stored, taking the other's bytes if it can't be read. Only a
+    /// mirror has second ones.
     ///
     /// After a failed sync, Linux keeps pages that never reached the disk in
     /// its cache, marked clean: they read back as written, and no later sync
     /// writes them. Writing them again is what makes the next sync cover them.
-    pub(crate) fn rewrite(&self, runs: &[(u64, u64)]) -> io::Result<()> {
+    pub(crate) fn rewrite(&self, runs: &[(u64, u64)], second: bool) -> io::Result<()> {
+        let mirrored = self.header.protection == Protection::Mirror;
+        if second && !mirrored {
+            return Ok(());
+        }
         for &(start, pages) in runs {
             for page in start..start.saturating_add(pages) {
-                let placed = self.place(page);
-                let mut copies = vec![self.offset_of(placed)?];
-                if self.header.protection == Protection::Mirror {
-                    copies.push(self.offset_of(placed | COPY_BIT)?);
-                }
-                let mut held = Vec::with_capacity(copies.len());
-                let mut failure = None;
-                for &offset in &copies {
-                    let mut block = vec![0; self.page_size];
-                    match read_retrying(&*self.backend, offset, &mut block) {
-                        Ok(()) => held.push(Some(block)),
-                        Err(e) => {
-                            held.push(None);
-                            failure = Some(e);
-                        }
-                    }
-                }
-                let readable = held.iter().flatten().next().cloned();
-                let Some(readable) = readable else {
-                    return Err(failure.unwrap_or_else(|| io::Error::other("no copy to rewrite")));
+                let first = self.place(page);
+                let (this, other) = if second {
+                    (first | COPY_BIT, first)
+                } else {
+                    (first, first | COPY_BIT)
                 };
-                let writes = copies
-                    .into_iter()
-                    .zip(held)
-                    .map(|(offset, block)| PageWrite {
-                        offset,
-                        data: block.unwrap_or_else(|| readable.clone()),
-                    })
-                    .collect();
-                self.backend.write_batch(writes)?;
+                let offset = self.offset_of(this)?;
+                let mut data = vec![0; self.page_size];
+                if let Err(e) = read_retrying(&*self.backend, offset, &mut data) {
+                    if !mirrored {
+                        return Err(e);
+                    }
+                    read_retrying(&*self.backend, self.offset_of(other)?, &mut data)?;
+                }
+                self.backend.write_batch(vec![PageWrite { offset, data }])?;
             }
         }
         Ok(())

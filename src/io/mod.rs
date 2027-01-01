@@ -22,7 +22,7 @@ pub use memory::Memory;
 pub use posix::Posix;
 #[cfg(unix)]
 pub(crate) use posix::sync_parent_dir;
-pub(crate) use protected::{Protected, spare_offset, stored_pages, whole_pages};
+pub(crate) use protected::{Protected, is_protected, spare_offset, stored_pages, whole_pages};
 
 /// Tries of a read, and the wait between them. A read error can be passing,
 /// and giving up on one can cost a durable commit.

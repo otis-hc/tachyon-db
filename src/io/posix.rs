@@ -12,23 +12,34 @@ use super::{IoBackend, PageWrite};
 #[derive(Debug)]
 pub struct Posix {
     file: File,
+    /// On a file system mounted read-only, as Linux leaves one after an error.
+    read_only: bool,
 }
 
 impl Posix {
     /// Opens `path`, creating it if it doesn't exist, and locks it against
-    /// other handles.
+    /// other handles. A file on a read-only file system opens too, and fails
+    /// its writes with [`io::ErrorKind::ReadOnlyFilesystem`].
     ///
     /// # Errors
     /// Fails if the file can't be opened, with
     /// [`io::ErrorKind::InvalidInput`] if it isn't a regular file, and with
     /// [`io::ErrorKind::WouldBlock`] if it's locked.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let open = |write| {
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .create(write)
+                .truncate(false)
+                .open(path)
+        };
+        let (file, read_only) = match open(true) {
+            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                (open(false).map_err(|_| e)?, true)
+            }
+            opened => (opened?, false),
+        };
         // A block device reports no size, so every open would take what it
         // holds for a new file and start it over.
         if !file.metadata()?.is_file() {
@@ -44,21 +55,37 @@ impl Posix {
             ),
             TryLockError::Error(e) => e,
         })?;
-        Ok(Self { file })
+        Ok(Self { file, read_only })
     }
 
     /// Takes a file the caller has opened for reading and writing, and locked.
     pub(crate) const fn locked(file: File) -> Self {
-        Self { file }
+        Self {
+            file,
+            read_only: false,
+        }
     }
 }
 
-/// Makes a newly created file's directory entry durable, wherever symbolic
-/// links in `path` lead.
+/// Makes a file's directory entry durable, wherever symbolic links in `path`
+/// lead. If it `existed`, that only matters if a crash cut its creation short,
+/// and can't be done where the parent may be entered but not read.
 #[cfg(unix)]
-pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path, existed: bool) -> io::Result<()> {
     let path = path.canonicalize()?;
-    File::open(path.parent().unwrap_or(&path))?.sync_all()
+    let synced = File::open(path.parent().unwrap_or(&path)).and_then(|dir| dir.sync_all());
+    match synced {
+        Err(e)
+            if existed
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
 }
 
 impl IoBackend for Posix {
@@ -71,6 +98,9 @@ impl IoBackend for Posix {
     }
 
     fn write_batch(&self, mut writes: Vec<PageWrite>) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+        }
         // Neighbours go in one call, each of which costs about what a page does.
         writes.sort_unstable_by_key(|write| write.offset);
         let mut run = Vec::new();

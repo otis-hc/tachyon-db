@@ -158,8 +158,9 @@ fn a_damaged_file_is_never_started_over() {
 
     let image = mem.to_bytes();
     let cut = image[..rand::random_range(512..2 * page_size)].to_vec();
+    // Too few metas are left to tell the header from.
     let mut no_head = image.clone();
-    no_head[..page_size].fill(0);
+    no_head[..3 * page_size].fill(0);
     // Opened with larger pages, its data sits where their metas would, and its
     // lost start is all zeros, as an unfinished file's is.
     let larger = Options {
@@ -184,10 +185,29 @@ fn a_damaged_file_is_never_started_over() {
     }
 }
 
+/// Opens `disk`, which can't read all of its newest commit, `model`: nothing is
+/// given up, and writers wait until it reads. Returns whether any had to.
+fn opens_unread(disk: &Faulty, options: &Options, model: &Model) -> bool {
+    let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+    assert_eq!(db.recovery(), None);
+    let refused = match db.begin_write().map(drop) {
+        Err(Error::Io(_)) => true,
+        // A page the commit replaced again, which nothing reads.
+        written => {
+            written.unwrap();
+            false
+        }
+    };
+    disk.bad_sectors(&[]);
+    drop(db.begin_write().unwrap());
+    assert_eq!(&contents(&db), model);
+    refused
+}
+
 /// A page that can't be read never costs a commit. One meta page costs nothing,
 /// as its slot has a second copy, and neither does any page with a mirror.
-/// Otherwise a page of the newest commit, or both copies of its meta slot,
-/// fail the open until they read, rather than cost the commit.
+/// Otherwise a page of the newest commit makes writers wait until it reads, and
+/// both copies of its meta slot fail the open.
 #[test]
 fn an_unreadable_page_never_costs_a_commit() {
     for protection in [none_or_ecc(), Protection::Mirror] {
@@ -209,44 +229,31 @@ fn an_unreadable_page_never_costs_a_commit() {
             .filter(|&p| before.get(p * PAGE..(p + 1) * PAGE) != Some(page(&after, p)))
             .collect();
         let mirrored = protection == Protection::Mirror;
-        let mut cases = vec![
-            (vec![rand::random_range(1..FIRST_DATA_PAGE)], false),
-            (
-                vec![written[rand::random_range(0..written.len())]],
-                !mirrored,
-            ),
-        ];
+        let unreadable = |pages: &[usize]| {
+            let disk = Faulty::new(Memory::from_bytes(after.clone()));
+            let offsets: Vec<_> = pages.iter().map(|&p| (p * PAGE) as u64).collect();
+            disk.bad_sectors(&offsets);
+            disk
+        };
+        let meta = rand::random_range(1..FIRST_DATA_PAGE);
+        assert!(!opens_unread(&unreadable(&[meta]), &options, &model));
+        let refused = written
+            .iter()
+            .filter(|&&p| opens_unread(&unreadable(&[p]), &options, &model));
+        assert_eq!(refused.count() > 0, !mirrored);
         // Mirrored metas are spread over the file, so this is for the others.
         if !mirrored {
-            cases.push((meta_slots(&after)[0].to_vec(), true));
-        }
-        for (unreadable, may_fail) in cases {
-            let disk = Faulty::new(Memory::from_bytes(after.clone()));
-            disk.bad_sectors(
-                &unreadable
-                    .iter()
-                    .map(|&p| (p * PAGE) as u64)
-                    .collect::<Vec<_>>(),
-            );
-            match Db::open_with(disk.clone(), options.clone()) {
-                Err(Error::Io(_)) if may_fail => {}
-                Ok(db) => {
-                    assert_eq!(db.recovery(), None);
-                    assert_eq!(contents(&db), model);
-                }
-                Err(e) => panic!("{protection:?}, pages {unreadable:?}: {e}"),
-            }
+            let disk = unreadable(&meta_slots(&after)[0]);
+            let refused = Db::open_with(disk.clone(), options.clone());
+            assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
             disk.bad_sectors(&[]);
-            let db = Db::open_with(disk, options.clone()).unwrap();
-            assert_eq!(db.recovery(), None);
-            assert_eq!(contents(&db), model);
-            db.check_integrity().unwrap();
+            assert_whole(&Db::open_with(disk, options).unwrap(), model);
         }
     }
 }
 
 /// With one copy of a mirrored page torn and the other unreadable for now,
-/// the newest commit isn't known to be lost, so opening fails and drops nothing.
+/// the newest commit isn't known to be lost, so writers wait and it's kept.
 #[test]
 fn an_unreadable_mirror_copy_never_costs_a_commit() {
     let options = options(Protection::Mirror);
@@ -268,16 +275,7 @@ fn an_unreadable_mirror_copy_never_costs_a_commit() {
         rand::fill(page_mut(&mut image, p));
         let disk = Faulty::new(Memory::from_bytes(image));
         disk.bad_sectors(&[((p + MIRROR_DISTANCE) * PAGE) as u64]);
-        match Db::open_with(disk.clone(), options.clone()) {
-            Err(Error::Io(_)) => refused += 1,
-            // A value replaced within the commit, which nothing reads.
-            Ok(db) => assert_eq!(contents(&db), model),
-            Err(e) => panic!("{e}"),
-        }
-        disk.bad_sectors(&[]);
-        let db = Db::open_with(disk, options.clone()).unwrap();
-        assert_eq!(db.recovery(), None);
-        assert_eq!(contents(&db), model);
+        refused += usize::from(opens_unread(&disk, &options, &model));
         if refused == 5 {
             break;
         }
@@ -400,6 +398,99 @@ fn a_torn_commit_and_a_lost_page_leave_a_file_openable() {
         page_mut(&mut lost, p).fill(0xA5);
         let db = Db::open_with(Memory::from_bytes(lost), options.clone()).unwrap();
         assert!(db.recovery().is_some());
+    }
+}
+
+/// The same with the commit before it lost to the crash: nothing is left to fall
+/// back on, so the last one opens with what it has, says so, and goes on.
+#[test]
+fn a_lost_page_and_a_lost_slot_leave_a_file_openable() {
+    let options = options(none_or_ecc());
+    let mem = Memory::new();
+    let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+    let mut model = Model::new();
+    commit_random(&db, &mut model, 30);
+    let before = mem.to_bytes();
+    commit_random(&db, &mut model, 30);
+    let image = mem.to_bytes();
+    drop(db);
+    for p in FIRST_DATA_PAGE..pages(&image) {
+        if before.get(p * PAGE..(p + 1) * PAGE) == Some(page(&image, p)) {
+            continue;
+        }
+        let mut lost = image.clone();
+        let [_, [older, copy]] = meta_slots(&image);
+        for p in [p, older, copy] {
+            rand::fill(page_mut(&mut lost, p));
+        }
+        let mem = Memory::from_bytes(lost);
+        let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+        assert_eq!(db.recovery().unwrap().discarded_txn, None);
+        let insert = |tx: &tachyon_db::WriteTxn| tx.table::<u8, u8>("new")?.insert(1, 1);
+        // Only the catalog's own page stops new tables.
+        if db.begin_read().list_tables().is_ok() {
+            db.write(insert).unwrap();
+            drop(db);
+            let db = Db::open_with(mem, options.clone()).unwrap();
+            assert_eq!(
+                db.read(|rx| rx.table::<u8, u8>("new")?.get(1)).unwrap(),
+                Some(1)
+            );
+        }
+    }
+}
+
+/// A power cut during an open can ruin all it was writing, in the middle of
+/// sectors too, which never leaves a file without a commit to open. After a
+/// clean close or with a mirror, that's the last one.
+#[test]
+fn a_power_cut_while_opening_ruins_no_file() {
+    for _ in 0..ROUNDS {
+        let options = options(random_protection());
+        let mem = Memory::new();
+        let db = Db::open_with(mem.clone(), options.clone()).unwrap();
+        let mut model = Model::new();
+        commit_random(&db, &mut model, 30);
+        let older = model.clone();
+        commit_random(&db, &mut model, 30);
+        let killed = mem.to_bytes();
+        drop(db);
+        let clean = rand::random();
+        let image = if clean { mem.to_bytes() } else { killed };
+        for syncs in 0..3 {
+            let disk = Faulty::new(Memory::from_bytes(image.clone()));
+            disk.fail_syncs_after(syncs);
+            drop(Db::open_with(disk.clone(), options.clone()));
+            let db = Db::open_with(Memory::from_bytes(disk.ruined()), options.clone()).unwrap();
+            let opened = contents(&db);
+            let whole = clean || options.protection == Protection::Mirror;
+            assert!(opened == model || !whole && opened == older);
+            db.check_integrity().unwrap();
+        }
+    }
+}
+
+/// Storage that can't be written still opens for reading, and the same handle
+/// writes once it can be.
+#[test]
+fn unwritable_storage_opens_for_reading() {
+    for fault in [Fault::Full, Fault::FailedSync] {
+        let options = options(random_protection());
+        let (mem, mut model) = filled(&options);
+        let disk = Faulty::new(mem.clone());
+        match fault {
+            Fault::Full => disk.full(true),
+            _ => disk.fail_syncs_after(0),
+        }
+        let db = Db::open_with(disk.clone(), options.clone()).unwrap();
+        assert_eq!(contents(&db), model);
+        assert!(matches!(db.begin_write(), Err(Error::Io(_))), "{fault:?}");
+        assert_eq!(contents(&db), model);
+        disk.full(false);
+        disk.fail_syncs_after(u64::MAX);
+        commit_random(&db, &mut model, 30);
+        drop(db);
+        assert_whole(&Db::open_with(mem, options).unwrap(), model);
     }
 }
 
@@ -526,7 +617,7 @@ fn reopening_after_a_failed_close_keeps_the_commit() {
         for lost in [&disk.fail_next_sync, &disk.forget_lost, &disk.tear_lost] {
             lost.store(true, Ordering::Relaxed);
         }
-        Db::open_with(disk.clone(), options.clone()).unwrap_err();
+        drop(Db::open_with(disk.clone(), options.clone()).unwrap());
         let rebooted = Memory::from_bytes(disk.durable.to_bytes());
         let db = Db::open_with(rebooted, options).unwrap();
         assert_eq!(contents(&db), model);
