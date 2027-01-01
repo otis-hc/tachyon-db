@@ -52,7 +52,12 @@ impl<'a> Reader<'a> {
 
     /// Reads a LEB128 length.
     pub(crate) fn varint(&mut self) -> Result<usize> {
-        let (mut value, mut shift) = (0usize, 0u32);
+        let first = self.u8()?;
+        // By far the most common, in the loop that decodes every leaf.
+        if first < 0x80 {
+            return Ok(usize::from(first));
+        }
+        let (mut value, mut shift) = (usize::from(first & 0x7F), 7u32);
         loop {
             let byte = self.u8()?;
             let bits = usize::from(byte & 0x7F);

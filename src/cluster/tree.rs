@@ -20,6 +20,7 @@ use super::{
 use crate::{
     Error, Result,
     btree::{Entry, MAX_DEPTH, Node, node::Branch, node::Entries, too_deep},
+    crypto::Wiped,
     num::{lock, read, write},
     pager::NodePtr,
 };
@@ -246,7 +247,11 @@ impl Store {
                 return Err(corrupt());
             };
             let old = match found {
-                Ok(i) => Some(leaf.replace(i, &chain)?),
+                Ok(i) => {
+                    let old = Wiped(leaf.value(i).to_vec());
+                    leaf.replace(i, &chain)?;
+                    Some(old)
+                }
                 Err(i) => {
                     leaf.insert(i, key, &chain)?;
                     None
@@ -266,8 +271,8 @@ impl Store {
             // Never logged: undone, for the split to make afresh.
             if let Node::Leaf(leaf) = node {
                 match (found, old) {
-                    (Ok(i), Some(old)) => drop(leaf.replace(i, &old)?),
-                    (Ok(i) | Err(i), _) => drop(leaf.remove(i)?),
+                    (Ok(i), Some(old)) => leaf.replace(i, &old)?,
+                    (Ok(i) | Err(i), _) => leaf.remove(i)?,
                 }
             }
             drop(data);
@@ -314,7 +319,7 @@ impl Store {
         let (chain, out) = f(found.ok().map(|i| leaf.value(i)))?;
         if let Some(chain) = &chain {
             match found {
-                Ok(i) => drop(leaf.replace(i, chain)?),
+                Ok(i) => leaf.replace(i, chain)?,
                 Err(i) => leaf.insert(i, key, chain)?,
             }
         }

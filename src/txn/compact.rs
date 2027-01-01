@@ -248,7 +248,7 @@ fn move_blob(
     if !Below(&mut *ws, above).fits(pager, size) {
         return Ok(0);
     }
-    let mut writer = ExtentWriter::new();
+    let mut writer = ExtentWriter::new().expecting(old.len);
     let mut batches = blob::Batches::new(pager, old)?;
     loop {
         let bytes = match batches.next() {
@@ -277,8 +277,9 @@ fn move_blob(
         return Ok(size);
     }
     let copy = copy.stored(ws.txn)?;
-    if let Some(replaced) = btree::insert(pager, ws, root, key, &copy)? {
-        blob::release(&mut ws.alloc(), ws.txn, &replaced)?;
-    }
+    let txn = ws.txn;
+    btree::insert(pager, ws, root, key, &copy, &mut |alloc, old| {
+        blob::release(alloc, txn, old)
+    })?;
     Ok(size)
 }

@@ -174,6 +174,7 @@ fn write_commit(db: &Inner, st: &mut TxState, nodes: usize) -> Result<Option<boo
             &mut st.catalog,
             table.name.as_bytes(),
             &encoded,
+            &mut |_, _| Ok(()),
         )?;
     }
     let catalog = st

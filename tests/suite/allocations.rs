@@ -1,5 +1,5 @@
-//! Reads in place allocate nothing, measured by counting every allocation
-//! this thread makes.
+//! Reads and overwrites in place allocate nothing, measured by counting every
+//! allocation this thread makes.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -92,6 +92,25 @@ fn reads_in_place_do_not_allocate() {
     };
     scan(1);
     assert_eq!(allocations(|| scan(10)), allocations(|| scan(ENTRIES)));
+}
+
+/// A transaction copies a page once to change it, and then replaces the rows
+/// on it in place.
+#[test]
+fn replacing_rows_does_not_allocate() {
+    let db = Db::in_memory(Options::default()).unwrap();
+    db.write(|tx| {
+        let mut table = tx.table::<u64, u64>("t")?;
+        let mut replace_all = || {
+            for id in 0..ENTRIES {
+                table.insert(id, rand::random::<u64>()).unwrap();
+            }
+        };
+        replace_all();
+        assert_eq!(allocations(replace_all), 0);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[cfg(feature = "cluster")]

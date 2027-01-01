@@ -15,7 +15,7 @@ use crate::{
     btree::{self, Node, Source, WriteSet, max_entry, max_inline},
     catalog::{TableMeta, Upgrade},
     db::{Inner, WriterState},
-    num::lock,
+    num::{lock, to_u64},
     pager::{NodePtr, Pager},
     table::{INDEX_SEP, check_name},
 };
@@ -533,7 +533,15 @@ impl WriteTxn {
         }
         let pager = self.pager();
         let FileTx { ws, catalog, .. } = st.file_mut()?;
-        btree::insert(pager, ws, catalog, name.as_bytes(), meta).map(drop)
+        btree::insert(
+            pager,
+            ws,
+            catalog,
+            name.as_bytes(),
+            meta,
+            &mut |_, _| Ok(()),
+        )
+        .map(drop)
     }
 
     fn catalog_remove(&self, st: &mut TxState, name: &str) -> Result<()> {
@@ -543,7 +551,7 @@ impl WriteTxn {
         }
         let pager = self.pager();
         let FileTx { ws, catalog, .. } = st.file_mut()?;
-        btree::remove(pager, ws, catalog, name.as_bytes()).map(drop)
+        btree::remove(pager, ws, catalog, name.as_bytes(), &mut |_, _| Ok(())).map(drop)
     }
 
     /// Sets whether the table may change only through an [`IndexedMut`],
@@ -856,13 +864,15 @@ impl WriteTxn {
             let table = tables
                 .get_mut(index)
                 .ok_or(Error::Corruption("unknown table handle"))?;
-            let old = btree::insert(self.pager(), ws, &mut table.meta.root, key, stored)?;
-            if let Some(old) = &old {
-                blob::release(&mut ws.alloc(), ws.txn, old)?;
-            } else {
+            let (txn, root) = (ws.txn, &mut table.meta.root);
+            let replaced =
+                btree::insert(self.pager(), ws, root, key, stored, &mut |alloc, old| {
+                    blob::release(alloc, txn, old)
+                })?;
+            if !replaced {
                 table.meta.len = table.meta.len.saturating_add(1);
             }
-            Ok(old.is_some())
+            Ok(replaced)
         })
     }
 
@@ -883,10 +893,13 @@ impl WriteTxn {
             let table = tables
                 .get_mut(index)
                 .ok_or(Error::Corruption("unknown table handle"))?;
-            let Some(old) = btree::remove(self.pager(), ws, &mut table.meta.root, key)? else {
+            let (txn, root) = (ws.txn, &mut table.meta.root);
+            let removed = btree::remove(self.pager(), ws, root, key, &mut |alloc, old| {
+                blob::release(alloc, txn, old)
+            })?;
+            if !removed {
                 return Ok(false);
-            };
-            blob::release(&mut ws.alloc(), ws.txn, &old)?;
+            }
             table.meta.len = table.meta.len.saturating_sub(1);
             st.change(index)?;
             Ok(true)
@@ -923,7 +936,7 @@ impl WriteTxn {
         // Checked first: `put` failing later would strand the blob's pages.
         self.st()?.table(index)?;
         self.st_mut()?.mutate(|st| {
-            let mut writer = self.extent_writer();
+            let mut writer = self.extent_writer().expecting(to_u64(value.len()));
             self.write_blob(st, &mut writer, value)?;
             self.finish_blob(st, writer)
         })
@@ -940,7 +953,8 @@ impl WriteTxn {
     ) -> Result<Vec<u8>> {
         self.st()?.table(index)?;
         self.st_mut()?.mutate(|st| {
-            let mut writer = self.extent_writer();
+            let len = blob.len.saturating_add(to_u64(prefix.len()));
+            let mut writer = self.extent_writer().expecting(len);
             self.write_blob(st, &mut writer, prefix)?;
             let mut batches = blob::Batches::new(source, blob)?;
             while let Some(bytes) = batches.next()? {

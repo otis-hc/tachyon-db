@@ -345,7 +345,7 @@ impl Replay {
                     return Err(bad_log());
                 };
                 match leaf.search(&key) {
-                    Ok(i) => drop(leaf.replace(i, &value)?),
+                    Ok(i) => leaf.replace(i, &value)?,
                     Err(i) => leaf.insert(i, &key, &value)?,
                 }
             }

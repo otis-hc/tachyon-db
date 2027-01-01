@@ -107,17 +107,7 @@ impl Node {
             return Ok(None);
         }
         let split: Split = match self {
-            Self::Leaf(leaf) => {
-                // Each part's prefix is at least as long as this one, so
-                // sizes counted with it are upper bounds.
-                let prefix = leaf.prefix_len();
-                let sizes: Vec<usize> = leaf
-                    .entries()
-                    .map(|(k, v)| entry_size(k, v, prefix).max(expanded_size(k, v)))
-                    .collect();
-                let room = cap.saturating_sub(LEAF_HEADER.saturating_add(prefix));
-                Self::leaves(leaf, &pack(&sizes, room))?
-            }
+            Self::Leaf(leaf) => Self::spread(&[leaf], cap)?,
             Self::Branch(branch) => {
                 let sizes: Vec<usize> = branch.child_sizes().collect();
                 let (parts, seps) = branch.split(&pack(&sizes, cap.saturating_sub(HEADER)))?;
@@ -141,11 +131,34 @@ impl Node {
         if before == 0 {
             return Ok(None);
         }
-        Self::leaves(leaf, &[before, 1]).map(Some)
+        Self::leaves(&[leaf], &[before, 1]).map(Some)
     }
 
-    fn leaves(leaf: &Entries, counts: &[usize]) -> Result<Split> {
-        let parts = leaf.split(counts)?;
+    /// Spreads the entries of two sibling leaves, which don't fit in one of
+    /// `cap` bytes, evenly over as few as hold them.
+    pub(crate) fn share(left: &Self, right: &Self, cap: usize) -> Result<Split> {
+        match (left, right) {
+            (Self::Leaf(l), Self::Leaf(r)) => Self::spread(&[l, r], cap),
+            _ => Err(corrupt()),
+        }
+    }
+
+    fn spread(from: &[&Entries], cap: usize) -> Result<Split> {
+        // Each part's prefix is at least as long as the one all keys share,
+        // so sizes counted with that are upper bounds.
+        let prefix = match from {
+            [leaf] => leaf.prefix_len(),
+            [first, .., last] => shared_prefix(first.key(0), last.last_key()),
+            [] => 0,
+        };
+        let slots = from.iter().flat_map(|leaf| leaf.slots.iter());
+        let sizes: Vec<usize> = slots.map(|slot| slot.share(prefix)).collect();
+        let room = cap.saturating_sub(LEAF_HEADER.saturating_add(prefix));
+        Self::leaves(from, &pack(&sizes, room))
+    }
+
+    fn leaves(from: &[&Entries], counts: &[usize]) -> Result<Split> {
+        let parts = Entries::regroup(from, counts)?;
         let seps = parts
             .iter()
             .zip(parts.iter().skip(1))
@@ -154,19 +167,13 @@ impl Node {
         Ok((parts.into_iter().map(Self::Leaf).collect(), seps))
     }
 
-    /// Joins two siblings and the separator between them, even if the result
-    /// is overfull; [`split`](Self::split) then spreads it evenly.
+    /// Joins two siblings and the separator between them.
     pub(crate) fn join(left: &Self, sep: &[u8], right: &Self) -> Result<Self> {
         Ok(match (left, right) {
             (Self::Leaf(l), Self::Leaf(r)) => {
-                let mut leaf = Entries::with_capacity(
-                    l.len().saturating_add(r.len()),
-                    l.live.saturating_add(r.live),
-                );
-                leaf.skip = skip(l.key(0), r.last_key());
-                leaf.append(l, &l.slots)?;
-                leaf.append(r, &r.slots)?;
-                Self::Leaf(leaf)
+                let all = l.len().saturating_add(r.len());
+                let leaf = Entries::regroup(&[l, r], &[all])?.pop();
+                Self::Leaf(leaf.ok_or_else(corrupt)?)
             }
             (Self::Branch(l), Self::Branch(r)) => {
                 let mut branch = l.clone();
@@ -226,23 +233,10 @@ fn stored_vlen(value: &[u8]) -> usize {
     value.len().saturating_sub(1).saturating_mul(2) | tag
 }
 
-fn lens_size(key: &[u8], value: &[u8]) -> usize {
-    varint_len(key.len()).saturating_add(varint_len(stored_vlen(value)))
-}
-
-/// Bytes of one entry on a leaf whose keys share `prefix` bytes. Lengths are
-/// counted for the whole key, which is never less than for its suffix.
-fn entry_size(key: &[u8], value: &[u8], prefix: usize) -> usize {
-    lens_size(key, value)
-        .saturating_add(key.len().saturating_sub(prefix))
-        .saturating_add(value.len().saturating_sub(1))
-}
-
-/// An entry's share of a page by what it takes in memory.
-const fn expanded_size(key: &[u8], value: &[u8]) -> usize {
-    key.len()
-        .saturating_add(value.len())
-        .div_ceil(MAX_EXPANSION)
+/// Bytes of an entry's two lengths. The tag stored with the second never
+/// makes it longer.
+fn lens_size(klen: usize, vlen: usize) -> usize {
+    varint_len(klen).saturating_add(varint_len(vlen.saturating_sub(1).saturating_mul(2)))
 }
 
 fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -318,8 +312,12 @@ fn skip(first: &[u8], last: &[u8]) -> usize {
 /// The eight key bytes after the first `skip` as a number, zero-padded: heads
 /// that differ order their keys, equal ones need the full comparison.
 fn head(key: &[u8], skip: usize) -> u64 {
+    let rest = key.get(skip..).unwrap_or_default();
+    if let Some(bytes) = rest.first_chunk() {
+        return u64::from_be_bytes(*bytes);
+    }
     let mut bytes = [0; HEAD];
-    for (b, k) in bytes.iter_mut().zip(key.get(skip..).unwrap_or_default()) {
+    for (b, k) in bytes.iter_mut().zip(rest) {
         *b = *k;
     }
     u64::from_be_bytes(bytes)
@@ -344,6 +342,20 @@ impl Slot {
     /// Bytes of the key and the value, which lie next to each other.
     fn len(self) -> usize {
         usize::from(self.klen).saturating_add(usize::from(self.vlen))
+    }
+
+    fn lens_size(self) -> usize {
+        lens_size(usize::from(self.klen), usize::from(self.vlen))
+    }
+
+    /// Bytes of a leaf this takes up if its keys share `prefix` bytes, or its
+    /// share of [`MAX_EXPANSION`] pages in memory if that's more. The key's
+    /// length is counted whole, which is never less than for its suffix.
+    fn share(self, prefix: usize) -> usize {
+        self.lens_size()
+            .saturating_add(usize::from(self.klen).saturating_sub(prefix))
+            .saturating_add(usize::from(self.vlen).saturating_sub(1))
+            .max(self.len().div_ceil(MAX_EXPANSION))
     }
 }
 
@@ -452,9 +464,8 @@ impl Entries {
             arena.extend_from_slice(suffix);
             arena.push(tag);
             arena.extend_from_slice(value);
-            let (k, v) = entry(&arena, *slot);
-            slot.head = head(k, skip);
-            lens = lens.saturating_add(lens_size(k, v));
+            slot.head = head(entry(&arena, *slot).0, skip);
+            lens = lens.saturating_add(slot.lens_size());
         }
         let entries = Self {
             live: arena.len(),
@@ -499,10 +510,18 @@ impl Entries {
 
     /// Bytes shared by every key: those of the first and last, as they sort.
     fn prefix_len(&self) -> usize {
-        match self.slots.len() {
-            0 => 0,
-            n => shared_prefix(self.key(0), self.key(n.saturating_sub(1))),
+        let (Some(first), Some(last)) = (self.slots.first(), self.slots.last()) else {
+            return 0;
+        };
+        // Heads that differ tell without reading the keys.
+        let equal_bits = (first.head ^ last.head).leading_zeros();
+        if equal_bits == u64::BITS {
+            return shared_prefix(self.key(0), self.last_key());
         }
+        self.skip
+            .saturating_add(usize_from(equal_bits >> 3))
+            .min(usize::from(first.klen))
+            .min(usize::from(last.klen))
     }
 
     /// Bytes on its page, or its share of [`MAX_EXPANSION`] pages in memory
@@ -625,16 +644,11 @@ impl Entries {
         }
     }
 
-    /// Replaces the value at `at`, returning the old one.
-    pub(crate) fn replace(&mut self, at: usize, value: &[u8]) -> Result<Wiped<u8>> {
+    /// Replaces the value at `at`.
+    pub(crate) fn replace(&mut self, at: usize, value: &[u8]) -> Result<()> {
         let old = *self.slots.get(at).ok_or_else(corrupt)?;
-        let old_value = Wiped(entry(&self.arena, old).1.to_vec());
         let vlen = u16::try_from(value.len()).map_err(|_| overflow())?;
-        let (key, old_lens) = {
-            let (k, v) = entry(&self.arena, old);
-            (lens_size(k, value), lens_size(k, v))
-        };
-        let fits = value.len() <= old_value.len();
+        let fits = vlen <= old.vlen;
         if !fits {
             self.reserve(usize::from(old.klen).saturating_add(value.len()));
         }
@@ -656,26 +670,30 @@ impl Entries {
             self.arena.extend_from_slice(value);
         }
         slot.vlen = vlen;
-        self.live = self
-            .live
-            .saturating_sub(old_value.len())
-            .saturating_add(value.len());
-        self.lens = self.lens.saturating_sub(old_lens).saturating_add(key);
-        Ok(old_value)
+        let new = *slot;
+        self.discount(old);
+        self.count(new);
+        Ok(())
     }
 
-    /// Removes the entry at `at`, returning its value.
-    pub(crate) fn remove(&mut self, at: usize) -> Result<Wiped<u8>> {
+    /// Removes the entry at `at`.
+    pub(crate) fn remove(&mut self, at: usize) -> Result<()> {
         if at >= self.slots.len() {
             return Err(corrupt());
         }
         let slot = self.slots.remove(at);
-        let (key, value) = entry(&self.arena, slot);
-        self.live = self
-            .live
-            .saturating_sub(key.len().saturating_add(value.len()));
-        self.lens = self.lens.saturating_sub(lens_size(key, value));
-        Ok(Wiped(value.to_vec()))
+        self.discount(slot);
+        Ok(())
+    }
+
+    fn count(&mut self, slot: Slot) {
+        self.live = self.live.saturating_add(slot.len());
+        self.lens = self.lens.saturating_add(slot.lens_size());
+    }
+
+    fn discount(&mut self, slot: Slot) {
+        self.live = self.live.saturating_sub(slot.len());
+        self.lens = self.lens.saturating_sub(slot.lens_size());
     }
 
     fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Slot> {
@@ -690,11 +708,7 @@ impl Entries {
         };
         self.arena.extend_from_slice(key);
         self.arena.extend_from_slice(value);
-        self.live = self
-            .live
-            .saturating_add(key.len())
-            .saturating_add(value.len());
-        self.lens = self.lens.saturating_add(lens_size(key, value));
+        self.count(slot);
         Ok(slot)
     }
 
@@ -712,13 +726,11 @@ impl Entries {
             let bytes = from.arena.get(usize_from(first.off)..end(last));
             self.arena.extend_from_slice(bytes.ok_or_else(corrupt)?);
             for slot in run {
-                let (k, v) = entry(&from.arena, *slot);
-                self.lens = self.lens.saturating_add(lens_size(k, v));
-                self.live = self.live.saturating_add(slot.len());
+                self.count(*slot);
                 let head = if from.skip == self.skip {
                     slot.head
                 } else {
-                    head(k, self.skip)
+                    head(entry(&from.arena, *slot).0, self.skip)
                 };
                 self.slots.push(Slot {
                     off: start.saturating_add(slot.off.saturating_sub(first.off)),
@@ -754,21 +766,44 @@ impl Entries {
         self.arena = arena;
     }
 
-    fn split(&self, counts: &[usize]) -> Result<Vec<Self>> {
-        let mut slots = self.slots.as_slice();
+    /// Copies the entries of `from`, leaves in key order, into ones that take
+    /// `counts` of them each.
+    fn regroup(from: &[&Self], counts: &[usize]) -> Result<Vec<Self>> {
+        let mut start = 0usize;
         counts
             .iter()
             .map(|&n| {
-                let (taken, rest) = slots.split_at_checked(n).ok_or_else(corrupt)?;
-                slots = rest;
-                let mut part = Self::with_capacity(n, taken.iter().map(|s| s.len()).sum());
-                if let (Some(&first), Some(&last)) = (taken.first(), taken.last()) {
-                    part.skip = skip(entry(&self.arena, first).0, entry(&self.arena, last).0);
+                let runs = || Self::runs(from, start, n);
+                let bytes = runs().flat_map(|(_, slots)| slots).map(|s| s.len()).sum();
+                let mut part = Self::with_capacity(n, bytes);
+                let first = runs().find_map(|(leaf, slots)| Some((leaf, slots.first()?)));
+                let last = runs().filter_map(|(leaf, slots)| Some((leaf, slots.last()?)));
+                if let (Some((a, &first)), Some((b, &last))) = (first, last.last()) {
+                    part.skip = skip(entry(&a.arena, first).0, entry(&b.arena, last).0);
                 }
-                part.append(self, taken)?;
+                for (leaf, slots) in runs() {
+                    part.append(leaf, slots)?;
+                }
+                start = start.saturating_add(n);
                 Ok(part)
             })
             .collect()
+    }
+
+    /// The part of each leaf in `from` that `n` entries from the `start`th of
+    /// them all take in.
+    fn runs<'a>(
+        from: &'a [&'a Self],
+        mut start: usize,
+        mut n: usize,
+    ) -> impl Iterator<Item = (&'a Self, &'a [Slot])> {
+        from.iter().map(move |leaf| {
+            let (_, rest) = leaf.slots.split_at(start.min(leaf.len()));
+            let (taken, _) = rest.split_at(n.min(rest.len()));
+            start = start.saturating_sub(leaf.len());
+            n = n.saturating_sub(taken.len());
+            (*leaf, taken)
+        })
     }
 }
 
@@ -984,6 +1019,8 @@ mod tests {
                 }
             }
             let check = |leaf: &Entries, model: &[(&Vec<u8>, &Vec<u8>)]| {
+                let prefix = shared_prefix(leaf.key(0), leaf.last_key());
+                assert_eq!(leaf.prefix_len(), prefix);
                 let held: Vec<_> = leaf
                     .entries()
                     .map(|(k, v)| (k.to_vec(), v.to_vec()))
@@ -1003,7 +1040,7 @@ mod tests {
                 continue;
             }
             let at = rand::random_range(1..model.len());
-            let parts = leaf.split(&[at, model.len() - at]).unwrap();
+            let parts = Entries::regroup(&[&leaf], &[at, model.len() - at]).unwrap();
             let [left, right] = parts.try_into().unwrap();
             check(&left, &model[..at]);
             check(&right, &model[at..]);
@@ -1058,10 +1095,16 @@ mod tests {
             } else {
                 continue;
             };
-            let joined = Node::join(&Node::Leaf(a), &[], &Node::Leaf(b)).unwrap();
-            let Some((parts, seps)) = joined.split(PAGE).unwrap() else {
+            if a.joined_leaf_size(&b) <= PAGE {
                 continue;
-            };
+            }
+            let entries = [&a, &b].map(|leaf| leaf.entries().collect::<Vec<_>>());
+            let (parts, seps) = Node::spread(&[&a, &b], PAGE).unwrap();
+            let held = parts.iter().flat_map(|part| match part {
+                Node::Leaf(leaf) => leaf.entries(),
+                Node::Branch(_) => unreachable_leaf(),
+            });
+            assert!(held.eq(entries.concat()));
             assert_eq!(parts.len(), seps.len() + 1);
             for part in &parts {
                 assert!(part.encoded_size() <= PAGE);

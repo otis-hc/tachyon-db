@@ -33,7 +33,8 @@ impl TableMeta {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let names = self.key_type.len().saturating_add(self.value_type.len());
+        let mut out = Vec::with_capacity(names.saturating_add(1 + NodePtr::SEALED_LEN + 8 + 2 + 2));
         NodePtr::encode_opt(self.root, &mut out);
         out.put_u64(self.len);
         out.put_short_bytes(self.key_type.as_bytes())?;

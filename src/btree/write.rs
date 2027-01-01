@@ -7,13 +7,12 @@ use std::sync::{Arc, MutexGuard};
 
 use super::{
     MAX_DEPTH, Source,
-    node::{Branch, Entries, Node},
+    node::{Branch, Entries, Node, Split},
     too_deep, walk,
 };
 use crate::{
     Error, Result,
     alloc::{Allocator, Shared},
-    crypto::Wiped,
     io::PageWrite,
     num::lock,
     pager::{Check, NodePtr, PageMap, Pager, Sealer},
@@ -69,13 +68,13 @@ impl WriteSet {
     }
 
     /// Frees every page of the tree at `root`, handing each leaf value to
-    /// `value` to free what it refers to. `budget` bounds the pages visited.
+    /// `release`. `budget` bounds the pages visited.
     pub(crate) fn free_tree(
         &mut self,
         pager: &Pager,
         root: NodePtr,
         budget: &mut u64,
-        value: &mut dyn FnMut(&mut Allocator, &[u8]) -> Result<()>,
+        release: &mut Release<'_>,
     ) -> Result<()> {
         self.modified = true;
         let txn = self.txn;
@@ -90,7 +89,7 @@ impl WriteSet {
             }
             if let Node::Leaf(leaf) = node {
                 for (_, v) in leaf.entries() {
-                    value(&mut lock(alloc), v)?;
+                    release(&mut lock(alloc), v)?;
                 }
             }
             Ok(())
@@ -192,73 +191,85 @@ impl Source for View<'_> {
     }
 }
 
-/// Inserts or replaces `key`, returning the old value.
+/// Frees what a value that's going away refers to.
+pub(crate) type Release<'a> = dyn FnMut(&mut Allocator, &[u8]) -> Result<()> + 'a;
+
+/// Inserts or replaces `key`, handing any old value to `release`. Returns
+/// whether there was one.
 pub(crate) fn insert(
     pager: &Pager,
     ws: &mut WriteSet,
     root: &mut Option<NodePtr>,
     key: &[u8],
     value: &[u8],
-) -> Result<Option<Wiped<u8>>> {
+    release: &mut Release<'_>,
+) -> Result<bool> {
     let ptr = match *root {
         Some(ptr) => ws.cow(pager, ptr)?,
         None => ws.add(Node::Leaf(Entries::default()))?,
     };
-    let old = insert_at(pager, ws, ptr.page, key, value, 0)?;
+    let replaced = insert_at(pager, ws, ptr.page, (key, value), release, 0)?;
     *root = Some(grow_root(pager, ws, ptr)?);
-    Ok(old)
+    Ok(replaced)
 }
 
 fn insert_at(
     pager: &Pager,
     ws: &mut WriteSet,
     page: u64,
-    key: &[u8],
-    value: &[u8],
+    (key, value): (&[u8], &[u8]),
+    release: &mut Release<'_>,
     depth: usize,
-) -> Result<Option<Wiped<u8>>> {
+) -> Result<bool> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
     let mut node = ws.take(page)?;
-    let old = match Arc::make_mut(&mut node) {
+    let replaced = match Arc::make_mut(&mut node) {
         Node::Leaf(leaf) => match leaf.search(key) {
-            Ok(i) => Some(leaf.replace(i, value)?),
+            Ok(i) => {
+                release(&mut ws.alloc(), leaf.value(i))?;
+                leaf.replace(i, value)?;
+                true
+            }
             Err(i) => {
                 leaf.insert(i, key, value)?;
-                None
+                false
             }
         },
         Node::Branch(branch) => {
             let i = branch.child_index(key);
             let child = ws.cow(pager, branch.child(i)?)?;
             branch.set_child(i, child)?;
-            let old = insert_at(pager, ws, child.page, key, value, depth.saturating_add(1))?;
+            let depth = depth.saturating_add(1);
+            let replaced = insert_at(pager, ws, child.page, (key, value), release, depth)?;
             fix_child(pager, ws, branch, i, Some(key))?;
-            old
+            replaced
         }
     };
     ws.put(page, node);
-    Ok(old)
+    Ok(replaced)
 }
 
-/// Removes `key`, returning its value. Copies nothing if `key` is absent.
+/// Removes `key`, handing its value to `release`, and returns whether it was
+/// there. Copies nothing if it wasn't.
 pub(crate) fn remove(
     pager: &Pager,
     ws: &mut WriteSet,
     root: &mut Option<NodePtr>,
     key: &[u8],
-) -> Result<Option<Wiped<u8>>> {
+    release: &mut Release<'_>,
+) -> Result<bool> {
     if super::find(&ws.view(pager), *root, key, |_| ())?.is_none() {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(ptr) = *root else {
-        return Ok(None);
+        return Ok(false);
     };
     let ptr = ws.cow(pager, ptr)?;
-    let old = remove_at(pager, ws, ptr.page, key, 0)?;
+    let removed = remove_at(pager, ws, ptr.page, key, release, 0)?;
     *root = shrink_root(pager, ws, ptr)?;
-    Ok(old)
+    Ok(removed)
 }
 
 fn remove_at(
@@ -266,28 +277,34 @@ fn remove_at(
     ws: &mut WriteSet,
     page: u64,
     key: &[u8],
+    release: &mut Release<'_>,
     depth: usize,
-) -> Result<Option<Wiped<u8>>> {
+) -> Result<bool> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
     let mut node = ws.take(page)?;
-    let old = match Arc::make_mut(&mut node) {
+    let removed = match Arc::make_mut(&mut node) {
         Node::Leaf(leaf) => match leaf.search(key) {
-            Ok(i) => Some(leaf.remove(i)?),
-            Err(_) => None,
+            Ok(i) => {
+                release(&mut ws.alloc(), leaf.value(i))?;
+                leaf.remove(i)?;
+                true
+            }
+            Err(_) => false,
         },
         Node::Branch(branch) => {
             let i = branch.child_index(key);
             let child = ws.cow(pager, branch.child(i)?)?;
             branch.set_child(i, child)?;
-            let old = remove_at(pager, ws, child.page, key, depth.saturating_add(1))?;
+            let depth = depth.saturating_add(1);
+            let removed = remove_at(pager, ws, child.page, key, release, depth)?;
             fix_child(pager, ws, branch, i, None)?;
-            old
+            removed
         }
     };
     ws.put(page, node);
-    Ok(old)
+    Ok(removed)
 }
 
 /// Restores invariants for dirty child `i` after a change below it: splits
@@ -366,31 +383,21 @@ fn pair(branch: &Branch, i: usize) -> Result<(usize, usize)> {
     Ok((left, right))
 }
 
-/// Replaces children `left` and `right` with `node`, split if overfull.
+/// Replaces children `left` and `right` with `parts`.
 fn replace_pair(
-    pager: &Pager,
     ws: &mut WriteSet,
     branch: &mut Branch,
     (left, right): (usize, usize),
-    node: Node,
+    (parts, seps): Split,
 ) -> Result<()> {
     ws.free(branch.child(left)?)?;
     ws.free(branch.child(right)?)?;
     branch.children.remove(right);
     branch.keys.remove(left)?;
-    let (first, rest) = match node.split(pager.page_size())? {
-        Some((parts, seps)) => {
-            let mut parts = parts.into_iter();
-            (parts.next().ok_or_else(missing)?, Some((parts, seps)))
-        }
-        None => (node, None),
-    };
-    let ptr = ws.add(first)?;
-    branch.set_child(left, ptr)?;
-    match rest {
-        Some((parts, seps)) => add_after(ws, branch, left, parts, seps),
-        None => Ok(()),
-    }
+    let mut parts = parts.into_iter();
+    let first = ws.add(parts.next().ok_or_else(missing)?)?;
+    branch.set_child(left, first)?;
+    add_after(ws, branch, left, parts, seps)
 }
 
 /// Spreads an overfull leaf over itself and a sibling, or over three leaves
@@ -410,9 +417,9 @@ fn share_with_sibling(
     ) else {
         return Ok(false);
     };
-    let joined = Node::join(&l, branch.keys.key(left), &r)?;
+    let parts = Node::share(&l, &r, pager.page_size())?;
     drop((l, r));
-    replace_pair(pager, ws, branch, (left, right), joined)?;
+    replace_pair(ws, branch, (left, right), parts)?;
     Ok(true)
 }
 
@@ -435,7 +442,7 @@ fn merge_with_sibling(
     }
     let joined = Node::join(&l, sep, &r)?;
     drop((l, r));
-    replace_pair(pager, ws, branch, (left, right), joined)
+    replace_pair(ws, branch, (left, right), (vec![joined], Vec::new()))
 }
 
 /// Splits the root until it fits, adding levels above it.

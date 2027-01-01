@@ -132,6 +132,8 @@ pub(crate) struct ExtentWriter {
     spare: Option<Extent>,
     /// Values shorter stay inline; by default, those that fit a leaf.
     inline: Option<usize>,
+    /// The value's length, if it's known up front.
+    expected: Option<u64>,
 }
 
 impl ExtentWriter {
@@ -143,7 +145,15 @@ impl ExtentWriter {
             pages: 0,
             spare: None,
             inline: None,
+            expected: None,
         }
+    }
+
+    /// Buffers no more than a value of `len` bytes needs, which then must be
+    /// its length.
+    pub(crate) const fn expecting(mut self, len: u64) -> Self {
+        self.expected = Some(len);
+        self
     }
 
     /// Keeps only values shorter than `limit` inline.
@@ -173,7 +183,8 @@ impl ExtentWriter {
                 continue;
             }
             if self.buf.capacity() == 0 {
-                self.buf.reserve_exact(limit);
+                let room = self.room(payload, limit)?;
+                self.buf.reserve_exact(room);
             }
             let room = limit.saturating_sub(self.buf.len());
             let (head, rest) = data.split_at(room.min(data.len()));
@@ -184,6 +195,17 @@ impl ExtentWriter {
             }
         }
         Ok(())
+    }
+
+    /// What to reserve for the buffer: `limit`, or the whole pages that hold
+    /// the value if that's less, as the last one gets padded.
+    fn room(&self, payload: usize, limit: usize) -> Result<usize> {
+        match self.expected {
+            Some(len) if len < to_u64(limit) => {
+                Ok(to_usize(len)?.div_ceil(payload).saturating_mul(payload))
+            }
+            _ => Ok(limit),
+        }
     }
 
     /// Inline if it fits in a leaf, else a blob. Leaves the writer empty.
